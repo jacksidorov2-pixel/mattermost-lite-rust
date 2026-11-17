@@ -2373,6 +2373,10 @@ impl LiteApp {
                         }
                     }
                     ui.separator();
+                    let replies = self.thread_posts.iter().filter(|p|
+                        p.delete_at == 0 && !p.root_id.is_empty()).count() as i64;
+                    ui.label(RichText::new(reply_count_label(replies))
+                        .color(theme_color(self.dark, MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
                     let height = (ui.available_height() - 126.0).max(150.0);
