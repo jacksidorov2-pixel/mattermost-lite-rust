@@ -2360,15 +2360,15 @@ impl LiteApp {
                     if self.emoji_tab == 0 {
                         const CATEGORIES: [(&str, Option<emojis::Group>); 10] = [
                             ("Все", None),
-                            ("😀", Some(emojis::Group::SmileysAndEmotion)),
-                            ("👋", Some(emojis::Group::PeopleAndBody)),
-                            ("🐼", Some(emojis::Group::AnimalsAndNature)),
-                            ("🍕", Some(emojis::Group::FoodAndDrink)),
-                            ("🚀", Some(emojis::Group::TravelAndPlaces)),
-                            ("⚽", Some(emojis::Group::Activities)),
-                            ("💡", Some(emojis::Group::Objects)),
-                            ("✨", Some(emojis::Group::Symbols)),
-                            ("🏳", Some(emojis::Group::Flags))
+                            ("Лица", Some(emojis::Group::SmileysAndEmotion)),
+                            ("Люди", Some(emojis::Group::PeopleAndBody)),
+                            ("Природа", Some(emojis::Group::AnimalsAndNature)),
+                            ("Еда", Some(emojis::Group::FoodAndDrink)),
+                            ("Поездки", Some(emojis::Group::TravelAndPlaces)),
+                            ("Спорт", Some(emojis::Group::Activities)),
+                            ("Вещи", Some(emojis::Group::Objects)),
+                            ("Символы", Some(emojis::Group::Symbols)),
+                            ("Флаги", Some(emojis::Group::Flags))
                         ];
                         ui.horizontal_wrapped(|ui| {
                             for (i, (title, _)) in CATEGORIES.iter().enumerate() {
@@ -2395,8 +2395,15 @@ impl LiteApp {
                             ui.horizontal_wrapped(|ui| {
                                 for emoji in &matches {
                                     let Some(shortcode) = emoji.shortcode() else { continue; };
+                                    let supported = font_support::emoji_supported(ui.ctx(), emoji.as_str());
+                                    let caption = if supported {
+                                        emoji.as_str().to_owned()
+                                    } else {
+                                        shortcode.chars().take(4).collect::<String>().to_uppercase()
+                                    };
+                                    let size = if supported { 23.0 } else { 11.0 };
                                     if ui.add_sized([41.0, 39.0],
-                                        egui::Button::new(RichText::new(emoji.as_str()).size(23.0)))
+                                        egui::Button::new(RichText::new(caption).size(size)))
                                         .on_hover_text(format!(":{}: — {}", shortcode, emoji.name()))
                                         .clicked() {
                                         selected = Some(shortcode.to_owned());
