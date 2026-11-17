@@ -170,6 +170,46 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
 }
 
 
+fn markdown_delimiter(snippet: &str) -> Option<&'static str> {
+    match snippet {
+        "**жирный текст**" => Some("**"),
+        "*курсив*" => Some("*"),
+        "~~текст~~" => Some("~~"),
+        "`код`" => Some("`"),
+        _ => None,
+    }
+}
+
+/// Toggle Markdown around highlighted text using character offsets rather than bytes.
+fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursorRange,
+    delimiter: &str) -> bool {
+    let start = range.primary.index.min(range.secondary.index);
+    let end = range.primary.index.max(range.secondary.index);
+    let total = draft.chars().count();
+    if start == end || end > total { return false; }
+    let count = delimiter.chars().count();
+    let offset = |text: &str, index: usize| -> usize {
+        text.char_indices().nth(index).map(|(i, _)| i).unwrap_or(text.len())
+    };
+    let already_wrapped = start >= count && end + count <= total
+        && draft.get(offset(draft, start - count)..offset(draft, start)) == Some(delimiter)
+        && draft.get(offset(draft, end)..offset(draft, end + count)) == Some(delimiter);
+    if already_wrapped {
+        let suffix = offset(draft, end)..offset(draft, end + count);
+        draft.replace_range(suffix, "");
+        let prefix = offset(draft, start - count)..offset(draft, start);
+        draft.replace_range(prefix, "");
+        range.primary.index -= count;
+        range.secondary.index -= count;
+    } else {
+        draft.insert_str(offset(draft, end), delimiter);
+        draft.insert_str(offset(draft, start), delimiter);
+        range.primary.index += count;
+        range.secondary.index += count;
+    }
+    true
+}
+
 fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     if !draft.is_empty() && !snippet.starts_with('\n')
         && draft.chars().last().is_some_and(|c| !c.is_whitespace()) {
@@ -1285,15 +1325,27 @@ impl LiteApp {
         let mut attach = false;
         let mut active = false;
         let mut insert: Option<&'static str> = None;
+        let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
             .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 let editor = egui::TextEdit::multiline(draft)
-                    .id(egui::Id::new(if thread { "thread_draft" } else { "channel_draft" }))
+                    .id(editor_id)
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
                     .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" });
                 active = ui.add_enabled(!pending, editor).has_focus();
+                if active && !pending {
+                    for (key, snippet) in [
+                        (egui::Key::B, "**жирный текст**"),
+                        (egui::Key::I, "*курсив*"),
+                    ] {
+                        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
+                        if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
+                            insert = Some(snippet);
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     for (label, tooltip, snippet) in [
                         ("B", "Вставить жирный Markdown", "**жирный текст**"),
@@ -1318,7 +1370,21 @@ impl LiteApp {
             });
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-            append_markdown_snippet(draft, snippet);
+            let mut formatted = false;
+            if let Some(delimiter) = markdown_delimiter(snippet) {
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                    if let Some(mut selection) = state.cursor.char_range() {
+                        formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
+                        if formatted {
+                            state.cursor.set_char_range(Some(selection));
+                            state.store(ui.ctx(), editor_id);
+                        }
+                    }
+                }
+            }
+            if !formatted {
+                append_markdown_snippet(draft, snippet);
+            }
         }
         if active {
             let text = if thread { &self.thread_draft } else { &self.draft };
@@ -2167,6 +2233,27 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn markdown_formats_unicode_selection_and_can_toggle_off() {
+        use egui::text::{CCursor, CCursorRange};
+        let mut draft = String::from("Привет мир");
+        let mut range = CCursorRange::two(CCursor::new(0), CCursor::new(6));
+        assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
+        assert_eq!(draft, "**Привет** мир");
+        assert_eq!(range.as_sorted_char_range(), 2..8);
+        assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
+        assert_eq!(draft, "Привет мир");
+        assert_eq!(range.as_sorted_char_range(), 0..6);
+    }
+    #[test]
+    fn markdown_selection_with_empty_range_keeps_draft() {
+        use egui::text::{CCursor, CCursorRange};
+        let mut draft = String::from("hello");
+        let mut range = CCursorRange::one(CCursor::new(5));
+        assert!(!super::toggle_markdown_selection(&mut draft, &mut range, "*"));
+        assert_eq!(draft, "hello");
+    }
 
     #[test]
     fn markdown_toolbar_inserts_snippets() {
