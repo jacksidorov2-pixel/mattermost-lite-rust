@@ -7,11 +7,16 @@ An experimental, lightweight, Mattermost-inspired native desktop application. Al
 - Mattermost-like header, team rail, channel sidebar, unread filter, and right-hand thread panel
 - Team switching, session-local favorite channels, dark/light UI
 - Channel & direct-message listing, read/send/reply in threads
-- Global post search, edit/delete own posts, basic thumbs-up reactions
+- Global post search, edit/delete own posts, emoji reactions and counters
 - Native file picker for upload and save, streaming file transfer
+- Image preview and avatar fetching with bounded memory use
+- Real-time WebSocket notifications with REST fallback polling
 - MFA-capable password login or API-token login
 - Limited Markdown rendering; bounded 60-post view per channel
 - Background polling at 8s, unread refresh at 45s
+
+## Scope
+The screenshot-inspired dark layout and the main message workflow are implemented natively in Rust. This is not a pixel-identical reproduction and cannot yet replace enterprise features such as Calls, Playbooks, Boards, SSO, system notifications, or all plugin views. Functionality must be tested on an authorized nonproduction Mattermost server.
 
 ## Build on GitHub
 GitHub Actions runs cargo test on Windows, then builds an unsigned release executable and stores it under the Windows workflow run's Artifacts section. No Rust toolchain required on users' PCs.

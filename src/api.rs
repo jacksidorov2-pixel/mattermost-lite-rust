@@ -28,6 +28,7 @@ fn safe_file_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Api {
     base: String,
     client: Client,
@@ -248,6 +249,41 @@ impl Api {
         let mut file = std::fs::File::create(destination).context("Не удалось создать файл")?;
         std::io::copy(&mut response, &mut file).context("Ошибка записи скачанного файла")?;
         Ok(())
+    }
+
+    pub fn thumbnail_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
+        safe_file_id(file_id)?;
+        self.read_small_image(&format!("/files/{file_id}/preview"))
+    }
+
+    pub fn avatar_bytes(&self, user_id: &str) -> Result<Vec<u8>> {
+        safe_file_id(user_id)?;
+        self.read_small_image(&format!("/users/{user_id}/image"))
+    }
+
+    fn read_small_image(&self, path: &str) -> Result<Vec<u8>> {
+        use std::io::Read;
+        const MAX_SIZE: usize = 2 * 1024 * 1024;
+        let response = response_ok(self.client.get(self.url(path))
+            .bearer_auth(&self.token).timeout(Duration::from_secs(9))
+            .send().context("Не удалось получить изображение")?)?;
+        if response.content_length().is_some_and(|size| size > MAX_SIZE as u64) {
+            bail!("Изображение превышает ограничение памяти");
+        }
+        let mut bytes = Vec::new();
+        response.take((MAX_SIZE + 1) as u64)
+            .read_to_end(&mut bytes).context("Ошибка чтения изображения")?;
+        if bytes.len() > MAX_SIZE { bail!("Изображение слишком большое"); }
+        Ok(bytes)
+    }
+
+    pub fn websocket_credentials(&self) -> (String, String) {
+        let host = if self.base.starts_with("https://") {
+            self.base.replacen("https://", "wss://", 1)
+        } else {
+            self.base.replacen("http://", "ws://", 1)
+        };
+        (format!("{host}/api/v4/websocket"), self.token.clone())
     }
 
     pub fn logout(&self) {

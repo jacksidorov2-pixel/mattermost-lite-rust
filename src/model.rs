@@ -54,6 +54,8 @@ pub struct Channel {
     #[serde(default)]
     pub team_id: String,
     #[serde(default)]
+    pub total_msg_count: i64,
+    #[serde(default)]
     pub header: String,
     #[serde(default, rename = "type")]
     pub kind: String,
@@ -71,6 +73,18 @@ impl Channel {
         let name = if self.display_name.is_empty() { &self.name } else { &self.display_name };
         if self.kind == "D" { format!("ЛС · {name}") } else { format!("# {name}") }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
+pub struct PostMetadata {
+    #[serde(default)]
+    pub reactions: Vec<PostReaction>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PostReaction {
+    pub emoji_name: String,
+    pub user_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -93,6 +107,8 @@ pub struct Post {
     pub delete_at: i64,
     #[serde(default)]
     pub file_ids: Vec<String>,
+    #[serde(default)]
+    pub metadata: PostMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,8 +138,8 @@ mod tests {
 
     #[test]
     fn post_order_is_chronological() {
-        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), root_id: String::new(), create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![] };
-        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), root_id: String::new(), create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![] };
+        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), root_id: String::new(), create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
+        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), root_id: String::new(), create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
         let page = PostsPage { order: vec!["2".into(), "1".into()], posts: HashMap::from([("1".into(), p1), ("2".into(), p2)]) };
         assert_eq!(page.chronological()[0].id, "1");
     }

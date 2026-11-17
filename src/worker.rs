@@ -1,5 +1,5 @@
 use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -12,6 +12,8 @@ pub enum Command {
     EditPost { post_id: String, message: String },
     DeletePost(String),
     React { post_id: String, emoji: String },
+    LoadAvatar(String),
+    LoadThumbnail(String),
     UploadFile { channel_id: String, path: PathBuf },
     FileName(String),
     DownloadFile { file_id: String, path: PathBuf },
@@ -27,6 +29,8 @@ pub enum Event {
     Viewed(String),
     OperationDone(String),
     FileName { file_id: String, name: String },
+    AvatarBytes { user_id: String, bytes: Vec<u8> },
+    ThumbnailBytes { file_id: String, bytes: Vec<u8> },
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Sent { in_thread: bool },
@@ -82,10 +86,21 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let mut last_refresh = Instant::now();
     let mut last_membership_refresh = Instant::now();
     let mut last_error = String::new();
+    let (ws_tx, ws_rx) = mpsc::channel::<Signal>();
+    let mut socket_stop: Option<Arc<AtomicBool>> = None;
+    let mut asset_stop: Option<Arc<AtomicBool>> = None;
+    let mut asset_tx: Option<Sender<(bool, String)>> = None;
 
     while !stop.load(Ordering::Relaxed) {
         match input.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::Connect { server, auth }) => {
+                if let Some(flag) = socket_stop.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                if let Some(flag) = asset_stop.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                asset_tx = None;
                 api = None;
                 channel.clear();
                 thread_root.clear();
@@ -104,6 +119,34 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         if let Ok(members) = connected.memberships() {
                             let _ = events.send(Event::Memberships(members));
                         }
+                        let (url, token) = connected.websocket_credentials();
+                        let session_stop = Arc::new(AtomicBool::new(false));
+                        realtime::start(url, token, ws_tx.clone(), Arc::clone(&session_stop));
+                        socket_stop = Some(session_stop);
+                        let asset_client = connected.clone();
+                        let asset_events = events.clone();
+                        let (images_tx, images_rx) = mpsc::channel::<(bool, String)>();
+                        let asset_quit = Arc::new(AtomicBool::new(false));
+                        let asset_quit_thread = Arc::clone(&asset_quit);
+                        thread::spawn(move || {
+                            while !asset_quit_thread.load(Ordering::Relaxed) {
+                                match images_rx.recv_timeout(Duration::from_millis(250)) {
+                                    Ok((avatar, id)) => {
+                                        if avatar {
+                                            if let Ok(bytes) = asset_client.avatar_bytes(&id) {
+                                                let _ = asset_events.send(Event::AvatarBytes { user_id: id, bytes });
+                                            }
+                                        } else if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
+                                            let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                        }
+                                    }
+                                    Err(RecvTimeoutError::Timeout) => {}
+                                    Err(RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        });
+                        asset_tx = Some(images_tx);
+                        asset_stop = Some(asset_quit);
                         api = Some(connected);
                         last_membership_refresh = Instant::now();
                     }
@@ -246,7 +289,20 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
+            Ok(Command::LoadAvatar(id)) => {
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((true, id)); }
+            }
+            Ok(Command::LoadThumbnail(id)) => {
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((false, id)); }
+            }
             Ok(Command::Disconnect) => {
+                if let Some(flag) = asset_stop.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                asset_tx = None;
+                if let Some(flag) = socket_stop.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 if let Some(connected) = api.take() { connected.logout(); }
                 channel.clear();
                 thread_root.clear();
@@ -285,5 +341,34 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
             }
         }
+        let mut refresh_posts = false;
+        let mut refresh_sidebar = false;
+        for _ in 0..50 {
+            match ws_rx.try_recv() {
+                Ok(Signal::ChangedChannel(ch)) => {
+                    if ch == channel { refresh_posts = true; }
+                }
+                Ok(Signal::RefreshSidebar) => { refresh_sidebar = true; }
+                Err(_) => break,
+            }
+        }
+        if let Some(api) = api.as_mut() {
+            if refresh_posts && !channel.is_empty() {
+                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                if !thread_root.is_empty() {
+                    let _ = emit_thread(api, &thread_root, &events, &mut last_thread);
+                }
+            }
+            if refresh_sidebar {
+                if let Ok(channels) = api.channels() {
+                    let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                }
+                if let Ok(members) = api.memberships() {
+                    let _ = events.send(Event::Memberships(members));
+                }
+            }
+        }
     }
+    if let Some(flag) = socket_stop.take() { flag.store(true, Ordering::Relaxed); }
+    if let Some(flag) = asset_stop.take() { flag.store(true, Ordering::Relaxed); }
 }
