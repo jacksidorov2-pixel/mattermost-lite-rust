@@ -79,6 +79,6 @@ mod tests {
         let source = include_str!("font_support.rs");
         assert!(source.contains("seguisym.ttf"));
         assert!(source.contains("seguiemj.ttf"));
-        assert!(!source.contains("include_bytes!"));
+        assert!(!source.contains(&["include", "_bytes", "!"].concat()));
     }
 }
