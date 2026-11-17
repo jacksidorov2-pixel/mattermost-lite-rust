@@ -62,7 +62,7 @@ impl Default for LiteApp {
 enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
-    Channel(String), File(String),
+    Channel(String), File(String), ReactEmoji(String, String),
 }
 
 fn initials(text: &str) -> String {
@@ -119,6 +119,18 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
     let size = [scaled.width() as usize, scaled.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, scaled.as_raw());
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
+fn emoji_symbol(name: &str) -> &str {
+    match name {
+        "thumbsup" | "+1" => "👍",
+        "eyes" => "👀",
+        "white_check_mark" => "✅",
+        "heart" => "❤️",
+        "tada" => "🎉",
+        "smile" => "😄",
+        _ => "☺",
+    }
 }
 
 fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
@@ -283,6 +295,7 @@ impl LiteApp {
                 self.search_open = false; self.command(Command::OpenThread(id));
             }
             Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
+            Action::ReactEmoji(id, emoji) => self.command(Command::React { post_id: id, emoji }),
             Action::Edit(id, text) => { self.editing_id = id; self.editing_text = text; }
             Action::Save(id) => {
                 if !self.editing_text.trim().is_empty() {
@@ -556,15 +569,37 @@ impl LiteApp {
                                 action = Some(Action::File(id.clone()));
                             }
                         }
+                        if !post.metadata.reactions.is_empty() {
+                            let mut counts = HashMap::<&str, usize>::new();
+                            for reaction in &post.metadata.reactions {
+                                *counts.entry(reaction.emoji_name.as_str()).or_default() += 1;
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                for (emoji, count) in counts {
+                                    let title = format!("{} {}", emoji_symbol(emoji), count);
+                                    if ui.small_button(title).on_hover_text(emoji).clicked() {
+                                        action = Some(Action::ReactEmoji(post.id.clone(), emoji.to_owned()));
+                                    }
+                                }
+                            });
+                        }
                         ui.horizontal(|ui| {
                             if !thread && ui.small_button("↳ Ответить").clicked() {
                                 action = Some(Action::Thread(if post.root_id.is_empty() {
                                     post.id.clone()
                                 } else { post.root_id.clone() }));
                             }
-                            if ui.small_button("👍").on_hover_text("Реакция").clicked() {
-                                action = Some(Action::React(post.id.clone()));
-                            }
+                            ui.menu_button("☺", |ui| {
+                                for (symbol, id) in [
+                                    ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
+                                    ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
+                                ] {
+                                    if ui.button(symbol).clicked() {
+                                        action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                             if is_mine {
                                 if ui.small_button("Изменить").clicked() {
                                     action = Some(Action::Edit(post.id.clone(), post.message.clone()));
