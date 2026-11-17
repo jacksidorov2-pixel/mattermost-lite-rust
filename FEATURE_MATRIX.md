@@ -11,13 +11,13 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Thread replies in right panel | Implemented |
 | Search across channels | Implemented through REST API |
 | Edit / delete own messages | Implemented; server permissions apply |
-| Simple thumbs-up reaction | Implemented |
+| Emoji reactions and counters | Basic six-emoji picker, displays server reactions when present |
 | Limited Markdown display | Basic headings, bullets, quotes, code fences; rich formatting incomplete |
 | Unread counts | API-based where supported; periodically refreshed |
-| Realtime WebSocket | Implemented with reconnect, REST resync and fallback polling; integration tests pending |
+| Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
 | Channel discovery, group DMs, mentions autocomplete | Planned |
 | File upload/download | Implemented via native OS dialogs, streaming HTTP | 
-| Image previews | Planned |
+| Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Search highlighting, message navigation/permalink | Planned |
 | Desktop notifications, sounds, tray icon | Planned |
 | Encrypted local account storage, keychain, auto-login | Planned; currently no credential persistence |
