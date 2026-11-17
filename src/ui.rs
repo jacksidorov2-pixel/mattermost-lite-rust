@@ -293,8 +293,10 @@ impl LiteApp {
                         });
                     }
                 }
-                Event::EmojiResults(results) => {
-                    self.emoji_results = results;
+                Event::EmojiResults { query, results } => {
+                    if self.emoji_picker_post.is_some() && self.emoji_query == query {
+                        self.emoji_results = results;
+                    }
                 }
                 Event::Directory { team_id, channels } => {
                     if self.directory_team == team_id {

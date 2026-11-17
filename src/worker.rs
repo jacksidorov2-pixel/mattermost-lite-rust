@@ -58,7 +58,7 @@ pub enum Event {
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
-    EmojiResults(Vec<CustomEmoji>),
+    EmojiResults { query: String, results: Vec<CustomEmoji> },
     DirectOpened(Channel),
     Directory { team_id: String, channels: Vec<Channel> },
     ChannelJoined(String),
@@ -304,7 +304,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             Ok(Command::SearchEmoji(query)) => {
                 if let Some(api) = api.as_mut() {
                     match api.search_emoji(&query) {
-                        Ok(results) => { let _ = events.send(Event::EmojiResults(results)); }
+                        Ok(results) => { let _ = events.send(Event::EmojiResults { query, results }); }
                         Err(err) => { let _ = events.send(Event::Error(format!("Поиск эмодзи: {err}"))); }
                     }
                 }
