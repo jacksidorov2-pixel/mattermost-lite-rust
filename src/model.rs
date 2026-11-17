@@ -21,6 +21,13 @@ impl User {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Preference {
+    pub category: String,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Team {
     pub id: String,
     #[serde(default)]

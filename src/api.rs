@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, User};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -127,7 +127,15 @@ impl Api {
     }
 
     pub fn posts(&mut self, channel_id: &str) -> Result<Vec<Post>> {
-        let page: PostsPage = self.get(&format!("/channels/{channel_id}/posts?page=0&per_page=60"))?;
+        self.posts_page(channel_id, 0)
+    }
+
+    pub fn posts_page(&mut self, channel_id: &str, page_number: usize) -> Result<Vec<Post>> {
+        // Bound the maximum history retrieved in one session.
+        if page_number > 20 { bail!("Превышен лимит страниц истории"); }
+        let page: PostsPage = self.get(
+            &format!("/channels/{channel_id}/posts?page={page_number}&per_page=60")
+        )?;
         let result = page.chronological();
         self.resolve_post_authors(&result)?;
         Ok(result)
@@ -164,6 +172,97 @@ impl Api {
         Ok(())
     }
 
+
+    pub fn search_users(&self, term: &str) -> Result<Vec<User>> {
+        let term = term.trim();
+        if term.chars().count() < 2 { return Ok(Vec::new()); }
+        let mut matches: Vec<User> = self.post_json("/users/search", &json!({
+            "term": term, "allow_inactive": false
+        }))?;
+        matches.retain(|user| user.id != self.me.id);
+        matches.truncate(35);
+        Ok(matches)
+    }
+
+    pub fn create_direct(&self, user_ids: &[String]) -> Result<Channel> {
+        let mut participants = vec![self.me.id.clone()];
+        participants.extend(user_ids.iter().filter(|id| *id != &self.me.id).cloned());
+        participants.sort();
+        participants.dedup();
+        if participants.len() < 2 || participants.len() > 8 {
+            bail!("Выбери от одного до семи собеседников");
+        }
+        let route = if participants.len() == 2 { "/channels/direct" } else { "/channels/group" };
+        self.post_json(route, &participants)
+    }
+
+    pub fn preferences(&self, category: &str) -> Result<Vec<Preference>> {
+        if !matches!(category, "favorite_channel" | "flagged_post") {
+            bail!("Неподдерживаемый тип настроек");
+        }
+        self.get(&format!("/users/{}/preferences/{category}", self.me.id))
+    }
+
+    pub fn set_preference(&self, category: &str, name: &str, enabled: bool) -> Result<()> {
+        if !matches!(category, "favorite_channel" | "flagged_post") {
+            bail!("Неподдерживаемая настройка");
+        }
+        safe_file_id(name)?;
+        let pref = json!([{
+            "user_id": self.me.id,
+            "category": category,
+            "name": name,
+            "value": "true"
+        }]);
+        let route = if enabled {
+            format!("/users/{}/preferences", self.me.id)
+        } else {
+            format!("/users/{}/preferences/delete", self.me.id)
+        };
+        let request = if enabled {
+            self.client.put(self.url(&route))
+        } else {
+            self.client.post(self.url(&route))
+        };
+        response_ok(request.bearer_auth(&self.token).json(&pref)
+            .send().context("Ошибка сохранения пользовательских настроек")?)?;
+        Ok(())
+    }
+
+    pub fn flagged_posts(&mut self) -> Result<Vec<Post>> {
+        let list: PostsPage = self.get(
+            &format!("/users/{}/posts/flagged?page=0&per_page=60", self.me.id)
+        )?;
+        let posts = list.chronological();
+        self.resolve_post_authors(&posts)?;
+        Ok(posts)
+    }
+
+    pub fn pin_post(&self, post_id: &str, pin: bool) -> Result<()> {
+        safe_file_id(post_id)?;
+        let op = if pin { "pin" } else { "unpin" };
+        response_ok(self.client.post(self.url(&format!("/posts/{post_id}/{op}")))
+            .bearer_auth(&self.token).send().context("Не удалось изменить закрепление")?)?;
+        Ok(())
+    }
+
+    pub fn toggle_reaction(&self, post: &Post, emoji: &str) -> Result<()> {
+        let mine = post.metadata.reactions.iter()
+            .any(|r| r.user_id == self.me.id && r.emoji_name == emoji);
+        if mine {
+            safe_file_id(&post.id)?;
+            let emoji = emoji.trim_start_matches(':');
+            if !emoji.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+') {
+                bail!("Некорректное имя эмодзи");
+            }
+            response_ok(self.client.delete(self.url(&format!(
+                "/users/{}/posts/{}/reactions/{emoji}", self.me.id, post.id)))
+                .bearer_auth(&self.token).send().context("Не удалось снять реакцию")?)?;
+        } else {
+            self.react(&post.id, emoji)?;
+        }
+        Ok(())
+    }
 
     pub fn teams(&self) -> Result<Vec<Team>> {
         self.get("/users/me/teams")
