@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User}, worker::{Command, Event, Worker}};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -21,6 +21,8 @@ pub struct LiteApp {
     token_mode: bool, connecting: bool, connected: bool,
     me: String, my_id: String,
     teams: Vec<Team>, team_id: String,
+    sidebar_team: String, sidebar_categories: Vec<SidebarCategory>,
+    category_collapsed: HashMap<String, bool>,
     channels: Vec<Channel>, users: HashMap<String, String>,
     membership: HashMap<String, ChannelMember>, favorites: HashSet<String>,
     saved_ids: HashSet<String>, saved_view: bool, pinned_view: bool,
@@ -58,7 +60,9 @@ impl Default for LiteApp {
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
-            teams: vec![], team_id: String::new(), channels: vec![],
+            teams: vec![], team_id: String::new(),
+            sidebar_team: String::new(), sidebar_categories: vec![],
+            category_collapsed: HashMap::new(), channels: vec![],
             users: HashMap::new(), membership: HashMap::new(), favorites: HashSet::new(),
             saved_ids: HashSet::new(), saved_view: false, pinned_view: false,
             directory_open: false, directory_query: String::new(), directory: vec![],
@@ -201,6 +205,9 @@ impl LiteApp {
                     self.new_channel_slug.clear();
                     self.new_channel_title.clear();
                     self.open_channel(id);
+                    if !self.team_id.is_empty() {
+                        self.command(Command::LoadSidebarCategories(self.team_id.clone()));
+                    }
                 }
                 Event::MemberInvited(id) => {
                     if id == self.channel_id {
@@ -215,6 +222,9 @@ impl LiteApp {
                 Event::ChannelJoined(id) => {
                     self.directory_open = false;
                     self.open_channel(id);
+                    if !self.team_id.is_empty() {
+                        self.command(Command::LoadSidebarCategories(self.team_id.clone()));
+                    }
                 }
                 Event::ChannelLeft(id) => {
                     if self.channel_id == id {
@@ -225,6 +235,9 @@ impl LiteApp {
                     }
                     self.leave_confirm = false;
                     self.members_open = false;
+                    if !self.team_id.is_empty() {
+                        self.command(Command::LoadSidebarCategories(self.team_id.clone()));
+                    }
                 }
                 Event::Members { channel_id, users } => {
                     if channel_id == self.channel_id {
@@ -267,6 +280,9 @@ impl LiteApp {
                 }
                 Event::Favorites(ids) => {
                     self.favorites = ids.into_iter().collect();
+                    if !self.team_id.is_empty() {
+                        self.command(Command::LoadSidebarCategories(self.team_id.clone()));
+                    }
                 }
                 Event::SavedIds(ids) => {
                     self.saved_ids = ids.into_iter().collect();
@@ -286,6 +302,11 @@ impl LiteApp {
                     self.saved_view = true;
                     self.pinned_view = false;
                     self.search_open = true;
+                }
+                Event::SidebarCategories { team_id, categories } => {
+                    self.sidebar_team = team_id;
+                    self.category_collapsed.clear();
+                    self.sidebar_categories = categories;
                 }
                 Event::Teams(teams) => {
                     if self.team_id.is_empty() {
@@ -361,6 +382,8 @@ impl LiteApp {
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
+                    self.sidebar_team.clear(); self.sidebar_categories.clear();
+                    self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
                     self.search_posts.clear(); self.search_open = false;
@@ -562,7 +585,14 @@ impl LiteApp {
                         });
                     });
                 });
-                if let Some(team) = switch_team { self.team_id = team; }
+                if let Some(team) = switch_team {
+                    self.team_id = team.clone();
+                    self.sidebar_categories.clear();
+                    self.sidebar_team.clear();
+                    if !team.is_empty() {
+                        self.command(Command::LoadSidebarCategories(team));
+                    }
+                }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     if ui.small_button("▦  Channels").clicked() {
@@ -716,7 +746,63 @@ impl LiteApp {
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
                 let mut sections = self.sections;
+                let mut toggle_category: Option<(String, bool)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
+                        for category in &self.sidebar_categories {
+                            let collapsed = self.category_collapsed.get(&category.id)
+                                .copied().unwrap_or(category.collapsed);
+                            let title = match category.kind.as_str() {
+                                "favorites" => "ИЗБРАННОЕ".to_owned(),
+                                "channels" => "КАНАЛЫ".to_owned(),
+                                "direct_messages" => "ЛИЧНЫЕ СООБЩЕНИЯ".to_owned(),
+                                _ => category.display_name.clone(),
+                            };
+                            ui.add_space(6.0);
+                            if ui.selectable_label(false,
+                                RichText::new(format!("{}  {}", if collapsed { "▸" } else { "▾" }, title))
+                                    .color(MUTED).strong().size(11.0)).clicked() {
+                                toggle_category = Some((category.id.clone(), !collapsed));
+                            }
+                            if collapsed { continue; }
+                            for channel_id in &category.channel_ids {
+                                let Some(ch) = self.channels.iter().find(|c| &c.id == channel_id) else { continue; };
+                                let (unread, mention) = self.membership.get(&ch.id)
+                                    .map(|m| ((ch.total_msg_count - m.msg_count).max(0), m.mention_count))
+                                    .unwrap_or((0, 0));
+                                if !is_visible(ch, &self.team_id, &filter, self.unread_only,
+                                    unread > 0 || mention > 0, &self.users, &self.my_id) {
+                                    continue;
+                                }
+                                let icon = match ch.kind.as_str() {
+                                    "P" => "♙", "D" => "●", "G" => "◉", _ => "#"
+                                };
+                                let mut label = ch.label(&self.users, &self.my_id);
+                                if let Some(rest) = label.strip_prefix("# ") { label = rest.to_string(); }
+                                if label.chars().count() > 25 {
+                                    label = format!("{}…", label.chars().take(24).collect::<String>());
+                                }
+                                let selected = ch.id == self.channel_id;
+                                ui.horizontal(|ui| {
+                                    let fg = if selected || mention > 0 || unread > 0 { WHITE } else { MUTED };
+                                    let text = RichText::new(format!("{}  {}", icon, label))
+                                        .color(fg).size(12.5);
+                                    let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
+                                        .fill(if selected { ACTIVE } else { NAV }).frame(selected);
+                                    let width = (ui.available_width() - 33.0).max(70.0);
+                                    if ui.add_sized([width, 23.0], btn).clicked() {
+                                        open_channel = Some(ch.id.clone());
+                                    }
+                                    if mention > 0 {
+                                        ui.label(RichText::new(mention.to_string())
+                                            .color(WHITE).background_color(Color32::from_rgb(179, 65, 63)));
+                                    } else if unread > 0 {
+                                        ui.label(RichText::new("●").color(WHITE).size(9.0));
+                                    }
+                                });
+                            }
+                        }
+                    } else {
                     for (kind, title) in [
                         (0, "ИЗБРАННОЕ"), (1, "КАНАЛЫ"), (2, "ЛИЧНЫЕ СООБЩЕНИЯ")
                     ] {
@@ -767,8 +853,12 @@ impl LiteApp {
                             });
                         }
                     }
+                    }
                 });
                 self.sections = sections;
+                if let Some((id, state)) = toggle_category {
+                    self.category_collapsed.insert(id, state);
+                }
                 if let Some(id) = open_channel { self.open_channel(id); }
                 ui.separator();
                 if ui.small_button("Настройки / выход").clicked() { self.command(Command::Disconnect); }
