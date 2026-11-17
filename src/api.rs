@@ -1,0 +1,181 @@
+use std::{collections::{HashMap, HashSet}, time::Duration};
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::json;
+use crate::model::{Channel, Post, PostsPage, User};
+
+#[derive(Clone)]
+pub enum Authentication {
+    Token(String),
+    Password { login: String, password: String, otp: String },
+}
+
+pub struct Api {
+    base: String,
+    client: Client,
+    token: String,
+    pub me: User,
+    login_session: bool,
+    user_cache: HashMap<String, String>,
+}
+
+fn normalize_base(raw: &str) -> Result<String> {
+    let url = Url::parse(raw.trim()).context("Укажите полный адрес сервера, например https://chat.example.com")?;
+    let host = url.host_str().ok_or_else(|| anyhow!("Адрес сервера должен содержать имя хоста"))?;
+    let localhost = ["localhost", "127.0.0.1", "::1"].contains(&host);
+    if url.scheme() != "https" && !(localhost && url.scheme() == "http") {
+        bail!("Для подключения требуется HTTPS (HTTP разрешён только для localhost)");
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        bail!("Адрес не должен содержать логин, пароль, параметры или фрагмент");
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn response_ok(response: Response) -> Result<Response> {
+    if response.status().is_success() { return Ok(response); }
+    let status = response.status();
+    let detail = response.text().unwrap_or_default();
+    let detail = serde_json::from_str::<serde_json::Value>(&detail).ok()
+        .and_then(|v| v.get("message").and_then(|s| s.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "Сервер отклонил запрос".to_owned());
+    bail!("HTTP {status}: {}", detail.chars().take(220).collect::<String>())
+}
+
+impl Api {
+    pub fn connect(base: &str, auth: Authentication) -> Result<Self> {
+        let base = normalize_base(base)?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(Policy::none())
+            .build().context("Не удалось создать HTTPS-клиент")?;
+        let login_session = matches!(&auth, Authentication::Password { .. });
+        let token = match auth {
+            Authentication::Token(token) => {
+                if token.trim().is_empty() { bail!("Токен пустой"); }
+                token.trim().to_owned()
+            }
+            Authentication::Password { login, password, otp } => {
+                if login.is_empty() || password.is_empty() { bail!("Укажите логин и пароль"); }
+                let mut body = json!({"login_id": login, "password": password});
+                if !otp.is_empty() { body["token"] = json!(otp); }
+                let response = response_ok(client.post(format!("{base}/api/v4/users/login"))
+                    .json(&body).send().context("Ошибка соединения при входе")?)?;
+                response.headers().get("Token")
+                    .and_then(|t| t.to_str().ok())
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow!("Сервер не вернул заголовок Token"))?
+            }
+        };
+        let me: User = response_ok(client.get(format!("{base}/api/v4/users/me"))
+            .bearer_auth(&token).send().context("Не удалось проверить авторизацию")?)?
+            .json().context("Неверный формат ответа users/me")?;
+        let mut user_cache = HashMap::new();
+        user_cache.insert(me.id.clone(), me.label());
+        Ok(Self { base, client, token, me, login_session, user_cache })
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v4{}", self.base, path)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        response_ok(self.client.get(self.url(path)).bearer_auth(&self.token)
+            .send().context("Нет соединения с Mattermost")?)?
+            .json().context("Сервер вернул неожиданный JSON")
+    }
+
+    fn post_json<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
+        response_ok(self.client.post(self.url(path)).bearer_auth(&self.token)
+            .json(body).send().context("Нет соединения с Mattermost")?)?
+            .json().context("Сервер вернул неожиданный JSON")
+    }
+
+    pub fn channels(&mut self) -> Result<Vec<Channel>> {
+        let mut channels: Vec<Channel> = self.get("/users/me/channels")?;
+        // Direct-message channel IDs include both user IDs. Resolve them in one request.
+        let mut peers = HashSet::new();
+        for channel in &channels {
+            if channel.kind == "D" {
+                for id in channel.name.split("__") {
+                    if id != self.me.id && !self.user_cache.contains_key(id) { peers.insert(id.to_owned()); }
+                }
+            }
+        }
+        self.resolve_users(peers)?;
+        channels.sort_by_key(|c| (c.kind == "D", c.display_name.to_lowercase(), c.name.to_lowercase()));
+        Ok(channels)
+    }
+
+    pub fn posts(&mut self, channel_id: &str) -> Result<Vec<Post>> {
+        let page: PostsPage = self.get(&format!("/channels/{channel_id}/posts?page=0&per_page=60"))?;
+        let result = page.chronological();
+        self.resolve_post_authors(&result)?;
+        Ok(result)
+    }
+
+    pub fn thread(&mut self, root_id: &str) -> Result<Vec<Post>> {
+        let page: PostsPage = self.get(&format!("/posts/{root_id}/thread?per_page=60"))?;
+        let result = page.chronological();
+        self.resolve_post_authors(&result)?;
+        Ok(result)
+    }
+
+    fn resolve_post_authors(&mut self, posts: &[Post]) -> Result<()> {
+        let unknown = posts.iter().filter(|p| !self.user_cache.contains_key(&p.user_id))
+            .map(|p| p.user_id.clone()).collect::<HashSet<_>>();
+        self.resolve_users(unknown)
+    }
+
+    fn resolve_users(&mut self, unknown: HashSet<String>) -> Result<()> {
+        let ids: Vec<String> = unknown.into_iter().collect();
+        for batch in ids.chunks(100) {
+            if batch.is_empty() { continue; }
+            let users: Vec<User> = self.post_json("/users/ids", &batch)?;
+            for user in users { self.user_cache.insert(user.id.clone(), user.label()); }
+        }
+        Ok(())
+    }
+
+    pub fn user_labels(&self) -> HashMap<String, String> { self.user_cache.clone() }
+
+    pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
+        let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
+        let _: Post = self.post_json("/posts", &body)?;
+        Ok(())
+    }
+
+    pub fn logout(&self) {
+        if self.login_session {
+            let _ = self.client.post(self.url("/users/logout"))
+                .bearer_auth(&self.token).send();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_base;
+
+    #[test]
+    fn denies_remote_plain_http() { assert!(normalize_base("http://example.com").is_err()); }
+
+    #[test]
+    fn allows_https() { assert_eq!(normalize_base("https://mm.example.com/" ).unwrap(), "https://mm.example.com"); }
+
+    #[test]
+    fn permits_local_dev_http() { assert!(normalize_base("http://localhost:8065").is_ok()); }
+
+    #[test]
+    fn denies_remote_http_even_with_port() { assert!(normalize_base("http://test.example:8065").is_err()); }
+
+    #[test]
+    fn rejects_url_with_credentials() { assert!(normalize_base("https://someone:secret@example.com").is_err()); }
+
+    #[test]
+    fn rejects_url_with_query() { assert!(normalize_base("https://example.com/?token=xyz").is_err()); }
+
+    #[test]
+    fn rejects_url_with_fragment() { assert!(normalize_base("https://example.com/#fragment").is_err()); }
+}

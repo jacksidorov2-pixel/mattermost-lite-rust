@@ -1,0 +1,98 @@
+use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct User {
+    pub id: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
+}
+
+impl User {
+    pub fn label(&self) -> String {
+        let name = format!("{} {}", self.first_name, self.last_name);
+        let name = name.trim();
+        if name.is_empty() { self.username.clone() } else { name.into() }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Channel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+}
+
+impl Channel {
+    pub fn label(&self, users: &HashMap<String, String>, my_id: &str) -> String {
+        if self.kind == "D" {
+            if let Some(other) = self.name.split("__").find(|id| *id != my_id) {
+                if let Some(name) = users.get(other) {
+                    return format!("@{name}");
+                }
+            }
+        }
+        let name = if self.display_name.is_empty() { &self.name } else { &self.display_name };
+        if self.kind == "D" { format!("ЛС · {name}") } else { format!("# {name}") }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Post {
+    pub id: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub root_id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default)]
+    pub update_at: i64,
+    #[serde(default)]
+    pub delete_at: i64,
+    #[serde(default)]
+    pub file_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostsPage {
+    pub order: Vec<String>,
+    pub posts: HashMap<String, Post>,
+}
+
+impl PostsPage {
+    pub fn chronological(self) -> Vec<Post> {
+        let mut posts = self.posts;
+        let mut result: Vec<Post> = self.order.iter().filter_map(|id| posts.remove(id)).collect();
+        result.reverse();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_display_name() {
+        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into() };
+        assert_eq!(u.label(), "Alice A");
+    }
+
+    #[test]
+    fn post_order_is_chronological() {
+        let p1 = Post { id: "1".into(), user_id: "u".into(), message: "old".into(), root_id: String::new(), create_at: 1, update_at: 1, delete_at: 0, file_ids: vec![] };
+        let p2 = Post { id: "2".into(), user_id: "u".into(), message: "new".into(), root_id: String::new(), create_at: 2, update_at: 2, delete_at: 0, file_ids: vec![] };
+        let page = PostsPage { order: vec!["2".into(), "1".into()], posts: HashMap::from([("1".into(), p1), ("2".into(), p2)]) };
+        assert_eq!(page.chronological()[0].id, "1");
+    }
+}
