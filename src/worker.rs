@@ -9,6 +9,10 @@ pub enum Command {
     LoadOlder,
     SearchUsers(String),
     SearchEmoji(String),
+    LoadCustomEmojis(usize),
+    UploadCustomEmoji { name: String, path: PathBuf },
+    DeleteCustomEmoji(String),
+    LoadEmojiImage(String),
     OpenDirect(Vec<String>),
     ExploreChannels { team_id: String, search: String },
     JoinChannel(String),
@@ -65,6 +69,10 @@ pub enum Event {
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
     EmojiResults { query: String, results: Vec<CustomEmoji> },
+    CustomEmojis { page: usize, emojis: Vec<CustomEmoji>, creators: HashMap<String, String> },
+    CustomEmojiUploaded(CustomEmoji),
+    CustomEmojiDeleted(String),
+    EmojiImageBytes { emoji_id: String, bytes: Vec<u8> },
     DirectOpened(Channel),
     Directory { team_id: String, channels: Vec<Channel> },
     ChannelJoined(String),
@@ -169,7 +177,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let (ws_tx, ws_rx) = mpsc::channel::<Signal>();
     let mut socket_stop: Option<Arc<AtomicBool>> = None;
     let mut asset_stop: Option<Arc<AtomicBool>> = None;
-    let mut asset_tx: Option<Sender<(bool, String)>> = None;
+    let mut asset_tx: Option<Sender<(u8, String)>> = None;
 
     while !stop.load(Ordering::Relaxed) {
         match input.recv_timeout(Duration::from_millis(250)) {
@@ -226,19 +234,23 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         socket_stop = Some(session_stop);
                         let asset_client = connected.clone();
                         let asset_events = events.clone();
-                        let (images_tx, images_rx) = mpsc::channel::<(bool, String)>();
+                        let (images_tx, images_rx) = mpsc::channel::<(u8, String)>();
                         let asset_quit = Arc::new(AtomicBool::new(false));
                         let asset_quit_thread = Arc::clone(&asset_quit);
                         thread::spawn(move || {
                             while !asset_quit_thread.load(Ordering::Relaxed) {
                                 match images_rx.recv_timeout(Duration::from_millis(250)) {
-                                    Ok((avatar, id)) => {
-                                        if avatar {
-                                            if let Ok(bytes) = asset_client.avatar_bytes(&id) {
+                                    Ok((kind, id)) => {
+                                        match kind {
+                                            1 => if let Ok(bytes) = asset_client.avatar_bytes(&id) {
                                                 let _ = asset_events.send(Event::AvatarBytes { user_id: id, bytes });
-                                            }
-                                        } else if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
-                                            let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                            },
+                                            2 => if let Ok(bytes) = asset_client.custom_emoji_image(&id) {
+                                                let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                            },
+                                            _ => if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
+                                                let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                            },
                                         }
                                     }
                                     Err(RecvTimeoutError::Timeout) => {}
@@ -340,6 +352,54 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                     }
                 }
+            }
+            Ok(Command::LoadCustomEmojis(page)) => {
+                if let Some(api) = api.as_ref() {
+                    match api.list_custom_emojis(page) {
+                        Ok(emojis) => {
+                            let mut creators = HashMap::new();
+                            let mut seen = HashSet::new();
+                            for emoji in &emojis {
+                                if !emoji.creator_id.is_empty()
+                                    && seen.insert(emoji.creator_id.clone()) && seen.len() <= 20 {
+                                    if let Ok(user) = api.user_profile(&emoji.creator_id) {
+                                        creators.insert(emoji.creator_id.clone(),
+                                            format!("{} (@{})", user.label(), user.username));
+                                    }
+                                }
+                            }
+                            let _ = events.send(Event::CustomEmojis { page, emojis, creators });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Каталог эмодзи: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::UploadCustomEmoji { name, path }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.upload_custom_emoji(&name, &path) {
+                        Ok(emoji) => {
+                            let _ = events.send(Event::CustomEmojiUploaded(emoji));
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Загрузка эмодзи: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::DeleteCustomEmoji(emoji_id)) => {
+                if let Some(api) = api.as_ref() {
+                    match api.delete_custom_emoji(&emoji_id) {
+                        Ok(()) => { let _ = events.send(Event::CustomEmojiDeleted(emoji_id)); }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Удаление эмодзи: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::LoadEmojiImage(id)) => {
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((2, id)); }
             }
             Ok(Command::SearchEmoji(query)) => {
                 if let Some(api) = api.as_mut() {
@@ -906,10 +966,10 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
             }
             Ok(Command::LoadAvatar(id)) => {
-                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((true, id)); }
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((1, id)); }
             }
             Ok(Command::LoadThumbnail(id)) => {
-                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((false, id)); }
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((0, id)); }
             }
             Ok(Command::Disconnect) => {
                 if let Some(flag) = asset_stop.take() {
