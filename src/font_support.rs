@@ -32,10 +32,20 @@ pub fn install(ctx: &egui::Context) -> String {
             definitions.font_data.insert(
                 key.to_owned(), Arc::new(FontData::from_owned(bytes)));
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                // Keep the built-in Hack font first for monospace/code blocks.
+                // Segoe UI is proportional and must not replace it.
+                if family == FontFamily::Monospace && key == "windows-ui" {
+                    continue;
+                }
                 if let Some(order) = definitions.families.get_mut(&family) {
-                    // Put OS fonts before egui's smaller Noto Emoji/Ubuntu set.
-                    let index = installed.len().min(order.len());
-                    order.insert(index, key.to_owned());
+                    // Windows fonts precede bundled emoji fallbacks, but not
+                    // the primary monospaced editor/code font.
+                    let index = if family == FontFamily::Monospace {
+                        if key == "windows-symbols" { 1 } else { 2 }
+                    } else {
+                        installed.len()
+                    };
+                    order.insert(index.min(order.len()), key.to_owned());
                 }
             }
             installed.push(label);
