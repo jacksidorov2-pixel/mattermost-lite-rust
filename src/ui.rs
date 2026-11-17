@@ -1208,18 +1208,22 @@ impl LiteApp {
                     ui.add_space(7.0);
                     ui.add_space(5.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let symbol = match self.my_status.as_str() {
-                            "online" => "🟢", "away" => "🟡", "dnd" => "🔴", _ => "⚪",
+                        let (status_name, status_color) = match self.my_status.as_str() {
+                            "online" => ("В сети", Color32::from_rgb(57, 192, 104)),
+                            "away" => ("Отошёл", Color32::from_rgb(241, 193, 61)),
+                            "dnd" => ("Не беспокоить", Color32::from_rgb(230, 87, 93)),
+                            _ => ("Не в сети", Color32::from_gray(160)),
                         };
                         let display_name = if self.custom_label.is_empty() {
                             self.me.clone()
                         } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
-                        ui.menu_button(format!("{symbol} {display_name}"), |ui| {
+                        ui.colored_label(status_color, "●").on_hover_text(status_name);
+                        ui.menu_button(format!("{display_name}"), |ui| {
                             for (status, title) in [
-                                ("online", "🟢 В сети"),
-                                ("away", "🟡 Отошёл"),
-                                ("dnd", "🔴 Не беспокоить"),
-                                ("offline", "⚪ Не в сети"),
+                                ("online", "В сети"),
+                                ("away", "Отошёл"),
+                                ("dnd", "Не беспокоить"),
+                                ("offline", "Не в сети"),
                             ] {
                                 if ui.button(title).clicked() {
                                     self.command(Command::SetMyStatus(status.into()));
@@ -1235,6 +1239,23 @@ impl LiteApp {
                                 self.command(Command::ClearCustomStatus);
                                 ui.close_menu();
                             }
+                            ui.separator();
+                            ui.label(format!("Масштаб интерфейса: {}%", (self.zoom_factor * 100.0).round() as u32));
+                            ui.horizontal(|ui| {
+                                if ui.small_button("-").on_hover_text("Уменьшить").clicked() {
+                                    self.zoom_factor = next_zoom(self.zoom_factor, -1);
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                                if ui.small_button("100%").on_hover_text("Сбросить масштаб").clicked() {
+                                    self.zoom_factor = 1.0;
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                                if ui.small_button("+").on_hover_text("Увеличить").clicked() {
+                                    self.zoom_factor = next_zoom(self.zoom_factor, 1);
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                            });
+                            ui.small(&self.font_status);
                         });
                     });
                 });
@@ -2834,6 +2855,18 @@ impl eframe::App for LiteApp {
                 self.thread_posts.clear();
                 self.command(Command::CloseThread);
             }
+        }
+        let requested_zoom = ctx.input(|i| {
+            if !i.modifiers.ctrl { return 0; }
+            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) { 1 }
+            else if i.key_pressed(egui::Key::Minus) { -1 }
+            else if i.key_pressed(egui::Key::Num0) { 100 }
+            else { 0 }
+        });
+        if requested_zoom != 0 {
+            self.zoom_factor = if requested_zoom == 100 { 1.0 }
+                else { next_zoom(self.zoom_factor, requested_zoom) };
+            ctx.set_zoom_factor(self.zoom_factor);
         }
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         if !self.notice.is_empty() {
