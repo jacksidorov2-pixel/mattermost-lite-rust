@@ -411,6 +411,7 @@ impl LiteApp {
                     let available = (ui.available_width() - 205.0).clamp(150.0, 490.0);
                     let response = ui.add_sized([available, 23.0],
                         egui::TextEdit::singleline(&mut self.search_text)
+                            .id(egui::Id::new("global_search"))
                             .hint_text("Найти сообщение или канал…"));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if ui.small_button("⌕").on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
@@ -470,6 +471,7 @@ impl LiteApp {
                 });
                 ui.add_space(6.0);
                 ui.add(egui::TextEdit::singleline(&mut self.channel_filter)
+                    .id(egui::Id::new("channel_filter"))
                     .hint_text("⌕ Найти канал").desired_width(f32::INFINITY));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -498,6 +500,7 @@ impl LiteApp {
                     ui.separator();
                     ui.label(RichText::new("Поиск пользователей").strong().color(WHITE));
                     let input = ui.add(egui::TextEdit::singleline(&mut self.dm_query)
+                        .id(egui::Id::new("dm_search"))
                         .hint_text("Имя или логин").desired_width(f32::INFINITY));
                     let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (enter || ui.small_button("Найти").clicked())
@@ -845,6 +848,41 @@ impl LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if self.connected {
+            let (channels, search, dm, reload, escape) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl;
+                (
+                    ctrl && i.key_pressed(egui::Key::K),
+                    ctrl && i.key_pressed(egui::Key::F),
+                    ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
+                    ctrl && i.key_pressed(egui::Key::R),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if channels {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("channel_filter")));
+            }
+            if search {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("global_search")));
+            }
+            if dm {
+                self.new_dm = true;
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("dm_search")));
+            }
+            if reload {
+                self.command(Command::RefreshChannels);
+                if !self.channel_id.is_empty() {
+                    self.command(Command::SelectChannel(self.channel_id.clone()));
+                }
+            }
+            if escape {
+                self.new_dm = false;
+                self.search_open = false;
+                self.thread_id.clear();
+                self.thread_posts.clear();
+                self.command(Command::CloseThread);
+            }
+        }
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {
