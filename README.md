@@ -12,8 +12,8 @@ An experimental, lightweight, Mattermost-inspired native desktop application. Al
 - Image preview and avatar fetching with bounded memory use
 - Real-time WebSocket notifications with REST fallback polling
 - MFA-capable password login or API-token login
-- Limited Markdown rendering; bounded 60-post view per channel
-- Background polling at 8s, unread refresh at 45s
+- Native CommonMark rendering and keyboard shortcuts; bounded history paging
+- Background WebSocket updates, polling fallback and opt-in generic OS notifications (no message previews)
 
 ## Scope
 The screenshot-inspired dark layout and the main message workflow are implemented natively in Rust. This is not a pixel-identical reproduction and cannot yet replace enterprise features such as Calls, Playbooks, Boards, SSO, system notifications, or all plugin views. Functionality must be tested on an authorized nonproduction Mattermost server.
