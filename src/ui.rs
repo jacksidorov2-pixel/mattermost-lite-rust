@@ -373,7 +373,7 @@ fn branding_hero(ui: &mut egui::Ui, robot: Option<&egui::TextureHandle>) {
         ui.add_space(6.0);
         egui::Frame::default()
             .fill(Color32::from_rgb(24, 37, 61))
-            .rounding(egui::Rounding::same(18.0))
+            .rounding(egui::Rounding::same(18))
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_min_width(290.0);
@@ -996,7 +996,7 @@ impl LiteApp {
     fn login_form(&mut self, ui: &mut egui::Ui) {
         egui::Frame::default().fill(Color32::from_rgb(28, 46, 63))
             .stroke(egui::Stroke::new(1.0, Color32::from_rgb(77, 95, 128)))
-            .rounding(egui::Rounding::same(16.0))
+            .rounding(egui::Rounding::same(16))
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
                 ui.set_min_width(320.0);
