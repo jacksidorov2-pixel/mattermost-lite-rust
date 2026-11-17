@@ -979,7 +979,8 @@ impl LiteApp {
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
-                        self.refresh_dm_identities(true);
+                        // Honor the 75-second presence rate limit during busy chats.
+                        self.refresh_dm_identities(false);
                     }
                     self.users.extend(users);
                 }
