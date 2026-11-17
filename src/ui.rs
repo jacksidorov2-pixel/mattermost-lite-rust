@@ -2249,7 +2249,7 @@ mod tests {
 
     #[test]
     fn markdown_formats_unicode_selection_and_can_toggle_off() {
-        use egui::text::{CCursor, CCursorRange};
+        use eframe::egui::text::{CCursor, CCursorRange};
         let mut draft = String::from("Привет мир");
         let mut range = CCursorRange::two(CCursor::new(0), CCursor::new(6));
         assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
@@ -2263,7 +2263,7 @@ mod tests {
     }
     #[test]
     fn markdown_selection_with_empty_range_keeps_draft() {
-        use egui::text::{CCursor, CCursorRange};
+        use eframe::egui::text::{CCursor, CCursorRange};
         let mut draft = String::from("hello");
         let mut range = CCursorRange::one(CCursor::new(5));
         assert!(!super::toggle_markdown_selection(&mut draft, &mut range, "*"));
