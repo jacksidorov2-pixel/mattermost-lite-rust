@@ -860,7 +860,8 @@ impl LiteApp {
     fn schedule_images(&mut self, posts: &[Post]) {
         let mut names = Vec::new();
         let mut image_ids = Vec::new();
-        for post in posts.iter().take(90) {
+        // Prefer the newest visible messages, not the oldest loaded history.
+        for post in posts.iter().rev().take(90) {
             for name in shortcode_candidates(&post.message) {
                 if let Some(id) = self.inline_emoji.get(&name) {
                     if self.emoji_image_requested.len() < 96
