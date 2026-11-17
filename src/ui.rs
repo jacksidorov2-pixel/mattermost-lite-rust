@@ -662,6 +662,7 @@ impl LiteApp {
                 }
             });
     }
+}
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
