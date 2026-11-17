@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -262,6 +262,78 @@ impl Api {
             self.react(&post.id, emoji)?;
         }
         Ok(())
+    }
+
+    pub fn channel_directory(&self, team_id: &str, search: &str) -> Result<Vec<Channel>> {
+        safe_file_id(team_id)?;
+        let mut channels: Vec<Channel> = if search.trim().is_empty() {
+            self.get(&format!("/teams/{team_id}/channels?page=0&per_page=60"))?
+        } else {
+            self.post_json(&format!("/teams/{team_id}/channels/search"),
+                &json!({"term": search.trim()}))?
+        };
+        channels.truncate(80);
+        channels.sort_by_key(|c| c.display_name.to_lowercase());
+        Ok(channels)
+    }
+
+    pub fn join_channel(&self, channel_id: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        let _: ChannelMember = self.post_json(
+            &format!("/channels/{channel_id}/members"), &json!({"user_id": self.me.id}))?;
+        Ok(())
+    }
+
+    pub fn leave_channel(&self, channel_id: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        response_ok(self.client.delete(self.url(
+            &format!("/channels/{channel_id}/members/{}", self.me.id)))
+            .bearer_auth(&self.token).send()
+            .context("Не удалось покинуть канал")?)?;
+        Ok(())
+    }
+
+    pub fn channel_users(&self, channel_id: &str) -> Result<Vec<User>> {
+        safe_file_id(channel_id)?;
+        let mut members: Vec<ChannelMember> = self.get(
+            &format!("/channels/{channel_id}/members?page=0&per_page=100"))?;
+        members.truncate(100);
+        let ids: Vec<String> = members.into_iter().map(|m| m.user_id)
+            .filter(|s| !s.is_empty()).collect();
+        if ids.is_empty() { return Ok(Vec::new()); }
+        let mut users: Vec<User> = self.post_json("/users/ids", &ids)?;
+        users.sort_by_key(|u| u.label().to_lowercase());
+        Ok(users)
+    }
+
+    pub fn user_profile(&self, user_id: &str) -> Result<User> {
+        safe_file_id(user_id)?;
+        self.get(&format!("/users/{user_id}"))
+    }
+
+    pub fn user_status(&self, user_id: &str) -> Result<UserStatus> {
+        safe_file_id(user_id)?;
+        self.get(&format!("/users/{user_id}/status"))
+    }
+
+    pub fn update_my_status(&self, status: &str) -> Result<()> {
+        if !matches!(status, "online" | "away" | "dnd" | "offline") {
+            bail!("Неизвестный статус");
+        }
+        response_ok(self.client.put(self.url(
+            &format!("/users/{}/status", self.me.id)))
+            .bearer_auth(&self.token)
+            .json(&json!({"user_id": self.me.id, "status": status}))
+            .send().context("Не удалось установить статус")?)?;
+        Ok(())
+    }
+
+    pub fn channel_pinned(&mut self, channel_id: &str) -> Result<Vec<Post>> {
+        safe_file_id(channel_id)?;
+        let page: PostsPage = self.get(&format!("/channels/{channel_id}/pinned"))?;
+        let posts = page.chronological();
+        self.resolve_post_authors(&posts)?;
+        Ok(posts)
     }
 
     pub fn teams(&self) -> Result<Vec<Team>> {
