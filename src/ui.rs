@@ -2316,6 +2316,11 @@ impl LiteApp {
                 append_markdown_snippet(draft, snippet);
             }
         }
+        let editor_bytes = if thread { self.thread_draft.len() } else { self.draft.len() };
+        if editor_bytes > crate::draft_store::MAX_TEXT_BYTES {
+            ui.colored_label(Color32::YELLOW,
+                "Черновик длиннее 32 КиБ: текст останется в редакторе, но не сохранится между запусками");
+        }
         if active {
             let text = if thread { &self.thread_draft } else { &self.draft };
             let current = active_mention(text).unwrap_or_default();
