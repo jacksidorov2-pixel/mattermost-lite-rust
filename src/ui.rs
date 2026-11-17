@@ -371,6 +371,43 @@ fn emoji_symbol(name: &str) -> String {
 
 /// Display Unicode emoji shortcodes in the timeline, but preserve code spans
 /// and unknown (including server-custom) names instead of corrupting content.
+/// Make directly pasted emoji sequences readable when the active font cannot
+/// draw them. Respect fenced and inline code, and preserve other Unicode text.
+fn readable_literal_emojis(message: &str, mut supported: impl FnMut(&str) -> bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut output = String::with_capacity(message.len());
+    let mut fenced = false;
+    for line in message.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("~~~") || trimmed.starts_with("```") {
+            fenced = !fenced;
+            output.push_str(line);
+            continue;
+        }
+        if fenced { output.push_str(line); continue; }
+        let mut in_code = false;
+        for grapheme in line.graphemes(true) {
+            if grapheme == "`" { in_code = !in_code; }
+            if !in_code {
+                if let Some(emoji) = emojis::get(grapheme) {
+                    if !supported(grapheme) {
+                        if let Some(shortcode) = emoji.shortcode() {
+                            output.push(':');
+                            output.push_str(shortcode);
+                            output.push(':');
+                        } else {
+                            output.push_str("[emoji]");
+                        }
+                        continue;
+                    }
+                }
+            }
+            output.push_str(grapheme);
+        }
+    }
+    output
+}
+
 fn render_standard_emoji_shortcodes(message: &str) -> String {
     render_standard_emoji_shortcodes_with_fallback(message, |_| true)
 }
@@ -1580,6 +1617,8 @@ impl LiteApp {
     /// Fenced code is left untouched rather than treated as emoji markup.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
         let message = render_standard_emoji_shortcodes_with_fallback(source,
+            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
+        let message = readable_literal_emojis(&message,
             |symbol| font_support::emoji_supported(ui.ctx(), symbol));
         if message.contains("`") || message.contains("~~~") {
             // Avoid interpreting code spans or fenced code as custom emojis.
@@ -2912,6 +2951,18 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn unsupported_pasted_emoji_are_readable_and_code_is_preserved() {
+        let text = "Привет 🚀! `🚀`";
+        let converted = super::readable_literal_emojis(text, |_| false);
+        assert!(converted.starts_with("Привет :rocket:! "));
+        assert!(converted.ends_with("`🚀`"));
+        let block = "```\n🚀\n```";
+        assert_eq!(super::readable_literal_emojis(block, |_| false), block);
+        assert_eq!(super::readable_literal_emojis("Русский текст", |_| false),
+            "Русский текст");
+    }
 
     #[test]
     fn unsupported_emoji_remain_readable() {
