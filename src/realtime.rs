@@ -11,6 +11,7 @@ use tungstenite::stream::MaybeTlsStream;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     ChangedChannel(String),
+    NewPost { channel_id: String, user_id: String },
     RefreshSidebar,
 }
 
@@ -18,7 +19,21 @@ fn signal_from_message(raw: &str) -> Option<Signal> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let event = v.get("event")?.as_str()?;
     match event {
-        "posted" | "post_edited" | "post_deleted" | "reaction_added" |
+        "posted" => {
+            let channel_id = v.pointer("/broadcast/channel_id")
+                .and_then(Value::as_str).unwrap_or_default().to_owned();
+            let post = v.pointer("/data/post").and_then(Value::as_str)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let channel_id = if channel_id.is_empty() {
+                post.as_ref().and_then(|p| p.get("channel_id").and_then(Value::as_str))
+                    .unwrap_or_default().to_string()
+            } else { channel_id };
+            if channel_id.is_empty() { return None; }
+            let user_id = post.as_ref().and_then(|p| p.get("user_id").and_then(Value::as_str))
+                .unwrap_or_default().to_owned();
+            Some(Signal::NewPost { channel_id, user_id })
+        }
+        "post_edited" | "post_deleted" | "reaction_added" |
         "reaction_removed" | "thread_updated" | "post_unread" => {
             let direct = v.pointer("/broadcast/channel_id")
                 .and_then(Value::as_str).unwrap_or_default();
@@ -90,7 +105,15 @@ mod tests {
     #[test]
     fn processes_post_notifications() {
         let data = r#"{"event":"posted","broadcast":{"channel_id":"channelA"},"data":{}}"#;
-        assert_eq!(signal_from_message(data), Some(Signal::ChangedChannel("channelA".into())));
+        assert_eq!(signal_from_message(data), Some(Signal::NewPost { channel_id: "channelA".into(), user_id: String::new() }));
+    }
+    #[test]
+    fn preserves_post_author() {
+        let sample = r#"{"event":"posted","data":{"post":"{\\"channel_id\\":\\"abc\\",\\"user_id\\":\\"u1\\"}"}}"#;
+        assert_eq!(
+            signal_from_message(sample),
+            Some(Signal::NewPost { channel_id: "abc".into(), user_id: "u1".into() })
+        );
     }
     #[test]
     fn rejects_invalid_json() {

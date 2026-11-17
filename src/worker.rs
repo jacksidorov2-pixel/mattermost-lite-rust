@@ -47,6 +47,7 @@ pub enum Event {
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Sent { in_thread: bool },
     Disconnected,
+    BackgroundPost(String),
     Error(String),
 }
 
@@ -488,6 +489,16 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             match ws_rx.try_recv() {
                 Ok(Signal::ChangedChannel(ch)) => {
                     if ch == channel { refresh_posts = true; }
+                }
+                Ok(Signal::NewPost { channel_id, user_id }) => {
+                    if channel_id == channel {
+                        refresh_posts = true;
+                    } else {
+                        refresh_sidebar = true;
+                        if api.as_ref().is_some_and(|current| current.me.id != user_id) {
+                            let _ = events.send(Event::BackgroundPost(channel_id));
+                        }
+                    }
                 }
                 Ok(Signal::RefreshSidebar) => { refresh_sidebar = true; }
                 Err(_) => break,

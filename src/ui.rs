@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, time::Duration};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -39,6 +39,8 @@ pub struct LiteApp {
     avatar_requests: HashSet<String>,
     preview_requests: HashSet<String>,
     markdown_cache: CommonMarkCache,
+    notifications_enabled: bool,
+    last_notification: Instant,
 }
 
 impl Default for LiteApp {
@@ -64,6 +66,8 @@ impl Default for LiteApp {
             avatars: HashMap::new(), previews: HashMap::new(),
             avatar_requests: HashSet::new(), preview_requests: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
+            notifications_enabled: false,
+            last_notification: Instant::now() - Duration::from_secs(30),
         }
     }
 }
@@ -142,6 +146,19 @@ impl LiteApp {
                     self.me = username; self.my_id = user_id; self.notice.clear();
                 }
                 Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
+                Event::BackgroundPost(_channel_id) => {
+                    if self.notifications_enabled
+                        && self.last_notification.elapsed() >= Duration::from_secs(10) {
+                        self.last_notification = Instant::now();
+                        // No message body or channel name in OS notifications.
+                        std::thread::spawn(|| {
+                            let _ = notify_rust::Notification::new()
+                                .summary("Mattermost Lite")
+                                .body("Новое сообщение")
+                                .show();
+                        });
+                    }
+                }
                 Event::Favorites(ids) => {
                     self.favorites = ids.into_iter().collect();
                 }
@@ -434,6 +451,10 @@ impl LiteApp {
                     }
                     if ui.small_button(if self.dark { "☼" } else { "◐" }).on_hover_text("Переключить тему").clicked() {
                         self.dark = !self.dark;
+                    }
+                    if ui.small_button(if self.notifications_enabled { "🔔" } else { "🔕" })
+                        .on_hover_text("Уведомления Windows (без содержания сообщений)").clicked() {
+                        self.notifications_enabled = !self.notifications_enabled;
                     }
                 });
             });
