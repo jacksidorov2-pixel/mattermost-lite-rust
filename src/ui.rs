@@ -1518,6 +1518,57 @@ impl LiteApp {
             });
     }
 
+    /// Render standard Markdown normally. For lines with resolved custom emoji,
+    /// compose the surrounding Markdown fragments and small native image widgets.
+    /// Fenced code is left untouched rather than treated as emoji markup.
+    fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
+        let message = render_standard_emoji_shortcodes(source);
+        if message.contains("`") || message.contains("~~~") {
+            // Avoid interpreting code spans or fenced code as custom emojis.
+            // Single-line inline-code outside a shortcode does not affect normal rendering.
+            let resolved = message.lines().any(|line| {
+                inline_segments(line, &self.inline_emoji).iter()
+                    .any(|s| matches!(s, Segment::Emoji { .. }))
+            });
+            if !resolved || message.contains("```") || message.contains("~~~") {
+                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
+                return;
+            }
+        }
+        if !message.lines().any(|line| {
+            inline_segments(line, &self.inline_emoji).iter()
+                .any(|s| matches!(s, Segment::Emoji { .. }))
+        }) {
+            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
+            return;
+        }
+        for line in message.lines() {
+            let segments = inline_segments(line, &self.inline_emoji);
+            if segments.iter().any(|s| matches!(s, Segment::Emoji { .. })) {
+                ui.horizontal_wrapped(|ui| {
+                    for segment in segments {
+                        match segment {
+                            Segment::Text(text) if !text.is_empty() => {
+                                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &text);
+                            }
+                            Segment::Emoji { name, id } => {
+                                if let Some(texture) = self.emoji_texture(&id, ui.ctx()) {
+                                    ui.image((texture.id(), egui::vec2(20.0, 20.0)))
+                                        .on_hover_text(format!(":{name}:"));
+                                } else {
+                                    ui.label(format!(":{name}:"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            } else {
+                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, line);
+            }
+        }
+    }
+
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
         egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
@@ -1548,8 +1599,7 @@ impl LiteApp {
                         } else {
                             // Render Markdown with clickable links, lists, bold/italic and code blocks.
                             // Remote image fetching is disabled at compile time.
-                            let message = render_standard_emoji_shortcodes(&post.message);
-                            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
+                            self.show_post_markdown(ui, &post.message);
                         }
                         for id in &post.file_ids {
                             if let Some(texture) = self.previews.get(id) {
@@ -1568,7 +1618,7 @@ impl LiteApp {
                                 for (emoji, count) in counts {
                                     if let Some(custom) = self.custom_emojis.iter()
                                         .find(|custom| custom.name == emoji) {
-                                        if let Some(texture) = self.emoji_images.get(&custom.id) {
+                                        if let Some(texture) = self.emoji_texture(&custom.id, ui.ctx()) {
                                             ui.image((texture.id(), egui::vec2(21.0, 21.0)));
                                         }
                                     }
@@ -2048,7 +2098,7 @@ impl LiteApp {
                 egui::ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
                     for emoji in self.custom_emojis.iter() {
                         ui.horizontal_wrapped(|ui| {
-                            if let Some(texture) = self.emoji_images.get(&emoji.id) {
+                            if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
                                 ui.image((texture.id(), egui::vec2(34.0, 34.0)));
                             } else if self.emoji_image_requested.len() + load_ids.len() < 48
                                 && !self.emoji_image_requested.contains(&emoji.id) {
