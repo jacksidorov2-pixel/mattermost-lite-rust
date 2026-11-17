@@ -372,6 +372,14 @@ fn emoji_symbol(name: &str) -> String {
 /// Display Unicode emoji shortcodes in the timeline, but preserve code spans
 /// and unknown (including server-custom) names instead of corrupting content.
 fn render_standard_emoji_shortcodes(message: &str) -> String {
+    render_standard_emoji_shortcodes_with_fallback(message, |_| true)
+}
+
+/// Display Unicode only when the active font covers the sequence.
+/// Unknown and unsupported emoji stay readable as :shortcode: instead of □.
+fn render_standard_emoji_shortcodes_with_fallback(
+    message: &str, mut supported: impl FnMut(&str) -> bool
+) -> String {
     let mut output = String::with_capacity(message.len());
     let mut remaining = message;
     let mut inside_code = false;
@@ -389,7 +397,13 @@ fn render_standard_emoji_shortcodes(message: &str) -> String {
                     && code.bytes().all(|c| c.is_ascii_alphanumeric()
                         || matches!(c, b'_' | b'+' | b'-')) {
                     if let Some(emoji) = emojis::get_by_shortcode(code) {
-                        output.push_str(emoji.as_str());
+                        if supported(emoji.as_str()) {
+                            output.push_str(emoji.as_str());
+                        } else {
+                            output.push(':');
+                            output.push_str(code);
+                            output.push(':');
+                        }
                         remaining = &remaining[length + 2..];
                         continue;
                     }
@@ -1544,7 +1558,8 @@ impl LiteApp {
     /// compose the surrounding Markdown fragments and small native image widgets.
     /// Fenced code is left untouched rather than treated as emoji markup.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
-        let message = render_standard_emoji_shortcodes(source);
+        let message = render_standard_emoji_shortcodes_with_fallback(source,
+            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
         if message.contains("`") || message.contains("~~~") {
             // Avoid interpreting code spans or fenced code as custom emojis.
             // Single-line inline-code outside a shortcode does not affect normal rendering.
@@ -1644,7 +1659,7 @@ impl LiteApp {
                                             ui.image((texture.id(), egui::vec2(21.0, 21.0)));
                                         }
                                     }
-                                    let title = format!("{} {}", emoji_symbol(emoji), count);
+                                    let title = format!("{} {}", readable_reaction(emoji, ui.ctx()), count);
                                     if ui.small_button(title).on_hover_text(emoji).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), emoji.to_owned()));
                                     }
@@ -1665,7 +1680,10 @@ impl LiteApp {
                                     ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
                                     ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
                                 ] {
-                                    if ui.button(symbol).clicked() {
+                                    let displayed = if font_support::emoji_supported(ui.ctx(), symbol) {
+                                        symbol.to_owned()
+                                    } else { format!(":{id}:") };
+                                    if ui.button(displayed).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
                                         ui.close_menu();
                                     }
@@ -2854,6 +2872,18 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn unsupported_emoji_remain_readable() {
+        let original = "Нужно :rocket: :thumbsup:";
+        let output = super::render_standard_emoji_shortcodes_with_fallback(
+            original, |_| false);
+        assert_eq!(output, original);
+        let original = "Готово :rocket:";
+        let display = super::render_standard_emoji_shortcodes_with_fallback(
+            original, |_| true);
+        assert!(display.contains('🚀'));
+    }
 
     #[test]
     fn ui_zoom_is_bounded() {
