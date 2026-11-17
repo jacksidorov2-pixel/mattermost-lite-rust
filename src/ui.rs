@@ -1328,6 +1328,110 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if self.custom_open {
+            let mut open = true;
+            egui::Window::new("Пользовательский статус")
+                .open(&mut open).default_width(390.0).show(ctx, |ui| {
+                    ui.label("Текст (до 100 символов)");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_text)
+                        .desired_width(f32::INFINITY).hint_text("На совещании"));
+                    ui.label("Имя эмодзи");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_emoji)
+                        .hint_text("speech_balloon"));
+                    egui::ComboBox::from_id_salt("custom_status_duration")
+                        .selected_text(match self.custom_duration.as_str() {
+                            "thirty_minutes" => "30 минут",
+                            "one_hour" => "1 час",
+                            "four_hours" => "4 часа",
+                            "this_week" => "Эта неделя",
+                            _ => "Сегодня",
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.custom_duration, "thirty_minutes".into(), "30 минут");
+                            ui.selectable_value(&mut self.custom_duration, "one_hour".into(), "1 час");
+                            ui.selectable_value(&mut self.custom_duration, "four_hours".into(), "4 часа");
+                            ui.selectable_value(&mut self.custom_duration, "today".into(), "Сегодня");
+                            ui.selectable_value(&mut self.custom_duration, "this_week".into(), "Эта неделя");
+                        });
+                    if ui.button("Сохранить статус").clicked() {
+                        self.command(Command::SetCustomStatus {
+                            text: self.custom_text.clone(),
+                            emoji: self.custom_emoji.clone(),
+                            duration: self.custom_duration.clone(),
+                        });
+                    }
+                });
+            self.custom_open = open;
+        }
+        if self.followed_open {
+            let mut open = true;
+            egui::Window::new("Отслеживаемые обсуждения")
+                .open(&mut open).default_width(470.0).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Обсуждения: {}", self.followed_threads.len()));
+                        if ui.small_button("↻ Обновить").clicked() {
+                            self.command(Command::LoadFollowedThreads(self.followed_team.clone()));
+                        }
+                    });
+                    ui.separator();
+                    let mut selected: Option<(String, String)> = None;
+                    let mut unfollow: Option<String> = None;
+                    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                        for thread in &self.followed_threads {
+                            let Some(post) = &thread.post else { continue; };
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(post.message.chars().take(140).collect::<String>());
+                                    ui.small(format!("Ответов: {} · непрочитано: {}",
+                                        thread.reply_count, thread.unread_replies));
+                                });
+                                if ui.button("Открыть").clicked() {
+                                    selected = Some((post.channel_id.clone(), thread.id.clone()));
+                                }
+                                if ui.small_button("Не следить").clicked() {
+                                    unfollow = Some(thread.id.clone());
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+                    if let Some(root_id) = unfollow {
+                        self.command(Command::SetThreadFollowing {
+                            team_id: self.followed_team.clone(),
+                            root_id, follow: false
+                        });
+                    }
+                    if let Some((channel_id, root_id)) = selected {
+                        if !channel_id.is_empty() {
+                            self.open_channel(channel_id);
+                            self.thread_id = root_id.clone();
+                            self.thread_posts.clear();
+                            self.command(Command::OpenThread(root_id));
+                            self.followed_open = false;
+                        }
+                    }
+                });
+            self.followed_open &= open;
+        }
+        if let Some((user_id, display_name)) = self.remove_member_confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Удаление участника")
+                .open(&mut open).collapsible(false).show(ctx, |ui| {
+                    ui.label(format!("Удалить {} из текущего канала?", display_name));
+                    ui.small("Требуются соответствующие права в Mattermost.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить участника").clicked() {
+                            self.command(Command::RemoveMember {
+                                channel_id: self.channel_id.clone(), user_id: user_id.clone()
+                            });
+                            self.remove_member_confirm = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.remove_member_confirm = None;
+                        }
+                    });
+                });
+            if !open { self.remove_member_confirm = None; }
+        }
         if self.settings_open {
             let mut opened = true;
             egui::Window::new("Настройки канала")
@@ -1482,15 +1586,28 @@ impl LiteApp {
                     }
                     ui.separator();
                     let mut selected = None;
+                    let mut removal = None;
+                    let removable = self.channels.iter()
+                        .find(|ch| ch.id == self.channel_id)
+                        .is_some_and(|ch| ch.kind == "O" || ch.kind == "P");
                     egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
                         for user in &self.member_users {
-                            if ui.button(format!("{}  @{}", user.label(), user.username)).clicked() {
-                                selected = Some(user.id.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button(format!("{}  @{}", user.label(), user.username)).clicked() {
+                                    selected = Some(user.id.clone());
+                                }
+                                if removable && user.id != self.my_id &&
+                                    ui.small_button("Удалить").clicked() {
+                                    removal = Some((user.id.clone(), user.label()));
+                                }
+                            });
                         }
                     });
                     if let Some(id) = selected {
                         self.command(Command::LoadUserProfile(id));
+                    }
+                    if let Some(pending) = removal {
+                        self.remove_member_confirm = Some(pending);
                     }
                 });
             self.members_open = open;
