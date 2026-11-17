@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -73,6 +73,11 @@ pub struct LiteApp {
     search_has_files: bool, active_search_query: String,
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
+    thread_drafts: HashMap<String, String>,
+    draft_store: DraftStore,
+    draft_scope: String, draft_restoring: bool, draft_ready: bool,
+    last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
+    draft_browser_open: bool,
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
@@ -146,6 +151,10 @@ impl Default for LiteApp {
             search_has_files: false, active_search_query: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
+            thread_drafts: HashMap::new(), draft_store: DraftStore::start(),
+            draft_scope: String::new(), draft_restoring: false, draft_ready: false,
+            last_draft_scan: Instant::now() - Duration::from_secs(5),
+            last_draft_snapshot: HashMap::new(), draft_browser_open: false,
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -1170,6 +1179,139 @@ impl LiteApp {
         };
         self.notice.clear(); self.connecting = true;
         self.command(Command::Connect { server: self.server.clone(), auth });
+    }
+
+    fn thread_draft_key(&self) -> String {
+        format!("{}:{}", self.channel_id, self.thread_id)
+    }
+
+    fn stash_thread_draft(&mut self) {
+        if self.channel_id.is_empty() || self.thread_id.is_empty() { return; }
+        let key = self.thread_draft_key();
+        if self.thread_draft.trim().is_empty() {
+            self.thread_drafts.remove(&key);
+        } else {
+            self.thread_drafts.insert(key, self.thread_draft.clone());
+        }
+    }
+
+    fn switch_thread(&mut self, root: String) {
+        self.stash_thread_draft();
+        self.thread_id = root;
+        self.thread_draft = if self.thread_id.is_empty() { String::new() }
+            else { self.thread_drafts.get(&self.thread_draft_key())
+                .cloned().unwrap_or_default() };
+    }
+
+    fn draft_snapshot(&self) -> HashMap<String, String> {
+        let mut result = HashMap::new();
+        for (id, text) in &self.drafts {
+            if !text.trim().is_empty() {
+                result.insert(format!("c:{id}"), text.clone());
+            }
+        }
+        if !self.channel_id.is_empty() {
+            let id = format!("c:{}", self.channel_id);
+            if self.draft.trim().is_empty() { result.remove(&id); }
+            else { result.insert(id, self.draft.clone()); }
+        }
+        for (id, text) in &self.thread_drafts {
+            if !text.trim().is_empty() {
+                result.insert(format!("t:{id}"), text.clone());
+            }
+        }
+        if !self.thread_id.is_empty() && !self.channel_id.is_empty() {
+            let id = format!("t:{}", self.thread_draft_key());
+            if self.thread_draft.trim().is_empty() { result.remove(&id); }
+            else { result.insert(id, self.thread_draft.clone()); }
+        }
+        crate::draft_store::filter_drafts(result)
+    }
+
+    /// Coalesce all editor changes and send only changed snapshots to the
+    /// background DPAPI writer. No encryption or filesystem work on UI thread.
+    fn persist_drafts(&mut self, force: bool) {
+        if !self.draft_ready || self.draft_scope.is_empty() { return; }
+        if !force && self.last_draft_scan.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_draft_scan = Instant::now();
+        let snapshot = self.draft_snapshot();
+        if !force && snapshot == self.last_draft_snapshot { return; }
+        if self.draft_store.save(self.draft_scope.clone(), snapshot.clone()) {
+            self.last_draft_snapshot = snapshot;
+        }
+    }
+
+    fn handle_draft_events(&mut self) {
+        while let Some(event) = self.draft_store.try_recv() {
+            match event {
+                DraftResponse::Loaded { account, drafts } => {
+                    if account != self.draft_scope || !self.draft_restoring { continue; }
+                    self.draft_restoring = false;
+                    for (key, text) in drafts {
+                        if let Some(id) = key.strip_prefix("c:") {
+                            self.drafts.entry(id.to_owned()).or_insert(text);
+                        } else if let Some(id) = key.strip_prefix("t:") {
+                            self.thread_drafts.entry(id.to_owned()).or_insert(text);
+                        }
+                    }
+                    if !self.channel_id.is_empty() && self.draft.is_empty() {
+                        self.draft = self.drafts.get(&self.channel_id)
+                            .cloned().unwrap_or_default();
+                    }
+                    if !self.thread_id.is_empty() && self.thread_draft.is_empty() {
+                        self.thread_draft = self.thread_drafts.get(&self.thread_draft_key())
+                            .cloned().unwrap_or_default();
+                    }
+                    self.last_draft_snapshot = self.draft_snapshot();
+                    self.draft_ready = true;
+                    self.notice = "Черновики восстановлены (Windows DPAPI)".into();
+                }
+                DraftResponse::Failed(message) => {
+                    self.notice = message;
+                    self.draft_ready = false;
+                }
+            }
+        }
+    }
+
+    fn clear_saved_drafts(&mut self) {
+        self.drafts.clear();
+        self.thread_drafts.clear();
+        self.draft.clear();
+        self.thread_draft.clear();
+        self.last_draft_snapshot.clear();
+        if !self.draft_scope.is_empty() && self.draft_ready {
+            self.draft_store.clear(self.draft_scope.clone());
+        }
+        self.notice = "Черновики очищены".into();
+    }
+
+    fn cycle_channel(&mut self, reverse: bool) {
+        let mut ordered = Vec::<String>::new();
+        if self.sidebar_team == self.team_id && !self.sidebar_categories.is_empty() {
+            for category in &self.sidebar_categories {
+                if self.category_collapsed.get(&category.id)
+                    .copied().unwrap_or(category.collapsed) { continue; }
+                for id in &category.channel_ids {
+                    if self.channels.iter().any(|ch| &ch.id == id)
+                        && !ordered.contains(id) { ordered.push(id.clone()); }
+                }
+            }
+        } else {
+            for ch in &self.channels {
+                if !ordered.contains(&ch.id) { ordered.push(ch.id.clone()); }
+            }
+        }
+        if ordered.is_empty() { return; }
+        let current = ordered.iter().position(|id| id == &self.channel_id)
+            .unwrap_or(0);
+        let next = if reverse { (current + ordered.len() - 1) % ordered.len() }
+            else { (current + 1) % ordered.len() };
+        if ordered[next] != self.channel_id {
+            self.open_channel(ordered[next].clone());
+        }
     }
 
     fn open_channel(&mut self, id: String) {
