@@ -170,6 +170,34 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     draft.push_str(snippet);
 }
 
+fn highlighted_snippet(message: &str, query: &str) -> egui::text::LayoutJob {
+    let snippet: String = message.chars().take(500).collect();
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat {
+        color: WHITE, ..Default::default()
+    };
+    let marked = egui::TextFormat {
+        color: WHITE,
+        background: Color32::from_rgb(104, 86, 39),
+        ..Default::default()
+    };
+    let term = query.split_whitespace()
+        .find(|part| part.chars().count() >= 2 && !part.contains(':'))
+        .unwrap_or("");
+    if term.is_empty() {
+        job.append(&snippet, 0.0, plain);
+        return job;
+    }
+    let mut rest = snippet.as_str();
+    while let Some(pos) = rest.find(term) {
+        job.append(&rest[..pos], 0.0, plain.clone());
+        job.append(term, 0.0, marked.clone());
+        rest = &rest[pos + term.len()..];
+    }
+    job.append(rest, 0.0, plain);
+    job
+}
+
 fn quote_message(input: &str) -> String {
     input.lines().take(40).map(|line| {
         format!("> {}", line.chars().take(240).collect::<String>())
@@ -1401,9 +1429,16 @@ impl LiteApp {
                     let mut action = None;
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for p in &self.search_posts {
-                            let author = self.users.get(&p.user_id).map(String::as_str).unwrap_or("Участник");
-                            ui.strong(format!("{} · {}", author, time_label(p.create_at)));
-                            ui.label(p.message.chars().take(500).collect::<String>());
+                            let author = self.users.get(&p.user_id)
+                                .map(String::as_str).unwrap_or("Участник");
+                            let channel = self.channels.iter().find(|ch| ch.id == p.channel_id)
+                                .map(|ch| ch.display_name.as_str()).unwrap_or("Канал");
+                            ui.strong(author);
+                            ui.small(format!("#{} · {}", channel, time_label(p.create_at)));
+                            let query = if self.saved_view || self.pinned_view {
+                                "" 
+                            } else { &self.search_text };
+                            ui.label(highlighted_snippet(&p.message, query));
                             if ui.small_button("Перейти к сообщению").clicked() {
                                 action = Some(Action::Jump(p.channel_id.clone(), p.id.clone()));
                             }
@@ -1938,6 +1973,14 @@ mod tests {
         assert_eq!(text, "Готово **важно**");
         super::append_markdown_snippet(&mut text, "\n- пункт");
         assert!(text.ends_with("\n- пункт"));
+    }
+
+    #[test]
+    fn highlights_search_terms_in_plain_message_snippet() {
+        let job = super::highlighted_snippet("тест события тест", "тест from:alice");
+        assert!(job.sections.len() > 2);
+        let safe = super::highlighted_snippet("ok", "from:alice");
+        assert_eq!(safe.sections.len(), 1);
     }
 
     #[test]
