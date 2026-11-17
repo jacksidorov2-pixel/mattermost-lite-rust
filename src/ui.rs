@@ -652,7 +652,8 @@ impl LiteApp {
         self.bookmark_name.clear(); self.bookmark_link.clear();
         self.jump_target = None; self.jump_mode = false;
         self.draft = restore; self.thread_draft.clear();
-        self.command(Command::SelectChannel(id));
+        self.command(Command::SelectChannel(id.clone()));
+        self.command(Command::LoadBookmarks(id));
     }
 
     fn search(&mut self) {
@@ -1589,6 +1590,111 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if self.bookmarks_open {
+            let mut open = true;
+            egui::Window::new("Закладки канала")
+                .open(&mut open).default_width(520.0).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Закладки");
+                        if ui.small_button("↻ Обновить").clicked() {
+                            self.command(Command::LoadBookmarks(self.channel_id.clone()));
+                        }
+                    });
+                    if !self.bookmarks_error.is_empty() {
+                        ui.colored_label(Color32::YELLOW, &self.bookmarks_error);
+                    }
+                    let mut edit = None;
+                    let mut delete = None;
+                    let mut download = None;
+                    egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+                        for bookmark in &self.bookmarks {
+                            ui.horizontal_wrapped(|ui| {
+                                let label = format!("{} {}", match bookmark.kind.as_str() {
+                                    "file" => "📎", "board" => "▦", _ => "🔗"
+                                }, bookmark.display_name);
+                                if bookmark.kind == "file" && !bookmark.file_id.is_empty() {
+                                    if ui.link(label).clicked() {
+                                        download = Some(bookmark.file_id.clone());
+                                    }
+                                } else if let Some(url) = safe_bookmark_target(bookmark, &self.server) {
+                                    ui.hyperlink_to(label, url);
+                                } else {
+                                    ui.label(label);
+                                }
+                                if bookmark.kind == "link"
+                                    && ui.small_button("✎").on_hover_text("Изменить").clicked() {
+                                    edit = Some(bookmark.clone());
+                                }
+                                if bookmark.kind != "board"
+                                    && ui.small_button("×").on_hover_text("Удалить закладку").clicked() {
+                                    delete = Some((bookmark.id.clone(), bookmark.display_name.clone()));
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+                    if let Some(bookmark) = edit {
+                        self.bookmark_edit_id = Some(bookmark.id);
+                        self.bookmark_name = bookmark.display_name;
+                        self.bookmark_link = bookmark.link_url;
+                    }
+                    if let Some(item) = delete { self.bookmark_delete_confirm = Some(item); }
+                    if let Some(file_id) = download {
+                        self.command(Command::FileName(file_id));
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(if self.bookmark_edit_id.is_some() {
+                        "Изменить ссылку" } else { "Добавить ссылку" }).strong());
+                    ui.label("Название");
+                    ui.add(egui::TextEdit::singleline(&mut self.bookmark_name)
+                        .hint_text("Полезный ресурс").desired_width(f32::INFINITY));
+                    ui.label("Адрес HTTP(S)");
+                    ui.add(egui::TextEdit::singleline(&mut self.bookmark_link)
+                        .hint_text("https://example.com").desired_width(f32::INFINITY));
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.bookmark_edit_id.is_some() { "Сохранить" } else { "Добавить" }).clicked() {
+                            let name = self.bookmark_name.trim().to_owned();
+                            let link = self.bookmark_link.trim().to_owned();
+                            if name.is_empty() || link.is_empty() {
+                                self.bookmarks_error = "Заполните название и адрес".into();
+                            } else if let Some(bookmark_id) = self.bookmark_edit_id.clone() {
+                                self.command(Command::UpdateLinkBookmark {
+                                    channel_id: self.channel_id.clone(), bookmark_id, name, link
+                                });
+                            } else {
+                                self.command(Command::CreateLinkBookmark {
+                                    channel_id: self.channel_id.clone(), name, link
+                                });
+                            }
+                        }
+                        if self.bookmark_edit_id.is_some() && ui.small_button("Отменить правку").clicked() {
+                            self.bookmark_edit_id = None;
+                            self.bookmark_name.clear();
+                            self.bookmark_link.clear();
+                        }
+                    });
+                });
+            self.bookmarks_open = open;
+        }
+        if let Some((id, name)) = self.bookmark_delete_confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Удалить закладку?")
+                .open(&mut open).collapsible(false).show(ctx, |ui| {
+                    ui.label(format!("Удалить «{}» из текущего канала?", name));
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            self.command(Command::DeleteBookmark {
+                                channel_id: self.channel_id.clone(), bookmark_id: id.clone()
+                            });
+                            self.bookmark_delete_confirm = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.bookmark_delete_confirm = None;
+                        }
+                    });
+                });
+            if !open { self.bookmark_delete_confirm = None; }
+        }
         if let Some(post_id) = self.emoji_picker_post.clone() {
             let mut open = true;
             egui::Window::new("Реакция на сообщение")
