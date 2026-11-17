@@ -48,19 +48,15 @@ impl DraftStore {
                     let _ = output.send(Response::Failed(
                         "Зашифрованные черновики недоступны: запись на диск отключена".into()));
                     // Don't destroy an unreadable database by writing an empty one.
-                    let mut blocked = true;
                     while let Ok(cmd) = input.recv() {
                         match cmd {
-                            Request::Load(account) => {
-                                let _ = output.send(Response::Loaded {
-                                    account, drafts: HashMap::new()
-                                });
+                            Request::Load(_) | Request::Save { .. } | Request::Clear(_) => {
+                                let _ = output.send(Response::Failed(
+                                    "Черновики не могут быть расшифрованы; сохранение отключено".into()));
                             }
                             Request::Flush(reply) => { let _ = reply.send(()); }
-                            Request::Clear(_) | Request::Save { .. } => { blocked = true; }
                         }
                     }
-                    let _ = blocked;
                     return;
                 }
             };
