@@ -317,7 +317,7 @@ impl Api {
     }
 
 
-    pub fn upload_file(&self, channel_id: &str, source: &Path) -> Result<()> {
+    pub fn upload_file(&self, channel_id: &str, source: &Path, root_id: Option<&str>) -> Result<()> {
         if !source.is_file() { bail!("Файл не найден"); }
         let form = reqwest::blocking::multipart::Form::new()
             .text("channel_id", channel_id.to_owned())
@@ -330,7 +330,8 @@ impl Api {
         let ids: Vec<String> = upload.file_infos.into_iter().map(|f| f.id).collect();
         if ids.is_empty() { bail!("Сервер не вернул идентификатор файла"); }
         let _: Post = self.post_json("/posts",
-            &json!({"channel_id": channel_id, "message": "", "file_ids": ids}))?;
+            &json!({"channel_id": channel_id, "message": "", "file_ids": ids,
+                "root_id": root_id.unwrap_or("")}))?;
         Ok(())
     }
 

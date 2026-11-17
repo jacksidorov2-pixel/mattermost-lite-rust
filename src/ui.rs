@@ -1,6 +1,7 @@
-use std::{collections::{HashMap, HashSet}, time::Duration};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
@@ -37,6 +38,9 @@ pub struct LiteApp {
     previews: HashMap<String, egui::TextureHandle>,
     avatar_requests: HashSet<String>,
     preview_requests: HashSet<String>,
+    markdown_cache: CommonMarkCache,
+    notifications_enabled: bool,
+    last_notification: Instant,
 }
 
 impl Default for LiteApp {
@@ -61,6 +65,9 @@ impl Default for LiteApp {
             notice: String::new(), dark: true,
             avatars: HashMap::new(), previews: HashMap::new(),
             avatar_requests: HashSet::new(), preview_requests: HashSet::new(),
+            markdown_cache: CommonMarkCache::default(),
+            notifications_enabled: false,
+            last_notification: Instant::now() - Duration::from_secs(30),
         }
     }
 }
@@ -89,30 +96,6 @@ fn is_visible(ch: &Channel, team: &str, search: &str, unread_only: bool,
     (team.is_empty() || ch.team_id == team || ch.kind == "D" || ch.kind == "G")
         && (search.is_empty() || ch.label(users, me).to_lowercase().contains(search))
         && (!unread_only || unread)
-}
-
-fn markdown_light(ui: &mut egui::Ui, text: &str) {
-    let mut code = false;
-    for line in text.lines().take(160) {
-        if line.starts_with("~~~") || line.starts_with("\x60\x60\x60") {
-            code = !code;
-        } else if code {
-            ui.monospace(line);
-        } else if let Some(t) = line.strip_prefix("### ") {
-            ui.strong(t);
-        } else if let Some(t) = line.strip_prefix("## ") {
-            ui.label(RichText::new(t).size(16.0).strong());
-        } else if let Some(t) = line.strip_prefix("# ") {
-            ui.label(RichText::new(t).size(19.0).strong());
-        } else if let Some(t) = line.strip_prefix("- ") {
-            ui.label(format!("• {t}"));
-        } else if let Some(t) = line.strip_prefix("> ") {
-            ui.label(RichText::new(format!("│ {t}")).italics().color(Color32::GRAY));
-        } else {
-            ui.label(line);
-        }
-    }
-    if text.lines().count() > 160 { ui.small("… длинное сообщение сокращено"); }
 }
 
 fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str)
@@ -163,6 +146,19 @@ impl LiteApp {
                     self.me = username; self.my_id = user_id; self.notice.clear();
                 }
                 Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
+                Event::BackgroundPost(_channel_id) => {
+                    if self.notifications_enabled
+                        && self.last_notification.elapsed() >= Duration::from_secs(10) {
+                        self.last_notification = Instant::now();
+                        // No message body or channel name in OS notifications.
+                        std::thread::spawn(|| {
+                            let _ = notify_rust::Notification::new()
+                                .summary("Mattermost Lite")
+                                .body("Новое сообщение")
+                                .show();
+                        });
+                    }
+                }
                 Event::Favorites(ids) => {
                     self.favorites = ids.into_iter().collect();
                 }
@@ -445,6 +441,7 @@ impl LiteApp {
                     let available = (ui.available_width() - 205.0).clamp(150.0, 490.0);
                     let response = ui.add_sized([available, 23.0],
                         egui::TextEdit::singleline(&mut self.search_text)
+                            .id(egui::Id::new("global_search"))
                             .hint_text("Найти сообщение или канал…"));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if ui.small_button("⌕").on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
@@ -454,6 +451,10 @@ impl LiteApp {
                     }
                     if ui.small_button(if self.dark { "☼" } else { "◐" }).on_hover_text("Переключить тему").clicked() {
                         self.dark = !self.dark;
+                    }
+                    if ui.small_button(if self.notifications_enabled { "🔔" } else { "🔕" })
+                        .on_hover_text("Уведомления Windows (без содержания сообщений)").clicked() {
+                        self.notifications_enabled = !self.notifications_enabled;
                     }
                 });
             });
@@ -504,6 +505,7 @@ impl LiteApp {
                 });
                 ui.add_space(6.0);
                 ui.add(egui::TextEdit::singleline(&mut self.channel_filter)
+                    .id(egui::Id::new("channel_filter"))
                     .hint_text("⌕ Найти канал").desired_width(f32::INFINITY));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -532,6 +534,7 @@ impl LiteApp {
                     ui.separator();
                     ui.label(RichText::new("Поиск пользователей").strong().color(WHITE));
                     let input = ui.add(egui::TextEdit::singleline(&mut self.dm_query)
+                        .id(egui::Id::new("dm_search"))
                         .hint_text("Имя или логин").desired_width(f32::INFINITY));
                     let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (enter || ui.small_button("Найти").clicked())
@@ -645,7 +648,9 @@ impl LiteApp {
                                 if ui.small_button("Отмена").clicked() { action = Some(Action::CancelEdit); }
                             });
                         } else {
-                            markdown_light(ui, &post.message);
+                            // Render Markdown with clickable links, lists, bold/italic and code blocks.
+                            // Remote image fetching is disabled at compile time.
+                            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &post.message);
                         }
                         for id in &post.file_ids {
                             if let Some(texture) = self.previews.get(id) {
@@ -755,7 +760,10 @@ impl LiteApp {
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
-                self.command(Command::UploadFile { channel_id: self.channel_id.clone(), path });
+                self.command(Command::UploadFile {
+                    channel_id: self.channel_id.clone(), path,
+                    root_id: if thread { Some(self.thread_id.clone()) } else { None }
+                });
                 self.notice = "Загрузка файла…".into();
             }
         }
@@ -877,6 +885,58 @@ impl LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if self.connected && !self.channel_id.is_empty() {
+            // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
+                input.raw.dropped_files.iter()
+                    .filter_map(|file| file.path.clone()).take(10).collect()
+            });
+            if !dropped.is_empty() {
+                for path in dropped {
+                    self.command(Command::UploadFile {
+                        channel_id: self.channel_id.clone(),
+                        path,
+                        root_id: None,
+                    });
+                }
+                self.notice = "Загрузка вложений…".into();
+            }
+        }
+        if self.connected {
+            let (channels, search, dm, reload, escape) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl;
+                (
+                    ctrl && i.key_pressed(egui::Key::K),
+                    ctrl && i.key_pressed(egui::Key::F),
+                    ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
+                    ctrl && i.key_pressed(egui::Key::R),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if channels {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("channel_filter")));
+            }
+            if search {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("global_search")));
+            }
+            if dm {
+                self.new_dm = true;
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("dm_search")));
+            }
+            if reload {
+                self.command(Command::RefreshChannels);
+                if !self.channel_id.is_empty() {
+                    self.command(Command::SelectChannel(self.channel_id.clone()));
+                }
+            }
+            if escape {
+                self.new_dm = false;
+                self.search_open = false;
+                self.thread_id.clear();
+                self.thread_posts.clear();
+                self.command(Command::CloseThread);
+            }
+        }
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {
