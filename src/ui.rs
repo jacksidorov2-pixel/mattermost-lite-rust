@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -490,6 +490,68 @@ fn branding_hero(ui: &mut egui::Ui, robot: Option<&egui::TextureHandle>) {
                 });
             });
     });
+}
+
+/// Mattermost reactions arrive as an unsorted list. Aggregate and sort once
+/// before painting so hash-map iteration cannot reshuffle icons each redraw.
+fn grouped_reactions(reactions: &[PostReaction], my_id: &str) -> Vec<(String, usize, bool)> {
+    let mut counts = std::collections::BTreeMap::<String, (usize, bool)>::new();
+    for reaction in reactions {
+        let entry = counts.entry(reaction.emoji_name.clone()).or_default();
+        entry.0 += 1;
+        entry.1 |= reaction.user_id == my_id;
+    }
+    counts.into_iter().map(|(name, (count, mine))| (name, count, mine)).collect()
+}
+
+/// Each reaction is one fixed-size hit target. GIF texture changes never alter
+/// its layout, so 2+ reactions cannot jump or wrap in a different order.
+fn paint_reaction_chip(
+    ui: &mut egui::Ui, emoji: &str, count: usize, mine: bool,
+    texture: Option<egui::TextureId>, dark: bool
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(69.0, 27.0), egui::Sense::click());
+    let bg = if mine {
+        if dark { Color32::from_rgb(61, 96, 116) } else { Color32::from_rgb(219, 237, 251) }
+    } else if dark {
+        Color32::from_rgb(47, 72, 85)
+    } else {
+        Color32::from_rgb(236, 242, 246)
+    };
+    let fg = if dark { WHITE } else { Color32::from_rgb(30, 53, 68) };
+    let painter = ui.painter();
+    painter.rect_filled(rect.shrink(1.0), 6.0, bg);
+    if let Some(id) = texture {
+        let image = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(8.0, 5.0), egui::vec2(18.0, 18.0));
+        painter.image(id, image,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE);
+    } else {
+        let text = readable_reaction(emoji, ui.ctx());
+        let label = if text.chars().count() > 5 {
+            format!(":{}:", emoji.chars().take(2).collect::<String>())
+        } else { text };
+        painter.text(rect.left_center() + egui::vec2(9.0, 0.0),
+            egui::Align2::LEFT_CENTER, label,
+            egui::FontId::proportional(14.0), fg);
+    }
+    painter.text(rect.right_center() - egui::vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER, count.to_string(),
+        egui::FontId::proportional(12.0), fg);
+    response.on_hover_text(format!(":{emoji}: — {count}"))
+}
+
+fn reply_count_label(count: i64) -> String {
+    let n = count.max(0);
+    let mod10 = n % 10;
+    let mod100 = n % 100;
+    let suffix = if (11..=14).contains(&mod100) { "ответов" }
+        else if mod10 == 1 { "ответ" }
+        else if (2..=4).contains(&mod10) { "ответа" }
+        else { "ответов" };
+    format!("{n} {suffix}")
 }
 
 fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
@@ -1707,22 +1769,31 @@ impl LiteApp {
                             }
                         }
                         if !post.metadata.reactions.is_empty() {
-                            let mut counts = HashMap::<&str, usize>::new();
-                            for reaction in &post.metadata.reactions {
-                                *counts.entry(reaction.emoji_name.as_str()).or_default() += 1;
-                            }
+                            let reactions = grouped_reactions(&post.metadata.reactions, &self.my_id);
                             ui.horizontal_wrapped(|ui| {
-                                for (emoji, count) in counts {
-                                    if let Some(custom) = self.custom_emojis.iter()
-                                        .find(|custom| custom.name == emoji) {
-                                        if let Some(texture) = self.emoji_texture(&custom.id, ui.ctx()) {
-                                            ui.image((texture.id(), egui::vec2(21.0, 21.0)));
-                                        }
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (emoji, count, mine) in reactions.iter().take(24) {
+                                    let image_id = self.inline_emoji.get(emoji)
+                                        .or_else(|| self.custom_emojis.iter()
+                                            .find(|custom| custom.name == *emoji).map(|c| &c.id))
+                                        .and_then(|id| self.emoji_texture(id, ui.ctx()))
+                                        .map(|texture| texture.id());
+                                    if paint_reaction_chip(ui, emoji, *count, *mine,
+                                        image_id, self.dark).clicked() {
+                                        action = Some(Action::ReactEmoji(post.id.clone(), emoji.clone()));
                                     }
-                                    let title = format!("{} {}", readable_reaction(emoji, ui.ctx()), count);
-                                    if ui.small_button(title).on_hover_text(emoji).clicked() {
-                                        action = Some(Action::ReactEmoji(post.id.clone(), emoji.to_owned()));
-                                    }
+                                }
+                            });
+                        }
+                        if !thread && post.reply_count > 0 {
+                            ui.horizontal(|ui| {
+                                let title = reply_count_label(post.reply_count);
+                                if ui.link(format!("Обсуждение · {title}"))
+                                    .on_hover_text("Открыть ответы в треде").clicked() {
+                                    action = Some(Action::Thread(post.id.clone()));
+                                }
+                                if post.last_reply_at > 0 {
+                                    ui.weak(format!("Последний ответ: {}", time_label(post.last_reply_at)));
                                 }
                             });
                         }
@@ -2974,6 +3045,26 @@ mod tests {
         let display = super::render_standard_emoji_shortcodes_with_fallback(
             original, |_| true);
         assert!(display.contains('🚀'));
+    }
+
+    #[test]
+    fn reactions_keep_stable_order_and_selection() {
+        let items = vec![
+            crate::model::PostReaction { emoji_name: "rocket".into(), user_id: "other".into() },
+            crate::model::PostReaction { emoji_name: "heart".into(), user_id: "me".into() },
+            crate::model::PostReaction { emoji_name: "rocket".into(), user_id: "me".into() },
+        ];
+        assert_eq!(super::grouped_reactions(&items, "me"), vec![
+            ("heart".into(), 1, true), ("rocket".into(), 2, true)
+        ]);
+    }
+    #[test]
+    fn counts_replies_with_russian_pluralization() {
+        assert_eq!(super::reply_count_label(1), "1 ответ");
+        assert_eq!(super::reply_count_label(2), "2 ответа");
+        assert_eq!(super::reply_count_label(5), "5 ответов");
+        assert_eq!(super::reply_count_label(21), "21 ответ");
+        assert_eq!(super::reply_count_label(12), "12 ответов");
     }
 
     #[test]
