@@ -976,6 +976,7 @@ impl LiteApp {
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
+                        self.refresh_dm_identities(true);
                     }
                     self.users.extend(users);
                 }
@@ -1091,7 +1092,12 @@ impl LiteApp {
             return;
         }
         self.last_presence_refresh = Instant::now();
-        let ids = direct_peer_ids(&self.channels, &self.my_id, 40);
+        let mut ids = direct_peer_ids(&self.channels, &self.my_id, 30);
+        for post in self.posts.iter().rev().take(14)
+            .chain(self.thread_posts.iter().rev().take(6)) {
+            if !post.user_id.is_empty() { ids.push(post.user_id.clone()); }
+        }
+        ids.sort(); ids.dedup(); ids.truncate(48);
         for id in &ids {
             if self.avatar_requests.len() < 48 &&
                 self.avatar_requests.insert(id.clone()) {
@@ -1851,8 +1857,21 @@ impl LiteApp {
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
         egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
+            let mut previous_date = String::new();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
+                if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
+                    let date = date.with_timezone(&Local).format("%d.%m.%Y").to_string();
+                    if previous_date != date {
+                        previous_date = date.clone();
+                        ui.add_space(7.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(date).size(11.5)
+                                .color(theme_color(self.dark, MUTED)));
+                        });
+                        ui.add_space(7.0);
+                    }
+                }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "Участник".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
@@ -1862,7 +1881,14 @@ impl LiteApp {
                         draw_avatar(ui, &user, &post.user_id);
                     }
                     ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width().max(140.0));
                         ui.horizontal_wrapped(|ui| {
+                            if let Some(status) = self.user_statuses.get(&post.user_id) {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(9.0, 12.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.6,
+                                    presence_color(status));
+                            }
                             if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                 action = Some(Action::Profile(post.user_id.clone()));
                             }
