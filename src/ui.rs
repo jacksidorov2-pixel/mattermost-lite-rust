@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -34,6 +34,7 @@ impl EmojiAnimation {
 
 pub struct LiteApp {
     worker: Worker,
+    zoom_factor: f32, font_status: String,
     server: String, login: String, password: String, otp: String, token: String,
     token_mode: bool, connecting: bool, connected: bool,
     me: String, my_id: String, my_handle: String,
@@ -101,6 +102,7 @@ impl Default for LiteApp {
     fn default() -> Self {
         Self {
             worker: Worker::start(),
+            zoom_factor: 1.0, font_status: String::new(),
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
@@ -173,6 +175,19 @@ enum Action {
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
     JumpThread { channel_id: String, root_id: String, post_id: String },
+}
+
+fn next_zoom(current: f32, change: i32) -> f32 {
+    (((current + change as f32 * 0.1).clamp(0.8, 1.6)) * 10.0).round() / 10.0
+}
+
+fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
+    let raw = emoji_symbol(name);
+    if raw.starts_with(':') || font_support::emoji_supported(ctx, &raw) {
+        raw
+    } else {
+        format!(":{name}:")
+    }
 }
 
 fn initials(text: &str) -> String {
@@ -356,7 +371,52 @@ fn emoji_symbol(name: &str) -> String {
 
 /// Display Unicode emoji shortcodes in the timeline, but preserve code spans
 /// and unknown (including server-custom) names instead of corrupting content.
+/// Make directly pasted emoji sequences readable when the active font cannot
+/// draw them. Respect fenced and inline code, and preserve other Unicode text.
+fn readable_literal_emojis(message: &str, mut supported: impl FnMut(&str) -> bool) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut output = String::with_capacity(message.len());
+    let mut fenced = false;
+    for line in message.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("~~~") || trimmed.starts_with("```") {
+            fenced = !fenced;
+            output.push_str(line);
+            continue;
+        }
+        if fenced { output.push_str(line); continue; }
+        let mut in_code = false;
+        for grapheme in line.graphemes(true) {
+            if grapheme == "`" { in_code = !in_code; }
+            if !in_code {
+                if let Some(emoji) = emojis::get(grapheme) {
+                    if !supported(grapheme) {
+                        if let Some(shortcode) = emoji.shortcode() {
+                            output.push(':');
+                            output.push_str(shortcode);
+                            output.push(':');
+                        } else {
+                            output.push_str("[emoji]");
+                        }
+                        continue;
+                    }
+                }
+            }
+            output.push_str(grapheme);
+        }
+    }
+    output
+}
+
 fn render_standard_emoji_shortcodes(message: &str) -> String {
+    render_standard_emoji_shortcodes_with_fallback(message, |_| true)
+}
+
+/// Display Unicode only when the active font covers the sequence.
+/// Unknown and unsupported emoji stay readable as :shortcode: instead of □.
+fn render_standard_emoji_shortcodes_with_fallback(
+    message: &str, mut supported: impl FnMut(&str) -> bool
+) -> String {
     let mut output = String::with_capacity(message.len());
     let mut remaining = message;
     let mut inside_code = false;
@@ -374,7 +434,13 @@ fn render_standard_emoji_shortcodes(message: &str) -> String {
                     && code.bytes().all(|c| c.is_ascii_alphanumeric()
                         || matches!(c, b'_' | b'+' | b'-')) {
                     if let Some(emoji) = emojis::get_by_shortcode(code) {
-                        output.push_str(emoji.as_str());
+                        if supported(emoji.as_str()) {
+                            output.push_str(emoji.as_str());
+                        } else {
+                            output.push(':');
+                            output.push_str(code);
+                            output.push(':');
+                        }
                         remaining = &remaining[length + 2..];
                         continue;
                     }
@@ -1161,7 +1227,7 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("⋮").color(MUTED).size(20.0));
                     ui.separator();
-                    ui.label(RichText::new("▤").color(MUTED).size(16.0));
+                    ui.label(RichText::new("MM").color(MUTED).size(12.0));
                     ui.menu_button(RichText::new(format!("{}  ▾", current_team)).color(WHITE), |ui| {
                         if ui.button("Все команды").clicked() {
                             switch_team = Some(String::new());
@@ -1177,20 +1243,24 @@ impl LiteApp {
                     ui.separator();
                     ui.label(RichText::new("Mattermost Lite").color(WHITE).size(12.0));
                     ui.add_space(7.0);
-                    ui.label(RichText::new("＋").color(MUTED).size(16.0));
+                    ui.add_space(5.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let symbol = match self.my_status.as_str() {
-                            "online" => "🟢", "away" => "🟡", "dnd" => "🔴", _ => "⚪",
+                        let (status_name, status_color) = match self.my_status.as_str() {
+                            "online" => ("В сети", Color32::from_rgb(57, 192, 104)),
+                            "away" => ("Отошёл", Color32::from_rgb(241, 193, 61)),
+                            "dnd" => ("Не беспокоить", Color32::from_rgb(230, 87, 93)),
+                            _ => ("Не в сети", Color32::from_gray(160)),
                         };
                         let display_name = if self.custom_label.is_empty() {
                             self.me.clone()
                         } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
-                        ui.menu_button(format!("{symbol} {display_name}"), |ui| {
+                        ui.colored_label(status_color, "●").on_hover_text(status_name);
+                        ui.menu_button(format!("{display_name}"), |ui| {
                             for (status, title) in [
-                                ("online", "🟢 В сети"),
-                                ("away", "🟡 Отошёл"),
-                                ("dnd", "🔴 Не беспокоить"),
-                                ("offline", "⚪ Не в сети"),
+                                ("online", "В сети"),
+                                ("away", "Отошёл"),
+                                ("dnd", "Не беспокоить"),
+                                ("offline", "Не в сети"),
                             ] {
                                 if ui.button(title).clicked() {
                                     self.command(Command::SetMyStatus(status.into()));
@@ -1198,7 +1268,7 @@ impl LiteApp {
                                 }
                             }
                             ui.separator();
-                            if ui.button("✎ Установить пользовательский статус").clicked() {
+                            if ui.button("Установить пользовательский статус").clicked() {
                                 self.custom_open = true;
                                 ui.close_menu();
                             }
@@ -1206,6 +1276,23 @@ impl LiteApp {
                                 self.command(Command::ClearCustomStatus);
                                 ui.close_menu();
                             }
+                            ui.separator();
+                            ui.label(format!("Масштаб интерфейса: {}%", (self.zoom_factor * 100.0).round() as u32));
+                            ui.horizontal(|ui| {
+                                if ui.small_button("-").on_hover_text("Уменьшить").clicked() {
+                                    self.zoom_factor = next_zoom(self.zoom_factor, -1);
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                                if ui.small_button("100%").on_hover_text("Сбросить масштаб").clicked() {
+                                    self.zoom_factor = 1.0;
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                                if ui.small_button("+").on_hover_text("Увеличить").clicked() {
+                                    self.zoom_factor = next_zoom(self.zoom_factor, 1);
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                            });
+                            ui.small(&self.font_status);
                         });
                     });
                 });
@@ -1219,11 +1306,11 @@ impl LiteApp {
                 }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    if ui.small_button("▦  Channels").clicked() {
+                    if ui.small_button("Каналы").clicked() {
                         self.search_open = false;
                     }
                     ui.add_space(8.0);
-                    if ui.small_button("⊕").on_hover_text("Каталог публичных каналов").clicked() {
+                    if native_icons::button(ui, UiIcon::Add).on_hover_text("Каталог публичных каналов").clicked() {
                         let team_id = if self.team_id.is_empty() {
                             self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
                         } else { self.team_id.clone() };
@@ -1233,7 +1320,7 @@ impl LiteApp {
                             self.command(Command::ExploreChannels { team_id, search: String::new() });
                         }
                     }
-                    if ui.small_button("↻").on_hover_text("Обновить список каналов").clicked() {
+                    if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить список каналов").clicked() {
                         self.command(Command::RefreshChannels);
                     }
                     ui.add_space(8.0);
@@ -1243,24 +1330,24 @@ impl LiteApp {
                             .id(egui::Id::new("global_search"))
                             .hint_text("Найти сообщение или канал…"));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if ui.small_button("⌕").on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
-                    if ui.small_button("⚙").on_hover_text("Фильтры поиска").clicked() {
+                    if native_icons::button(ui, UiIcon::Search).on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
+                    if native_icons::button(ui, UiIcon::Settings).on_hover_text("Фильтры поиска").clicked() {
                         self.search_filters_open = !self.search_filters_open;
                     }
                     if ui.small_button("@").on_hover_text("Поиск упоминаний").clicked() {
                         self.search_text = "@" .to_owned() + &self.me;
                         self.search();
                     }
-                    if ui.small_button(if self.dark { "☼" } else { "◐" }).on_hover_text("Переключить тему").clicked() {
+                    if ui.small_button(if self.dark { "Светлая" } else { "Тёмная" }).on_hover_text("Переключить тему").clicked() {
                         self.dark = !self.dark;
                     }
-                    if ui.small_button("😀")
+                    if native_icons::button(ui, UiIcon::Emoji)
                         .on_hover_text("Каталог и загрузка эмодзи").clicked() {
                         self.custom_gallery_open = true;
                         self.custom_emoji_page = 0;
                         self.command(Command::LoadCustomEmojis(0));
                     }
-                    if ui.small_button(if self.notifications_enabled { "🔔" } else { "🔕" })
+                    if native_icons::button(ui, if self.notifications_enabled { UiIcon::Bell } else { UiIcon::Muted })
                         .on_hover_text("Уведомления Windows (без содержания сообщений)").clicked() {
                         self.notifications_enabled = !self.notifications_enabled;
                     }
@@ -1323,7 +1410,7 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}  ▾", team_name)).strong().color(WHITE).size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("＋").on_hover_text("Открыть каталог каналов").clicked() {
+                        if native_icons::button(ui, UiIcon::Add).on_hover_text("Открыть каталог каналов").clicked() {
                             let team_id = if self.team_id.is_empty() {
                                 self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
                             } else { self.team_id.clone() };
@@ -1338,10 +1425,10 @@ impl LiteApp {
                 ui.add_space(6.0);
                 ui.add(egui::TextEdit::singleline(&mut self.channel_filter)
                     .id(egui::Id::new("channel_filter"))
-                    .hint_text("⌕ Найти канал").desired_width(f32::INFINITY));
+                    .hint_text("Найти канал").desired_width(f32::INFINITY));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.unread_only, RichText::new("▣ Обсуждения").strong())
+                    if ui.selectable_label(self.unread_only, RichText::new("Непрочитанные").strong())
                         .on_hover_text("Показать только непрочитанные").clicked() {
                         self.unread_only = !self.unread_only;
                     }
@@ -1351,7 +1438,7 @@ impl LiteApp {
                     }
                 });
                 ui.add_space(5.0);
-                if ui.small_button("↳ Отслеживаемые обсуждения").clicked() {
+                if ui.small_button("Отслеживаемые треды").clicked() {
                     let team_id = if self.team_id.is_empty() {
                         self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
                     } else { self.team_id.clone() };
@@ -1362,10 +1449,10 @@ impl LiteApp {
                     } else { self.notice = "Сначала выбери команду".into(); }
                 }
                 ui.horizontal(|ui| {
-                    if ui.small_button("＋ Новый диалог").clicked() {
+                    if ui.small_button("+ Новый диалог").clicked() {
                         self.new_dm = !self.new_dm;
                     }
-                    if ui.small_button("▣ Сохранённые").clicked() {
+                    if ui.small_button("Сохранённые").clicked() {
                         self.saved_view = true;
                         self.search_open = true;
                         self.search_loading = true;
@@ -1401,7 +1488,7 @@ impl LiteApp {
                     }
                     ui.separator();
                 }
-                ui.label(RichText::new("▸  Черновики (в этом сеансе)").color(MUTED).size(11.5));
+                ui.label(RichText::new("Черновики (в этом сеансе)").color(MUTED).size(11.5));
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
@@ -1529,7 +1616,10 @@ impl LiteApp {
     /// compose the surrounding Markdown fragments and small native image widgets.
     /// Fenced code is left untouched rather than treated as emoji markup.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
-        let message = render_standard_emoji_shortcodes(source);
+        let message = render_standard_emoji_shortcodes_with_fallback(source,
+            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
+        let message = readable_literal_emojis(&message,
+            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
         if message.contains("`") || message.contains("~~~") {
             // Avoid interpreting code spans or fenced code as custom emojis.
             // Single-line inline-code outside a shortcode does not affect normal rendering.
@@ -1612,7 +1702,7 @@ impl LiteApp {
                             if let Some(texture) = self.previews.get(id) {
                                 ui.image((texture.id(), texture.size_vec2()));
                             }
-                            if ui.small_button("📎 Скачать вложение").on_hover_text(id).clicked() {
+                            if ui.small_button("Скачать вложение").on_hover_text(id).clicked() {
                                 action = Some(Action::File(id.clone()));
                             }
                         }
@@ -1629,7 +1719,7 @@ impl LiteApp {
                                             ui.image((texture.id(), egui::vec2(21.0, 21.0)));
                                         }
                                     }
-                                    let title = format!("{} {}", emoji_symbol(emoji), count);
+                                    let title = format!("{} {}", readable_reaction(emoji, ui.ctx()), count);
                                     if ui.small_button(title).on_hover_text(emoji).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), emoji.to_owned()));
                                     }
@@ -1638,19 +1728,22 @@ impl LiteApp {
                         }
                         ui.horizontal(|ui| {
                             if post.is_pinned {
-                                ui.label(RichText::new("📌 Закреплено").color(MUTED).size(11.0));
+                                ui.label(RichText::new("Закреплено").color(MUTED).size(11.0));
                             }
-                            if !thread && ui.small_button("↳ Ответить").clicked() {
+                            if !thread && ui.small_button("Ответить").clicked() {
                                 action = Some(Action::Thread(if post.root_id.is_empty() {
                                     post.id.clone()
                                 } else { post.root_id.clone() }));
                             }
-                            ui.menu_button("☺", |ui| {
+                            ui.menu_button("Реакции", |ui| {
                                 for (symbol, id) in [
                                     ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
                                     ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
                                 ] {
-                                    if ui.button(symbol).clicked() {
+                                    let displayed = if font_support::emoji_supported(ui.ctx(), symbol) {
+                                        symbol.to_owned()
+                                    } else { format!(":{id}:") };
+                                    if ui.button(displayed).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
                                         ui.close_menu();
                                     }
@@ -1669,7 +1762,7 @@ impl LiteApp {
                                     ui.close_menu();
                                 }
                             });
-                            ui.menu_button("⋯", |ui| {
+                            ui.menu_button("...", |ui| {
                                 let currently_saved = self.saved_ids.contains(&post.id);
                                 if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
                                     action = Some(Action::Saved(post.id.clone(), !currently_saved));
@@ -1760,18 +1853,18 @@ impl LiteApp {
                         ("I", "Вставить курсив", "*курсив*"),
                         ("S", "Вставить зачёркнутый текст", "~~текст~~"),
                         ("{}", "Вставить код", "`код`"),
-                        ("≡", "Вставить список", "\n- пункт списка"),
-                        ("❞", "Вставить цитату", "\n> цитата"),
-                        ("🔗", "Вставить ссылку", "[ссылка](https://)"),
+                        ("List", "Вставить список", "\n- пункт списка"),
+                        ("Quote", "Вставить цитату", "\n> цитата"),
+                        ("Link", "Вставить ссылку", "[ссылка](https://)"),
                     ] {
                         if ui.small_button(label).on_hover_text(tooltip).clicked() {
                             insert = Some(snippet);
                         }
                     }
-                    if ui.small_button("📎").on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!pending && !draft.trim().is_empty(),
-                            egui::Button::new("➤").fill(ACTIVE))
+                            egui::Button::new("Отправить").fill(ACTIVE))
                             .on_hover_text("Отправить").clicked() { send = true; }
                     });
                 });
@@ -1873,16 +1966,16 @@ impl LiteApp {
                         .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
                     ui.label(RichText::new(&title).size(15.0).strong().color(WHITE));
                     ui.add_space(10.0);
-                    if ui.small_button("♧").on_hover_text("Участники канала").clicked() {
+                    if native_icons::button(ui, UiIcon::Users).on_hover_text("Участники канала").clicked() {
                         open_members = true;
                     }
-                    if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
+                    if native_icons::button(ui, UiIcon::Pin).on_hover_text("Закреплённые сообщения").clicked() {
                         open_pinned = true;
                     }
-                    if ui.small_button("🔖").on_hover_text("Закладки канала").clicked() {
+                    if native_icons::button(ui, UiIcon::Bookmark).on_hover_text("Закладки канала").clicked() {
                         open_bookmarks = true;
                     }
-                    ui.menu_button("⋯", |ui| {
+                    ui.menu_button("...", |ui| {
                         if ui.button("Настройки канала…").clicked() {
                             open_settings = true;
                             ui.close_menu();
@@ -1892,12 +1985,12 @@ impl LiteApp {
                             ui.close_menu();
                         }
                     });
-                    if ui.small_button("⌕").on_hover_text("Поиск по этому каналу").clicked() {
+                    if native_icons::button(ui, UiIcon::Search).on_hover_text("Поиск по этому каналу").clicked() {
                         self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
                         self.search();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("↻").on_hover_text("Обновить переписку").clicked() {
+                        if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить переписку").clicked() {
                             self.command(Command::SelectChannel(self.channel_id.clone()));
                         }
                     });
@@ -2202,7 +2295,7 @@ impl LiteApp {
                                     ui.label(label);
                                 }
                                 if bookmark.kind == "link"
-                                    && ui.small_button("✎").on_hover_text("Изменить").clicked() {
+                                    && ui.small_button("Ред.").on_hover_text("Изменить").clicked() {
                                     edit = Some(bookmark.clone());
                                 }
                                 if bookmark.kind != "board"
@@ -2306,15 +2399,15 @@ impl LiteApp {
                     if self.emoji_tab == 0 {
                         const CATEGORIES: [(&str, Option<emojis::Group>); 10] = [
                             ("Все", None),
-                            ("😀", Some(emojis::Group::SmileysAndEmotion)),
-                            ("👋", Some(emojis::Group::PeopleAndBody)),
-                            ("🐼", Some(emojis::Group::AnimalsAndNature)),
-                            ("🍕", Some(emojis::Group::FoodAndDrink)),
-                            ("🚀", Some(emojis::Group::TravelAndPlaces)),
-                            ("⚽", Some(emojis::Group::Activities)),
-                            ("💡", Some(emojis::Group::Objects)),
-                            ("✨", Some(emojis::Group::Symbols)),
-                            ("🏳", Some(emojis::Group::Flags))
+                            ("Лица", Some(emojis::Group::SmileysAndEmotion)),
+                            ("Люди", Some(emojis::Group::PeopleAndBody)),
+                            ("Природа", Some(emojis::Group::AnimalsAndNature)),
+                            ("Еда", Some(emojis::Group::FoodAndDrink)),
+                            ("Поездки", Some(emojis::Group::TravelAndPlaces)),
+                            ("Спорт", Some(emojis::Group::Activities)),
+                            ("Вещи", Some(emojis::Group::Objects)),
+                            ("Символы", Some(emojis::Group::Symbols)),
+                            ("Флаги", Some(emojis::Group::Flags))
                         ];
                         ui.horizontal_wrapped(|ui| {
                             for (i, (title, _)) in CATEGORIES.iter().enumerate() {
@@ -2341,8 +2434,15 @@ impl LiteApp {
                             ui.horizontal_wrapped(|ui| {
                                 for emoji in &matches {
                                     let Some(shortcode) = emoji.shortcode() else { continue; };
+                                    let supported = font_support::emoji_supported(ui.ctx(), emoji.as_str());
+                                    let caption = if supported {
+                                        emoji.as_str().to_owned()
+                                    } else {
+                                        shortcode.chars().take(4).collect::<String>().to_uppercase()
+                                    };
+                                    let size = if supported { 23.0 } else { 11.0 };
                                     if ui.add_sized([41.0, 39.0],
-                                        egui::Button::new(RichText::new(emoji.as_str()).size(23.0)))
+                                        egui::Button::new(RichText::new(caption).size(size)))
                                         .on_hover_text(format!(":{}: — {}", shortcode, emoji.name()))
                                         .clicked() {
                                         selected = Some(shortcode.to_owned());
@@ -2705,7 +2805,7 @@ impl LiteApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("User ID:").color(MUTED));
                         ui.monospace(&user.id);
-                        if ui.small_button("⧉ Скопировать ID").clicked() {
+                        if ui.small_button("Скопировать ID").clicked() {
                             ui.ctx().copy_text(user.id.clone());
                         }
                     });
@@ -2802,6 +2902,18 @@ impl eframe::App for LiteApp {
                 self.command(Command::CloseThread);
             }
         }
+        let requested_zoom = ctx.input(|i| {
+            if !i.modifiers.ctrl { return 0; }
+            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) { 1 }
+            else if i.key_pressed(egui::Key::Minus) { -1 }
+            else if i.key_pressed(egui::Key::Num0) { 100 }
+            else { 0 }
+        });
+        if requested_zoom != 0 {
+            self.zoom_factor = if requested_zoom == 100 { 1.0 }
+                else { next_zoom(self.zoom_factor, requested_zoom) };
+            ctx.set_zoom_factor(self.zoom_factor);
+        }
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {
@@ -2826,7 +2938,12 @@ pub fn launch() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Mattermost Lite — Rust", options,
-        Box::new(|_cc| Ok(Box::new(LiteApp::default()))))
+        Box::new(|cc| {
+            let report = font_support::install(&cc.egui_ctx);
+            let mut app = LiteApp::default();
+            app.font_status = report;
+            Ok(Box::new(app))
+        }))
 }
 
 #[cfg(test)]
@@ -2834,6 +2951,37 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn unsupported_pasted_emoji_are_readable_and_code_is_preserved() {
+        let text = "Привет 🚀! `🚀`";
+        let converted = super::readable_literal_emojis(text, |_| false);
+        assert!(converted.starts_with("Привет :rocket:! "));
+        assert!(converted.ends_with("`🚀`"));
+        let block = "```\n🚀\n```";
+        assert_eq!(super::readable_literal_emojis(block, |_| false), block);
+        assert_eq!(super::readable_literal_emojis("Русский текст", |_| false),
+            "Русский текст");
+    }
+
+    #[test]
+    fn unsupported_emoji_remain_readable() {
+        let original = "Нужно :rocket: :thumbsup:";
+        let output = super::render_standard_emoji_shortcodes_with_fallback(
+            original, |_| false);
+        assert_eq!(output, original);
+        let original = "Готово :rocket:";
+        let display = super::render_standard_emoji_shortcodes_with_fallback(
+            original, |_| true);
+        assert!(display.contains('🚀'));
+    }
+
+    #[test]
+    fn ui_zoom_is_bounded() {
+        assert_eq!(super::next_zoom(1.0, 1), 1.1);
+        assert_eq!(super::next_zoom(0.8, -1), 0.8);
+        assert_eq!(super::next_zoom(1.6, 1), 1.6);
+    }
 
     #[test]
     fn markdown_formats_unicode_selection_and_can_toggle_off() {

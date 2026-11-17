@@ -1,6 +1,6 @@
 [package]
 name = "mattermost-lite-rust"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 license = "MIT"
 description = "Experimental native low-memory Mattermost client for Windows"
@@ -18,6 +18,7 @@ notify-rust = { version = "=4.18.2", default-features = false }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 emojis = "=0.9.1"
+unicode-segmentation = "1.12"
 
 [profile.release]
 opt-level = 3
