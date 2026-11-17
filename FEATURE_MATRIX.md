@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.6 status |
+| Area | Current v0.7 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Implemented |
 | Team selection / user status menu | Implemented; status set via API |
@@ -21,7 +21,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | File upload/download | Implemented via native OS dialogs, streaming HTTP | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
-| Channel member list, invites and user profiles | First 100 members, member invitations, profile and presence lookups |
+| Channel member list, invites and user profiles | First 100 members, member invitations, profile and presence lookups | 
+| Channel properties and desktop notifications | Native edit dialog with server authorization; user notification mode stored by channel |
 | Search highlighting | Planned | 
 | Jump to a specific search/saved post | Implemented with bounded before/after context and scrolling |
 | Desktop notifications | Opt-in generic Windows toasts for incoming background posts; no message text or channel names in OS toast; native tray and sounds still planned |
