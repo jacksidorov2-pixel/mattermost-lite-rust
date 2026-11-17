@@ -53,6 +53,10 @@ pub struct ChannelBookmark {
 pub struct CustomEmoji {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub creator_id: String,
+    #[serde(default)]
+    pub create_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -291,6 +295,14 @@ mod tests {
         ).unwrap();
         assert_eq!(link.kind, "link");
         assert_eq!(file.file_id, "file1");
+    }
+
+    #[test]
+    fn custom_emoji_tracks_uploader() {
+        let found: CustomEmoji = serde_json::from_str(
+            r#"{"id":"abc","name":"my_cat","creator_id":"alice","create_at":123}"#).unwrap();
+        assert_eq!(found.creator_id, "alice");
+        assert_eq!(found.create_at, 123);
     }
 
     #[test]
