@@ -2,19 +2,19 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.11 status |
+| Area | Current v0.12 status |
 |---|---|
-| Server login by username/password, optional MFA code, personal token | Implemented |
+| Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites and server-defined categories fetched per team, fallback grouping for unsupported servers |
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
-| Thread replies in right panel | Implemented; native mark-thread-unread for followed threads |
+| Thread replies in right panel | Thread replies filtered from channel timeline, reply search result opens matching thread |
 | Followed threads and follow/unfollow | Server-backed first page (up to 60) with thread open and follow/unfollow; pagination pending |
 | Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
 | Edit / delete own messages | Implemented; server permissions apply |
-| Emoji reactions and counters | Native searchable popular/custom emoji picker, manual shortcode, reaction toggling and counters; custom images not rendered in picker |
+| Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
 | Native Markdown rendering | CommonMark viewer with tables, links, code, lists and formatting; proprietary post types incomplete |
 | Unread counts | API-based where supported; periodically refreshed |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
@@ -24,7 +24,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | File upload/download | Implemented via native OS dialogs, streaming HTTP | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
-| Channel member list, invites and user profiles | First 100 members, member invitations, permission-controlled member removal with confirmation, profile and presence lookups | 
+| Channel member list, invites and user profiles | Profile displays copyable Mattermost user ID, roles/creator metadata where API permits; channel members and permission-controlled management | 
 | Channel properties and desktop notifications | Native edit dialog with server authorization; user notification mode stored by channel |
 | Search highlighting | Planned | 
 | Jump to a specific search/saved post | Implemented with bounded before/after context and scrolling |
