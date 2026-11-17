@@ -1884,7 +1884,8 @@ impl LiteApp {
                         draw_avatar(ui, &user, &post.user_id);
                     }
                     ui.vertical(|ui| {
-                        ui.set_max_width(ui.available_width().max(140.0));
+                        let body_width = ui.available_width().max(140.0);
+                        ui.set_max_width(body_width);
                         ui.horizontal_wrapped(|ui| {
                             if let Some(status) = self.user_statuses.get(&post.user_id) {
                                 let (dot, _) = ui.allocate_exact_size(
