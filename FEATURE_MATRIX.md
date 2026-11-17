@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.13 status |
+| Area | Current v0.14 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -45,3 +45,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Custom emoji shortcodes in plain and simple Markdown text are resolved asynchronously and displayed as native thumbnail textures.
 - Gallery and reactions use animated GIF previews with bounded decoding (24 frames, 48px thumbnails, at most 10 animated caches).
 - Standard Unicode emoji continue rendering with Windows font coverage. Complex Markdown spans containing inline custom emoji, emoji search across all server pages and long GIF playback are not yet pixel-identical to desktop Mattermost.
+
+## v0.14 font and icon parity
+- Windows Segoe UI/Symbol/Emoji runtime font fallback using locally installed OS fonts; no fonts bundled.
+- Critical icon-only toolbar actions use native vector drawing with no glyph dependencies.
+- Standard shortcode reactions and catalog emoji use font-coverage checks and readable fallbacks.
+- Client-wide UI zoom 80–160% (Ctrl++, Ctrl+-, Ctrl+0) and profile controls.
+- Remaining: full-color emoji shaping in all Windows font versions, color emoji sequences pasted directly into messages, system tray, calls/screenshare, fully editable Boards/Playbooks.
