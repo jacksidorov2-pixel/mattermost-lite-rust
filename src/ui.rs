@@ -124,6 +124,7 @@ enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), ReactEmoji(String, String), EmojiPicker(String),
+    Quote(String, bool),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
 }
@@ -167,6 +168,12 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
         draft.push(' ');
     }
     draft.push_str(snippet);
+}
+
+fn quote_message(input: &str) -> String {
+    input.lines().take(40).map(|line| {
+        format!("> {}", line.chars().take(240).collect::<String>())
+    }).collect::<Vec<_>>().join("\n")
 }
 
 fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, files: bool) -> String {
@@ -596,6 +603,12 @@ impl LiteApp {
                 self.emoji_picker_post = Some(post_id);
                 self.emoji_query.clear();
                 self.emoji_results.clear();
+            },
+            Action::Quote(message, thread) => {
+                let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+                if !draft.is_empty() && !draft.ends_with('\n') { draft.push('\n'); }
+                draft.push_str(&quote_message(&message));
+                draft.push_str("\n\n");
             },
             Action::Edit(id, text) => { self.editing_id = id; self.editing_text = text; }
             Action::Save(id) => {
@@ -1137,6 +1150,14 @@ impl LiteApp {
                                     action = Some(Action::MarkUnread(post.id.clone()));
                                     ui.close_menu();
                                 }
+                                if ui.button("Цитировать в ответе").clicked() {
+                                    action = Some(Action::Quote(post.message.clone(), thread));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Копировать текст").clicked() {
+                                    ui.ctx().copy_text(post.message.clone());
+                                    ui.close_menu();
+                                }
                             });
                             if is_mine {
                                 if ui.small_button("Изменить").clicked() {
@@ -1243,6 +1264,9 @@ impl LiteApp {
                     self.mention_users.clear();
                 }
             }
+        }
+        if active && !pending && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
+            send = true;
         }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
@@ -1914,6 +1938,12 @@ mod tests {
         assert_eq!(text, "Готово **важно**");
         super::append_markdown_snippet(&mut text, "\n- пункт");
         assert!(text.ends_with("\n- пункт"));
+    }
+
+    #[test]
+    fn quote_limits_length_and_formats_multiline() {
+        assert_eq!(super::quote_message("один\nдва"), "> один\n> два");
+        assert!(super::quote_message(&"a".repeat(300)).len() <= 242);
     }
 
     #[test]
