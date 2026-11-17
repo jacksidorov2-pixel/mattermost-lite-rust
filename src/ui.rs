@@ -320,17 +320,53 @@ fn active_mention(text: &str) -> Option<String> {
     }
 }
 
-fn emoji_symbol(name: &str) -> &str {
-    match name {
-        "thumbsup" | "+1" => "👍",
-        "eyes" => "👀",
-        "white_check_mark" => "✅",
-        "heart" => "❤️",
-        "tada" => "🎉",
-        "smile" => "😄",
-        _ => "☺",
-    }
+fn emoji_symbol(name: &str) -> String {
+    let fallback = match name {
+        "thumbsup" | "+1" => Some("👍"),
+        "thumbsdown" | "-1" => Some("👎"),
+        "white_check_mark" => Some("✅"),
+        "heart" => Some("❤️"),
+        "tada" => Some("🎉"),
+        _ => None,
+    };
+    fallback.or_else(|| emojis::get_by_shortcode(name).map(|item| item.as_str()))
+        .map(str::to_owned).unwrap_or_else(|| format!(":{name}:"))
 }
+
+/// Display Unicode emoji shortcodes in the timeline, but preserve code spans
+/// and unknown (including server-custom) names instead of corrupting content.
+fn render_standard_emoji_shortcodes(message: &str) -> String {
+    let mut output = String::with_capacity(message.len());
+    let mut remaining = message;
+    let mut inside_code = false;
+    while !remaining.is_empty() {
+        if remaining.starts_with('`') {
+            inside_code = !inside_code;
+            output.push('`');
+            remaining = &remaining[1..];
+            continue;
+        }
+        if !inside_code && remaining.starts_with(':') {
+            if let Some(length) = remaining[1..].find(':') {
+                let code = &remaining[1..length + 1];
+                if !code.is_empty() && code.len() <= 64
+                    && code.bytes().all(|c| c.is_ascii_alphanumeric()
+                        || matches!(c, b'_' | b'+' | b'-')) {
+                    if let Some(emoji) = emojis::get_by_shortcode(code) {
+                        output.push_str(emoji.as_str());
+                        remaining = &remaining[length + 2..];
+                        continue;
+                    }
+                }
+            }
+        }
+        let character = remaining.chars().next().unwrap_or_default();
+        output.push(character);
+        remaining = &remaining[character.len_utf8()..];
+    }
+    output
+}
+
 
 fn branding_hero(ui: &mut egui::Ui, robot: Option<&egui::TextureHandle>) {
     ui.vertical_centered(|ui| {
@@ -1417,7 +1453,8 @@ impl LiteApp {
                         } else {
                             // Render Markdown with clickable links, lists, bold/italic and code blocks.
                             // Remote image fetching is disabled at compile time.
-                            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &post.message);
+                            let message = render_standard_emoji_shortcodes(&post.message);
+                            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
                         }
                         for id in &post.file_ids {
                             if let Some(texture) = self.previews.get(id) {
@@ -1434,6 +1471,12 @@ impl LiteApp {
                             }
                             ui.horizontal_wrapped(|ui| {
                                 for (emoji, count) in counts {
+                                    if let Some(custom) = self.custom_emojis.iter()
+                                        .find(|custom| custom.name == emoji) {
+                                        if let Some(texture) = self.emoji_images.get(&custom.id) {
+                                            ui.image((texture.id(), egui::vec2(21.0, 21.0)));
+                                        }
+                                    }
                                     let title = format!("{} {}", emoji_symbol(emoji), count);
                                     if ui.small_button(title).on_hover_text(emoji).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), emoji.to_owned()));
@@ -2730,6 +2773,15 @@ mod tests {
         assert_eq!(super::active_mention("Hi @alice "), None);
         assert_eq!(super::active_mention("a@alice"), None);
         assert_eq!(super::active_mention("test @"), None);
+    }
+
+    #[test]
+    fn shortcode_display_preserves_code_and_unknown_custom_names() {
+        assert_eq!(super::render_standard_emoji_shortcodes(
+            "Привет :rocket: `лог :rocket:` :my_company_emoji:"),
+            "Привет 🚀 `лог :rocket:` :my_company_emoji:");
+        assert_eq!(super::emoji_symbol("rocket"), "🚀");
+        assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
     }
 
     #[test]
