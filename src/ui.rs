@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread}, worker::{Command, Event, Worker}};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -19,7 +19,7 @@ pub struct LiteApp {
     worker: Worker,
     server: String, login: String, password: String, otp: String, token: String,
     token_mode: bool, connecting: bool, connected: bool,
-    me: String, my_id: String,
+    me: String, my_id: String, my_handle: String,
     teams: Vec<Team>, team_id: String,
     sidebar_team: String, sidebar_categories: Vec<SidebarCategory>,
     category_collapsed: HashMap<String, bool>,
@@ -47,6 +47,8 @@ pub struct LiteApp {
     jump_target: Option<String>, jump_mode: bool,
     channel_filter: String, search_text: String,
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
+    search_filters_open: bool, search_only_me: bool, search_only_channel: bool,
+    search_has_files: bool, active_search_query: String,
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     sending: bool, sending_thread: bool,
@@ -59,7 +61,8 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
-    reaction_input: String,
+    reaction_input: String, emoji_picker_post: Option<String>,
+    emoji_query: String, emoji_results: Vec<CustomEmoji>,
 }
 
 impl Default for LiteApp {
@@ -69,6 +72,7 @@ impl Default for LiteApp {
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
+            my_handle: String::new(),
             teams: vec![], team_id: String::new(),
             sidebar_team: String::new(), sidebar_categories: vec![],
             category_collapsed: HashMap::new(), channels: vec![],
@@ -98,6 +102,8 @@ impl Default for LiteApp {
             jump_target: None, jump_mode: false,
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
+            search_filters_open: false, search_only_me: false, search_only_channel: false,
+            search_has_files: false, active_search_query: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             sending: false, sending_thread: false,
@@ -108,7 +114,8 @@ impl Default for LiteApp {
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
-            reaction_input: String::new(),
+            reaction_input: String::new(), emoji_picker_post: None,
+            emoji_query: String::new(), emoji_results: vec![],
         }
     }
 }
@@ -116,7 +123,7 @@ impl Default for LiteApp {
 enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
-    Channel(String), File(String), ReactEmoji(String, String),
+    Channel(String), File(String), ReactEmoji(String, String), EmojiPicker(String),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
 }
@@ -162,6 +169,20 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     draft.push_str(snippet);
 }
 
+fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, files: bool) -> String {
+    let mut terms = vec![text.trim().to_owned()];
+    let is_safe = |name: &str| !name.is_empty() && name.len() <= 64 &&
+        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+    if let Some(name) = from.filter(|v| is_safe(v)) {
+        terms.push(format!("from:{name}"));
+    }
+    if let Some(name) = in_channel.filter(|v| is_safe(v)) {
+        terms.push(format!("in:{name}"));
+    }
+    if files { terms.push("has:files".into()); }
+    terms.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 fn active_mention(text: &str) -> Option<String> {
     if text.chars().last().is_some_and(char::is_whitespace) { return None; }
     let word = text.rsplit(char::is_whitespace).next()?;
@@ -204,30 +225,36 @@ impl LiteApp {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
-                Event::Connected { username, user_id } => {
+                Event::Connected { username, user_id, handle } => {
                     self.connected = true; self.connecting = false;
-                    self.me = username; self.my_id = user_id; self.notice.clear();
+                    self.me = username; self.my_id = user_id;
+                    self.my_handle = handle; self.notice.clear();
                 }
                 Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
-                Event::BackgroundPost(channel_id) => {
-                    let notification_mode = self.membership.get(&channel_id)
+                Event::BackgroundPost { channel_id, mentioned, direct } => {
+                    let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
                         .map(String::as_str).unwrap_or("default");
-                    // Generic toasts cannot discriminate mention-only events yet.
-                    // Do not notify in 'none' or 'mention' mode.
-                    if self.notifications_enabled
-                        && notification_mode != "none"
-                        && notification_mode != "mention"
-                        && self.last_notification.elapsed() >= Duration::from_secs(10) {
+                    let mention_worthy = mentioned || direct;
+                    let allowed = match mode {
+                        "none" => false,
+                        "mention" => mention_worthy,
+                        _ => true,
+                    };
+                    if self.notifications_enabled && self.my_status != "dnd"
+                        && allowed && self.last_notification.elapsed() >= Duration::from_secs(10) {
                         self.last_notification = Instant::now();
-                        // No message body or channel name in OS notifications.
-                        std::thread::spawn(|| {
+                        let text = if mention_worthy { "Новое упоминание или личное сообщение" }
+                            else { "Новое сообщение" };
+                        // Never send message body, channel title or sender identity to the OS.
+                        std::thread::spawn(move || {
                             let _ = notify_rust::Notification::new()
-                                .summary("Mattermost Lite")
-                                .body("Новое сообщение")
-                                .show();
+                                .summary("Mattermost Lite").body(text).show();
                         });
                     }
+                }
+                Event::EmojiResults(results) => {
+                    self.emoji_results = results;
                 }
                 Event::Directory { team_id, channels } => {
                     if self.directory_team == team_id {
@@ -464,6 +491,8 @@ impl LiteApp {
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
+                    self.my_handle.clear(); self.emoji_picker_post = None;
+                    self.emoji_results.clear(); self.search_filters_open = false;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
                     self.search_posts.clear(); self.search_open = false;
                     self.saved_view = false; self.pinned_view = false;
@@ -531,10 +560,17 @@ impl LiteApp {
     }
 
     fn search(&mut self) {
-        if self.search_text.trim().is_empty() { return; }
+        let channel = if self.search_only_channel {
+            self.channels.iter().find(|c| c.id == self.channel_id)
+                .map(|ch| ch.name.as_str())
+        } else { None };
+        let me = if self.search_only_me { Some(self.my_handle.as_str()) } else { None };
+        let terms = build_search_query(&self.search_text, me, channel, self.search_has_files);
+        if terms.is_empty() { return; }
+        self.active_search_query = terms.clone();
         self.search_open = true; self.search_loading = true;
         self.thread_id.clear();
-        self.command(Command::Search(self.search_text.trim().to_owned()));
+        self.command(Command::Search(terms));
     }
 
     fn send(&mut self, thread: bool) {
@@ -556,6 +592,11 @@ impl LiteApp {
             }
             Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
             Action::ReactEmoji(id, emoji) => self.command(Command::React { post_id: id, emoji }),
+            Action::EmojiPicker(post_id) => {
+                self.emoji_picker_post = Some(post_id);
+                self.emoji_query.clear();
+                self.emoji_results.clear();
+            },
             Action::Edit(id, text) => { self.editing_id = id; self.editing_text = text; }
             Action::Save(id) => {
                 if !self.editing_text.trim().is_empty() {
