@@ -1876,6 +1876,103 @@ impl LiteApp {
             });
     }
 
+    fn render_custom_emoji_gallery(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("Корпоративные эмодзи")
+            .open(&mut open).default_width(590.0).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Корпоративные эмодзи");
+                    if ui.button("↻").on_hover_text("Обновить").clicked() {
+                        self.command(Command::LoadCustomEmojis(self.custom_emoji_page));
+                    }
+                });
+                ui.small("Изображения и авторы загружаются с вашего сервера Mattermost.");
+                ui.separator();
+                ui.label("Добавить свой эмодзи");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.emoji_upload_name)
+                        .hint_text("имя_эмодзи").desired_width(230.0));
+                    if ui.button("Выбрать PNG / JPG / GIF…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Изображения", &["png", "jpg", "jpeg", "gif"])
+                            .pick_file() {
+                            self.command(Command::UploadCustomEmoji {
+                                name: self.emoji_upload_name.clone(), path
+                            });
+                        }
+                    }
+                });
+                ui.small("До 512 КБ · Имя без пробелов · Доступность загрузки определяется настройками сервера");
+                ui.separator();
+                let mut open_creator = None;
+                let mut delete = None;
+                let mut load_ids = vec![];
+                egui::ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
+                    for emoji in self.custom_emojis.iter() {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(texture) = self.emoji_images.get(&emoji.id) {
+                                ui.image((texture.id(), egui::vec2(34.0, 34.0)));
+                            } else if self.emoji_image_requested.len() + load_ids.len() < 48
+                                && !self.emoji_image_requested.contains(&emoji.id) {
+                                load_ids.push(emoji.id.clone());
+                            }
+                            ui.strong(format!(":{}:", emoji.name));
+                            if !emoji.creator_id.is_empty() {
+                                let user = self.emoji_creators.get(&emoji.creator_id)
+                                    .map(String::as_str).unwrap_or(&emoji.creator_id);
+                                if ui.link(format!("Загрузил: {user}")).clicked() {
+                                    open_creator = Some(emoji.creator_id.clone());
+                                }
+                            }
+                            if emoji.creator_id == self.my_id
+                                && ui.small_button("Удалить").clicked() {
+                                delete = Some((emoji.id.clone(), emoji.name.clone()));
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+                if let Some(id) = open_creator { self.command(Command::LoadUserProfile(id)); }
+                if let Some(item) = delete { self.emoji_delete_confirm = Some(item); }
+                for id in load_ids {
+                    if self.emoji_image_requested.insert(id.clone()) {
+                        self.command(Command::LoadEmojiImage(id));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.custom_emoji_page > 0,
+                        egui::Button::new("← Ранее")).clicked() {
+                        self.custom_emoji_page -= 1;
+                        self.command(Command::LoadCustomEmojis(self.custom_emoji_page));
+                    }
+                    ui.label(format!("Страница {}", self.custom_emoji_page + 1));
+                    if ui.add_enabled(self.custom_emojis.len() >= 72
+                        && self.custom_emoji_page < 100, egui::Button::new("Далее →")).clicked() {
+                        self.custom_emoji_page += 1;
+                        self.command(Command::LoadCustomEmojis(self.custom_emoji_page));
+                    }
+                });
+            });
+        self.custom_gallery_open = open;
+        if let Some((id, name)) = self.emoji_delete_confirm.clone() {
+            let mut confirm = true;
+            egui::Window::new("Удалить эмодзи?")
+                .open(&mut confirm).collapsible(false).show(ctx, |ui| {
+                    ui.label(format!("Удалить :{}: с сервера?", name));
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            self.command(Command::DeleteCustomEmoji(id.clone()));
+                            self.emoji_delete_confirm = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.emoji_delete_confirm = None;
+                        }
+                    });
+                });
+            if !confirm { self.emoji_delete_confirm = None; }
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
         if self.bookmarks_open {
             let mut open = true;
@@ -1997,51 +2094,119 @@ impl LiteApp {
         }
         if let Some(post_id) = self.emoji_picker_post.clone() {
             let mut open = true;
-            egui::Window::new("Реакция на сообщение")
-                .open(&mut open).default_width(410.0).show(ctx, |ui| {
-                    ui.label("Популярные реакции");
-                    let mut chosen: Option<String> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for (icon, name) in [
-                            ("👍", "thumbsup"), ("👎", "thumbsdown"), ("✅", "white_check_mark"),
-                            ("👀", "eyes"), ("❤️", "heart"), ("🎉", "tada"),
-                            ("😄", "smile"), ("🚀", "rocket"), ("🔥", "fire"),
-                            ("👏", "clap"), ("💯", "100"), ("😕", "confused"),
-                            ("🤔", "thinking"), ("😂", "joy"), ("🙏", "pray"),
-                            ("💪", "muscle"), ("⭐", "star"), ("❗", "exclamation"),
-                            ("🚨", "rotating_light"), ("🐛", "bug"), ("🛠", "hammer_and_wrench")
-                        ] {
-                            if ui.small_button(icon).on_hover_text(name).clicked() {
-                                chosen = Some(name.to_owned());
-                            }
+            egui::Window::new("Выбрать реакцию")
+                .open(&mut open).default_width(500.0).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.emoji_tab, 0, "Все эмодзи");
+                        ui.selectable_value(&mut self.emoji_tab, 1, "Корпоративные");
+                        if ui.small_button("Управление").clicked() {
+                            self.custom_gallery_open = true;
+                            self.custom_emoji_page = 0;
+                            self.command(Command::LoadCustomEmojis(0));
                         }
                     });
                     ui.separator();
-                    ui.label("Поиск корпоративных эмодзи по имени");
-                    ui.horizontal(|ui| {
-                        let input = ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
-                            .hint_text("Начни вводить имя").desired_width(260.0));
-                        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (enter || ui.small_button("Найти").clicked())
-                            && self.emoji_query.trim().chars().count() >= 2 {
-                            self.emoji_results.clear();
-                            self.command(Command::SearchEmoji(self.emoji_query.clone()));
-                        }
-                    });
                     let mut selected: Option<String> = None;
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                        for emoji in &self.emoji_results {
-                            if ui.button(format!(":{}:", emoji.name)).clicked() {
-                                selected = Some(emoji.name.clone());
+                    let mut load_ids: Vec<String> = vec![];
+                    if self.emoji_tab == 0 {
+                        const CATEGORIES: [(&str, Option<emojis::Group>); 10] = [
+                            ("Все", None),
+                            ("😀", Some(emojis::Group::SmileysAndEmotion)),
+                            ("👋", Some(emojis::Group::PeopleAndBody)),
+                            ("🐼", Some(emojis::Group::AnimalsAndNature)),
+                            ("🍕", Some(emojis::Group::FoodAndDrink)),
+                            ("🚀", Some(emojis::Group::TravelAndPlaces)),
+                            ("⚽", Some(emojis::Group::Activities)),
+                            ("💡", Some(emojis::Group::Objects)),
+                            ("✨", Some(emojis::Group::Symbols)),
+                            ("🏳", Some(emojis::Group::Flags))
+                        ];
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, (title, _)) in CATEGORIES.iter().enumerate() {
+                                if ui.selectable_label(self.emoji_category == i, *title).clicked() {
+                                    self.emoji_category = i;
+                                    self.emoji_visible = 120;
+                                }
                             }
+                        });
+                        ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                            .hint_text("Поиск по названию или shortcode")
+                            .desired_width(f32::INFINITY));
+                        let category = CATEGORIES[self.emoji_category.min(9)].1;
+                        let needle = self.emoji_query.trim().to_ascii_lowercase();
+                        // One Unicode metadata iterator; only a small visible window is rendered.
+                        let matches: Vec<_> = emojis::iter().filter(|emoji| {
+                            category.is_none_or(|cat| emoji.group() == cat)
+                                && emoji.shortcode().is_some()
+                                && (needle.is_empty()
+                                    || emoji.name().to_ascii_lowercase().contains(&needle)
+                                    || emoji.shortcode().is_some_and(|name| name.contains(&needle)))
+                        }).take(self.emoji_visible).collect();
+                        egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for emoji in &matches {
+                                    let Some(shortcode) = emoji.shortcode() else { continue; };
+                                    if ui.add_sized([41.0, 39.0],
+                                        egui::Button::new(RichText::new(emoji.as_str()).size(23.0)))
+                                        .on_hover_text(format!(":{}: — {}", shortcode, emoji.name()))
+                                        .clicked() {
+                                        selected = Some(shortcode.to_owned());
+                                    }
+                                }
+                            });
+                        });
+                        if matches.len() == self.emoji_visible && ui.small_button("Показать ещё").clicked() {
+                            self.emoji_visible = (self.emoji_visible + 120).min(2500);
                         }
-                    });
-                    if let Some(name) = selected.or(chosen) {
+                    } else {
+                        ui.label("Эмодзи, добавленные сотрудниками");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                                .hint_text("Поиск корпоративных эмодзи")
+                                .desired_width(270.0));
+                            if ui.button("Найти").clicked() {
+                                self.command(Command::SearchEmoji(self.emoji_query.clone()));
+                            }
+                        });
+                        let page_items: Vec<_> = if self.emoji_query.trim().chars().count() >= 2
+                            && !self.emoji_results.is_empty() {
+                            self.emoji_results.clone()
+                        } else { self.custom_emojis.clone() };
+                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                            for emoji in page_items.iter().take(60) {
+                                ui.horizontal(|ui| {
+                                    if let Some(texture) = self.emoji_images.get(&emoji.id) {
+                                        ui.image((texture.id(), egui::vec2(29.0, 29.0)));
+                                    } else if self.emoji_image_requested.len() + load_ids.len() < 50
+                                        && !self.emoji_image_requested.contains(&emoji.id) {
+                                        load_ids.push(emoji.id.clone());
+                                    }
+                                    if ui.button(format!(":{}:", emoji.name)).clicked() {
+                                        selected = Some(emoji.name.clone());
+                                    }
+                                    if !emoji.creator_id.is_empty() {
+                                        let uploader = self.emoji_creators.get(&emoji.creator_id)
+                                            .map(String::as_str).unwrap_or(&emoji.creator_id);
+                                        ui.small(format!("Автор: {}", uploader));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    for id in load_ids {
+                        if self.emoji_image_requested.insert(id.clone()) {
+                            self.command(Command::LoadEmojiImage(id));
+                        }
+                    }
+                    if let Some(name) = selected {
                         self.command(Command::React { post_id: post_id.clone(), emoji: name });
                         self.emoji_picker_post = None;
                     }
                 });
             if !open { self.emoji_picker_post = None; }
+        }
+        if self.custom_gallery_open {
+            self.render_custom_emoji_gallery(ctx);
         }
         if self.custom_open {
             let mut open = true;
