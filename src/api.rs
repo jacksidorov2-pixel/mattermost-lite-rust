@@ -21,6 +21,15 @@ struct UploadedFile { id: String }
 #[derive(Deserialize)]
 struct FileDetails { name: String }
 
+fn emoji_name(value: &str) -> Result<&str> {
+    let value = value.trim().trim_matches(':');
+    if value.is_empty() || value.len() > 64 ||
+        !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+') {
+        bail!("Некорректное имя эмодзи");
+    }
+    Ok(value)
+}
+
 fn safe_file_id(id: &str) -> Result<()> {
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         bail!("Некорректный идентификатор вложения");
@@ -269,10 +278,7 @@ impl Api {
             .any(|r| r.user_id == self.me.id && r.emoji_name == emoji);
         if mine {
             safe_file_id(&post.id)?;
-            let emoji = emoji.trim_start_matches(':');
-            if !emoji.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+') {
-                bail!("Некорректное имя эмодзи");
-            }
+            let emoji = emoji_name(emoji)?;
             response_ok(self.client.delete(self.url(&format!(
                 "/users/{}/posts/{}/reactions/{emoji}", self.me.id, post.id)))
                 .bearer_auth(&self.token).send().context("Не удалось снять реакцию")?)?;
@@ -427,6 +433,26 @@ impl Api {
         Ok(page.threads)
     }
 
+    pub fn mark_post_unread(&self, post_id: &str) -> Result<()> {
+        safe_file_id(post_id)?;
+        response_ok(self.client.post(self.url(&format!(
+            "/users/{}/posts/{post_id}/set_unread", self.me.id
+        ))).bearer_auth(&self.token).send()
+            .context("Не удалось пометить сообщение непрочитанным")?)?;
+        Ok(())
+    }
+
+    pub fn mark_thread_unread(&self, team_id: &str, root_id: &str, post_id: &str) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(root_id)?;
+        safe_file_id(post_id)?;
+        response_ok(self.client.post(self.url(&format!(
+            "/users/{}/teams/{team_id}/threads/{root_id}/set_unread/{post_id}", self.me.id
+        ))).bearer_auth(&self.token).send()
+            .context("Не удалось пометить обсуждение непрочитанным")?)?;
+        Ok(())
+    }
+
     pub fn set_thread_following(&self, team_id: &str, root_id: &str, follow: bool) -> Result<()> {
         safe_file_id(team_id)?;
         safe_file_id(root_id)?;
@@ -533,6 +559,8 @@ impl Api {
     }
 
     pub fn react(&self, post_id: &str, emoji: &str) -> Result<()> {
+        safe_file_id(post_id)?;
+        let emoji = emoji_name(emoji)?;
         response_ok(self.client.post(self.url("/reactions"))
             .bearer_auth(&self.token)
             .json(&json!({"post_id": post_id, "user_id": self.me.id, "emoji_name": emoji}))
@@ -620,7 +648,16 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_base;
+    use super::{normalize_base, emoji_name};
+
+    #[test]
+    fn normalizes_and_checks_emoji_short_names() {
+        assert_eq!(emoji_name(":thumbsup:").unwrap(), "thumbsup");
+        assert!(emoji_name("custom_emoji-2026").is_ok());
+        assert!(emoji_name("../bad").is_err());
+        assert!(emoji_name("").is_err());
+        assert!(emoji_name(&"a".repeat(65)).is_err());
+    }
 
     #[test]
     fn denies_remote_plain_http() { assert!(normalize_base("http://example.com").is_err()); }
