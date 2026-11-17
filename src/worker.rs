@@ -406,9 +406,11 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     match api.upload_file(&channel_id, &path, root_id.as_deref()) {
                         Ok(()) => {
                             let _ = events.send(Event::OperationDone("Вложение отправлено".into()));
-                            last_posts.clear();
                             if channel == channel_id {
                                 let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                            }
+                            if root_id.as_deref() == Some(thread_root.as_str()) {
+                                let _ = emit_thread(api, &thread_root, &events, &mut last_thread);
                             }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Загрузка файла: {err}"))); }
