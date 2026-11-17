@@ -59,6 +59,7 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
+    reaction_input: String,
 }
 
 impl Default for LiteApp {
@@ -107,6 +108,7 @@ impl Default for LiteApp {
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
+            reaction_input: String::new(),
         }
     }
 }
@@ -115,7 +117,7 @@ enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), ReactEmoji(String, String),
-    Saved(String, bool), Pin(String, bool), Profile(String),
+    Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
 }
 
@@ -151,6 +153,14 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
 }
 
+
+fn append_markdown_snippet(draft: &mut String, snippet: &str) {
+    if !draft.is_empty() && !snippet.starts_with('\n')
+        && draft.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        draft.push(' ');
+    }
+    draft.push_str(snippet);
+}
 
 fn active_mention(text: &str) -> Option<String> {
     if text.chars().last().is_some_and(char::is_whitespace) { return None; }
@@ -567,6 +577,7 @@ impl LiteApp {
             Action::Pin(post_id, pin) => {
                 self.command(Command::PinPost { post_id, pin });
             }
+            Action::MarkUnread(post_id) => self.command(Command::MarkPostUnread(post_id)),
             Action::File(file_id) => self.command(Command::FileName(file_id)),
         }
     }
@@ -1032,6 +1043,15 @@ impl LiteApp {
                                         ui.close_menu();
                                     }
                                 }
+                                ui.separator();
+                                ui.add(egui::TextEdit::singleline(&mut self.reaction_input)
+                                    .hint_text("Имя эмодзи, например rocket").desired_width(185.0));
+                                if ui.button("Поставить реакцию").clicked() {
+                                    let emoji = self.reaction_input.trim().trim_matches(':').to_owned();
+                                    action = Some(Action::ReactEmoji(post.id.clone(), emoji));
+                                    self.reaction_input.clear();
+                                    ui.close_menu();
+                                }
                             });
                             ui.menu_button("⋯", |ui| {
                                 let currently_saved = self.saved_ids.contains(&post.id);
@@ -1046,6 +1066,10 @@ impl LiteApp {
                                 if ui.button("Скопировать ссылку").clicked() {
                                     let link = format!("{}/_redirect/pl/{}", self.server.trim_end_matches('/'), post.id);
                                     ui.ctx().copy_text(link);
+                                    ui.close_menu();
+                                }
+                                if ui.button("Пометить как непрочитанное").clicked() {
+                                    action = Some(Action::MarkUnread(post.id.clone()));
                                     ui.close_menu();
                                 }
                             });
@@ -1084,6 +1108,7 @@ impl LiteApp {
         let mut send = false;
         let mut attach = false;
         let mut active = false;
+        let mut insert: Option<&'static str> = None;
         egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
             .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .inner_margin(egui::Margin::symmetric(9, 7))
@@ -1094,7 +1119,19 @@ impl LiteApp {
                     .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" });
                 active = ui.add_enabled(!pending, editor).has_focus();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("B    𝘐    S    H    ⦿").color(MUTED));
+                    for (label, tooltip, snippet) in [
+                        ("B", "Вставить жирный Markdown", "**жирный текст**"),
+                        ("I", "Вставить курсив", "*курсив*"),
+                        ("S", "Вставить зачёркнутый текст", "~~текст~~"),
+                        ("{}", "Вставить код", "`код`"),
+                        ("≡", "Вставить список", "\n- пункт списка"),
+                        ("❞", "Вставить цитату", "\n> цитата"),
+                        ("🔗", "Вставить ссылку", "[ссылка](https://)"),
+                    ] {
+                        if ui.small_button(label).on_hover_text(tooltip).clicked() {
+                            insert = Some(snippet);
+                        }
+                    }
                     if ui.small_button("📎").on_hover_text("Прикрепить файл").clicked() { attach = true; }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!pending && !draft.trim().is_empty(),
@@ -1103,6 +1140,10 @@ impl LiteApp {
                     });
                 });
             });
+        if let Some(snippet) = insert {
+            let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+            append_markdown_snippet(draft, snippet);
+        }
         if active {
             let text = if thread { &self.thread_draft } else { &self.draft };
             let current = active_mention(text).unwrap_or_default();
@@ -1375,6 +1416,7 @@ impl LiteApp {
                     ui.separator();
                     let mut selected: Option<(String, String)> = None;
                     let mut unfollow: Option<String> = None;
+                    let mut unread: Option<(String, String)> = None;
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
                         for thread in &self.followed_threads {
                             let Some(post) = &thread.post else { continue; };
@@ -1390,6 +1432,9 @@ impl LiteApp {
                                 if ui.small_button("Не следить").clicked() {
                                     unfollow = Some(thread.id.clone());
                                 }
+                                if ui.small_button("Непрочит.").clicked() {
+                                    unread = Some((thread.id.clone(), post.id.clone()));
+                                }
                             });
                             ui.separator();
                         }
@@ -1398,6 +1443,11 @@ impl LiteApp {
                         self.command(Command::SetThreadFollowing {
                             team_id: self.followed_team.clone(),
                             root_id, follow: false
+                        });
+                    }
+                    if let Some((root_id, post_id)) = unread {
+                        self.command(Command::MarkThreadUnread {
+                            team_id: self.followed_team.clone(), root_id, post_id
                         });
                     }
                     if let Some((channel_id, root_id)) = selected {
@@ -1743,6 +1793,15 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn markdown_toolbar_inserts_snippets() {
+        let mut text = "Готово".to_string();
+        super::append_markdown_snippet(&mut text, "**важно**");
+        assert_eq!(text, "Готово **важно**");
+        super::append_markdown_snippet(&mut text, "\n- пункт");
+        assert!(text.ends_with("\n- пункт"));
+    }
 
     #[test]
     fn mention_parsing_respects_word_boundaries() {
