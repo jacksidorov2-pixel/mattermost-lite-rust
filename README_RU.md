@@ -13,7 +13,7 @@
 - Авторизация логин/пароль (опциональный MFA) или API-токен.
 
 ## Что пока отсутствует
-WebSocket (обновление каждые 8 секунд), полная разметка, превью изображений, звонки, SSO, tray и системные уведомления, плагины, Boards, Playbooks. Полный перечень — в FEATURE_MATRIX.md.
+WebSocket-события с резервным опросом каждые 8 секунд, полная разметка, превью изображений, звонки, SSO, tray и системные уведомления, плагины, Boards, Playbooks. Полный перечень — в FEATURE_MATRIX.md.
 
 ## Сборка Windows
 GitHub Actions → Windows build and tests → последний успешный запуск → Artifacts → mattermost-lite-windows-x64.

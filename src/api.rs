@@ -250,6 +250,15 @@ impl Api {
         Ok(())
     }
 
+    pub fn websocket_credentials(&self) -> (String, String) {
+        let host = if self.base.starts_with("https://") {
+            self.base.replacen("https://", "wss://", 1)
+        } else {
+            self.base.replacen("http://", "ws://", 1)
+        };
+        (format!("{host}/api/v4/websocket"), self.token.clone())
+    }
+
     pub fn logout(&self) {
         if self.login_session {
             let _ = self.client.post(self.url("/users/logout"))

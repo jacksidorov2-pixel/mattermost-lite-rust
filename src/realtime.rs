@@ -1,0 +1,103 @@
+//! WebSocket change notifications. REST remains the source of truth and polling is the fallback.
+use std::{
+    sync::{mpsc::Sender, Arc, atomic::{AtomicBool, Ordering}},
+    thread,
+    time::{Duration, Instant},
+};
+use serde_json::{json, Value};
+use tungstenite::{connect, Message, Error};
+use tungstenite::stream::MaybeTlsStream;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal {
+    ChangedChannel(String),
+    RefreshSidebar,
+}
+
+fn signal_from_message(raw: &str) -> Option<Signal> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let event = v.get("event")?.as_str()?;
+    match event {
+        "posted" | "post_edited" | "post_deleted" | "reaction_added" |
+        "reaction_removed" | "thread_updated" | "post_unread" => {
+            let direct = v.pointer("/broadcast/channel_id")
+                .and_then(Value::as_str).unwrap_or_default();
+            if !direct.is_empty() { return Some(Signal::ChangedChannel(direct.to_string())); }
+            // Mattermost sometimes only includes the serialized post in data.post.
+            let serialized = v.pointer("/data/post").and_then(Value::as_str)?;
+            let post: Value = serde_json::from_str(serialized).ok()?;
+            post.get("channel_id").and_then(Value::as_str)
+                .map(|id| Signal::ChangedChannel(id.to_string()))
+        }
+        "channel_created" | "channel_deleted" | "direct_added" |
+        "group_added" | "channel_updated" | "channel_member_updated" |
+        "user_added" | "user_removed" => Some(Signal::RefreshSidebar),
+        _ => None,
+    }
+}
+
+pub fn start(url: String, token: String, events: Sender<Signal>, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok((mut socket, _)) = connect(url.as_str()) {
+                // Prevent read() from holding the thread after logout.
+                match socket.get_mut() {
+                    MaybeTlsStream::Plain(stream) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    }
+                    MaybeTlsStream::Rustls(stream) => {
+                        let _ = stream.sock.set_read_timeout(Some(Duration::from_secs(1)));
+                    }
+                    _ => {}
+                }
+                let auth = json!({"seq":1, "action":"authentication_challenge", "data":{"token":token}});
+                if socket.send(Message::Text(auth.to_string().into())).is_ok() {
+                    let mut last_ping = Instant::now();
+                    while !stop.load(Ordering::Relaxed) {
+                        if last_ping.elapsed() > Duration::from_secs(30) {
+                            if socket.send(Message::Ping(Vec::new().into())).is_err() { break; }
+                            last_ping = Instant::now();
+                        }
+                        match socket.read() {
+                            Ok(Message::Text(text)) => {
+                                if let Some(event) = signal_from_message(&text) {
+                                    if events.send(event).is_err() { break; }
+                                }
+                            }
+                            Ok(Message::Close(_)) => break,
+                            Ok(_) => {}
+                            Err(Error::Io(err))
+                                if err.kind() == std::io::ErrorKind::TimedOut ||
+                                   err.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let _ = socket.close(None);
+            }
+            // Reconnect on transient network errors; polling still works if WS is disabled.
+            for _ in 0..30 {
+                if stop.load(Ordering::Relaxed) { break; }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn processes_post_notifications() {
+        let data = r#"{"event":"posted","broadcast":{"channel_id":"channelA"},"data":{}}"#;
+        assert_eq!(signal_from_message(data), Some(Signal::ChangedChannel("channelA".into())));
+    }
+    #[test]
+    fn rejects_invalid_json() {
+        assert_eq!(signal_from_message("not a json object"), None);
+    }
+    #[test]
+    fn refreshes_sidebar_for_new_direct() {
+        assert_eq!(signal_from_message(r#"{"event":"direct_added"}"#), Some(Signal::RefreshSidebar));
+    }
+}

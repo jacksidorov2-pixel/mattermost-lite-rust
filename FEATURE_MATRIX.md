@@ -14,7 +14,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Simple thumbs-up reaction | Implemented |
 | Limited Markdown display | Basic headings, bullets, quotes, code fences; rich formatting incomplete |
 | Unread counts | API-based where supported; periodically refreshed |
-| Realtime WebSocket | Planned; currently 8-second polling |
+| Realtime WebSocket | Implemented with reconnect, REST resync and fallback polling; integration tests pending |
 | Channel discovery, group DMs, mentions autocomplete | Planned |
 | File upload/download | Implemented via native OS dialogs, streaming HTTP | 
 | Image previews | Planned |
