@@ -484,6 +484,19 @@ impl Api {
         self.post_json("/users/status/ids", &ids)
     }
 
+    /// Standard Mattermost typing endpoint. This sends a presence signal only;
+    /// no draft body, text fragment or attachment is transmitted.
+    pub fn publish_typing(&self, channel_id: &str, root_id: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        if !root_id.is_empty() { safe_file_id(root_id)?; }
+        response_ok(self.client.post(self.url("/users/me/typing"))
+            .bearer_auth(&self.token)
+            .json(&json!({"channel_id": channel_id, "parent_id": root_id}))
+            .timeout(Duration::from_secs(3))
+            .send().context("Не удалось отправить индикатор ввода")?)?;
+        Ok(())
+    }
+
     pub fn user_status(&self, user_id: &str) -> Result<UserStatus> {
         safe_file_id(user_id)?;
         self.get(&format!("/users/{user_id}/status"))
