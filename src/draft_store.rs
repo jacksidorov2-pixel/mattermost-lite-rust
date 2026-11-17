@@ -129,10 +129,18 @@ impl Drop for DraftStore {
 fn valid_account(account: &str) -> bool {
     !account.is_empty() && account.len() <= 256 && !account.contains('\0')
 }
+fn valid_id(id: &str) -> bool {
+    id.len() >= 4 && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 fn valid_key(key: &str) -> bool {
-    let id = key.strip_prefix("c:").or_else(|| key.strip_prefix("t:"));
-    id.is_some_and(|id| id.len() >= 4 && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    if let Some(id) = key.strip_prefix("c:") { return valid_id(id); }
+    if let Some(ids) = key.strip_prefix("t:") {
+        if let Some((channel_id, root_id)) = ids.split_once(':') {
+            return valid_id(channel_id) && valid_id(root_id);
+        }
+    }
+    false
 }
 pub fn filter_drafts(drafts: HashMap<String, String>) -> HashMap<String, String> {
     let mut keys: Vec<_> = drafts.into_iter()
@@ -201,13 +209,13 @@ mod tests {
     fn bounds_and_validates_private_drafts() {
         let mut items = HashMap::new();
         items.insert("c:channel_1".into(), "Привет".into());
-        items.insert("t:thread_2".into(), "Ответ".into());
+        items.insert("t:channel_1:thread_2".into(), "Ответ".into());
         items.insert("wrong".into(), "should not store".into());
         items.insert("c:oversized".into(), "x".repeat(MAX_TEXT_BYTES + 1));
         let filtered = filter_drafts(items);
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered["c:channel_1"], "Привет");
-        assert_eq!(filtered["t:thread_2"], "Ответ");
+        assert_eq!(filtered["t:channel_1:thread_2"], "Ответ");
         assert!(valid_account("https://example.test|user_1"));
         assert!(!valid_account(""));
     }
