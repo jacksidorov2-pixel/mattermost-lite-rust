@@ -30,6 +30,10 @@ pub struct LiteApp {
     draft: String, thread_draft: String, sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
+    avatars: HashMap<String, egui::TextureHandle>,
+    previews: HashMap<String, egui::TextureHandle>,
+    avatar_requests: HashSet<String>,
+    preview_requests: HashSet<String>,
 }
 
 impl Default for LiteApp {
@@ -49,6 +53,8 @@ impl Default for LiteApp {
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
+            avatars: HashMap::new(), previews: HashMap::new(),
+            avatar_requests: HashSet::new(), preview_requests: HashSet::new(),
         }
     }
 }
@@ -102,6 +108,19 @@ fn markdown_light(ui: &mut egui::Ui, text: &str) {
     if text.lines().count() > 160 { ui.small("… длинное сообщение сокращено"); }
 }
 
+fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str)
+    -> Option<egui::TextureHandle> {
+    // Prevent unusually large image dimensions from causing high allocations.
+    let dimensions = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if dimensions.0 > 4096 || dimensions.1 > 4096 { return None; }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let scaled = decoded.thumbnail(max_px, max_px).to_rgba8();
+    let size = [scaled.width() as usize, scaled.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, scaled.as_raw());
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
 fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
     let colors = [
         Color32::from_rgb(99, 125, 151), Color32::from_rgb(133, 99, 155),
@@ -117,7 +136,7 @@ fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
 impl LiteApp {
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
 
-    fn events(&mut self) {
+    fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
                 Event::Connected { username, user_id } => {
@@ -135,17 +154,37 @@ impl LiteApp {
                     self.membership = members.into_iter().map(|m| (m.channel_id.clone(),m)).collect();
                 }
                 Event::Posts { channel_id, posts, users } => {
-                    if channel_id == self.channel_id { self.posts = posts; }
+                    if channel_id == self.channel_id {
+                        self.schedule_images(&posts);
+                        self.posts = posts;
+                    }
                     self.users.extend(users);
                 }
                 Event::Thread { root_id, posts, users } => {
-                    if root_id == self.thread_id { self.thread_posts = posts; }
+                    if root_id == self.thread_id {
+                        self.schedule_images(&posts);
+                        self.thread_posts = posts;
+                    }
                     self.users.extend(users);
                 }
                 Event::SearchResults { posts, users } => {
                     self.search_posts = posts;
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
+                }
+                Event::AvatarBytes { user_id, bytes } => {
+                    if self.avatars.len() < 50 {
+                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
+                            self.avatars.insert(user_id, texture);
+                        }
+                    }
+                }
+                Event::ThumbnailBytes { file_id, bytes } => {
+                    if self.previews.len() < 15 {
+                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
+                            self.previews.insert(file_id, texture);
+                        }
+                    }
                 }
                 Event::FileName { file_id, name } => {
                     let suggested = std::path::Path::new(&name).file_name()
@@ -173,10 +212,27 @@ impl LiteApp {
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.favorites.clear(); self.search_posts.clear(); self.search_open = false;
+                    self.avatars.clear(); self.previews.clear();
+                    self.avatar_requests.clear(); self.preview_requests.clear();
                 }
                 Event::Error(e) => {
                     self.notice = e; self.connecting = false;
                     self.sending = false; self.sending_thread = false; self.search_loading = false;
+                }
+            }
+        }
+    }
+
+    fn schedule_images(&mut self, posts: &[Post]) {
+        for post in posts {
+            if self.avatar_requests.len() < 48
+                && self.avatar_requests.insert(post.user_id.clone()) {
+                self.command(Command::LoadAvatar(post.user_id.clone()));
+            }
+            for id in &post.file_ids {
+                if self.preview_requests.len() >= 14 { break; }
+                if self.preview_requests.insert(id.clone()) {
+                    self.command(Command::LoadThumbnail(id.clone()));
                 }
             }
         }
@@ -472,7 +528,11 @@ impl LiteApp {
                 let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
                 let is_mine = post.user_id == self.my_id;
                 ui.horizontal(|ui| {
-                    draw_avatar(ui, user, &post.user_id);
+                    if let Some(avatar) = self.avatars.get(&post.user_id) {
+                        ui.image((avatar.id(), egui::vec2(31.0, 31.0)));
+                    } else {
+                        draw_avatar(ui, user, &post.user_id);
+                    }
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(user);
@@ -489,6 +549,9 @@ impl LiteApp {
                             markdown_light(ui, &post.message);
                         }
                         for id in &post.file_ids {
+                            if let Some(texture) = self.previews.get(id) {
+                                ui.image((texture.id(), texture.size_vec2()));
+                            }
                             if ui.small_button("📎 Скачать вложение").on_hover_text(id).clicked() {
                                 action = Some(Action::File(id.clone()));
                             }
@@ -666,7 +729,7 @@ impl LiteApp {
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.events();
+        self.events(ctx);
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {

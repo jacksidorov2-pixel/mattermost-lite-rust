@@ -12,6 +12,8 @@ pub enum Command {
     EditPost { post_id: String, message: String },
     DeletePost(String),
     React { post_id: String, emoji: String },
+    LoadAvatar(String),
+    LoadThumbnail(String),
     UploadFile { channel_id: String, path: PathBuf },
     FileName(String),
     DownloadFile { file_id: String, path: PathBuf },
@@ -27,6 +29,8 @@ pub enum Event {
     Viewed(String),
     OperationDone(String),
     FileName { file_id: String, name: String },
+    AvatarBytes { user_id: String, bytes: Vec<u8> },
+    ThumbnailBytes { file_id: String, bytes: Vec<u8> },
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Sent { in_thread: bool },
@@ -84,6 +88,8 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let mut last_error = String::new();
     let (ws_tx, ws_rx) = mpsc::channel::<Signal>();
     let mut socket_stop: Option<Arc<AtomicBool>> = None;
+    let mut asset_stop: Option<Arc<AtomicBool>> = None;
+    let mut asset_tx: Option<Sender<(bool, String)>> = None;
 
     while !stop.load(Ordering::Relaxed) {
         match input.recv_timeout(Duration::from_millis(250)) {
@@ -91,6 +97,10 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(flag) = socket_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
+                if let Some(flag) = asset_stop.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                asset_tx = None;
                 api = None;
                 channel.clear();
                 thread_root.clear();
@@ -113,6 +123,30 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         let session_stop = Arc::new(AtomicBool::new(false));
                         realtime::start(url, token, ws_tx.clone(), Arc::clone(&session_stop));
                         socket_stop = Some(session_stop);
+                        let asset_client = connected.clone();
+                        let asset_events = events.clone();
+                        let (images_tx, images_rx) = mpsc::channel::<(bool, String)>();
+                        let asset_quit = Arc::new(AtomicBool::new(false));
+                        let asset_quit_thread = Arc::clone(&asset_quit);
+                        thread::spawn(move || {
+                            while !asset_quit_thread.load(Ordering::Relaxed) {
+                                match images_rx.recv_timeout(Duration::from_millis(250)) {
+                                    Ok((avatar, id)) => {
+                                        if avatar {
+                                            if let Ok(bytes) = asset_client.avatar_bytes(&id) {
+                                                let _ = asset_events.send(Event::AvatarBytes { user_id: id, bytes });
+                                            }
+                                        } else if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
+                                            let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                        }
+                                    }
+                                    Err(RecvTimeoutError::Timeout) => {}
+                                    Err(RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        });
+                        asset_tx = Some(images_tx);
+                        asset_stop = Some(asset_quit);
                         api = Some(connected);
                         last_membership_refresh = Instant::now();
                     }
@@ -255,7 +289,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
+            Ok(Command::LoadAvatar(id)) => {
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((true, id)); }
+            }
+            Ok(Command::LoadThumbnail(id)) => {
+                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((false, id)); }
+            }
             Ok(Command::Disconnect) => {
+                if let Some(flag) = asset_stop.take() {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                asset_tx = None;
                 if let Some(flag) = socket_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
@@ -325,7 +369,6 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             }
         }
     }
-    if let Some(flag) = socket_stop.take() {
-        flag.store(true, Ordering::Relaxed);
-    }
+    if let Some(flag) = socket_stop.take() { flag.store(true, Ordering::Relaxed); }
+    if let Some(flag) = asset_stop.take() { flag.store(true, Ordering::Relaxed); }
 }

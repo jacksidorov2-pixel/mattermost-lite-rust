@@ -28,6 +28,7 @@ fn safe_file_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Api {
     base: String,
     client: Client,
