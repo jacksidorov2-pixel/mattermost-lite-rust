@@ -26,7 +26,8 @@ pub struct LiteApp {
     saved_ids: HashSet<String>, saved_view: bool, pinned_view: bool,
     directory_open: bool, directory_query: String, directory: Vec<Channel>,
     directory_team: String,
-    members_open: bool, member_users: Vec<User>,
+    create_open: bool, new_channel_slug: String, new_channel_title: String, new_channel_private: bool,
+    members_open: bool, member_users: Vec<User>, invite_query: String, invite_users: Vec<User>,
     profile: Option<(User, String)>,
     my_status: String, leave_confirm: bool,
     mention_users: Vec<User>, mention_query: String,
@@ -62,7 +63,10 @@ impl Default for LiteApp {
             saved_ids: HashSet::new(), saved_view: false, pinned_view: false,
             directory_open: false, directory_query: String::new(), directory: vec![],
             directory_team: String::new(),
-            members_open: false, member_users: vec![], profile: None,
+            create_open: false, new_channel_slug: String::new(),
+            new_channel_title: String::new(), new_channel_private: false,
+            members_open: false, member_users: vec![],
+            invite_query: String::new(), invite_users: vec![], profile: None,
             my_status: "online".into(), leave_confirm: false,
             mention_users: vec![], mention_query: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
@@ -190,6 +194,23 @@ impl LiteApp {
                     if self.directory_team == team_id {
                         self.directory = channels;
                     }
+                }
+                Event::ChannelCreated(id) => {
+                    self.create_open = false;
+                    self.directory_open = false;
+                    self.new_channel_slug.clear();
+                    self.new_channel_title.clear();
+                    self.open_channel(id);
+                }
+                Event::MemberInvited(id) => {
+                    if id == self.channel_id {
+                        self.invite_query.clear();
+                        self.invite_users.clear();
+                        self.notice = "Участник добавлен".into();
+                    }
+                }
+                Event::InviteMatches(users) => {
+                    self.invite_users = users;
                 }
                 Event::ChannelJoined(id) => {
                     self.directory_open = false;
@@ -345,6 +366,7 @@ impl LiteApp {
                     self.search_posts.clear(); self.search_open = false;
                     self.saved_view = false; self.pinned_view = false;
                     self.directory_open = false; self.directory.clear();
+                    self.create_open = false; self.invite_users.clear();
                     self.members_open = false; self.member_users.clear();
                     self.profile = None; self.leave_confirm = false;
                     self.mention_users.clear(); self.mention_query.clear();
@@ -1084,7 +1106,12 @@ impl LiteApp {
             let mut open = true;
             egui::Window::new("Каталог каналов")
                 .open(&mut open).default_width(460.0).resizable(true).show(ctx, |ui| {
-                    ui.label("Публичные каналы выбранной команды");
+                    ui.horizontal(|ui| {
+                        ui.label("Публичные каналы выбранной команды");
+                        if ui.button("Создать канал").clicked() {
+                            self.create_open = true;
+                        }
+                    });
                     ui.horizontal(|ui| {
                         let response = ui.add(egui::TextEdit::singleline(&mut self.directory_query)
                             .hint_text("Поиск по названию канала").desired_width(310.0));
@@ -1122,11 +1149,62 @@ impl LiteApp {
                 });
             self.directory_open = open;
         }
+        if self.create_open {
+            let mut open = true;
+            egui::Window::new("Создать канал")
+                .open(&mut open).default_width(430.0).show(ctx, |ui| {
+                    ui.label("Отображаемое имя");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_channel_title)
+                        .hint_text("Название нового канала").desired_width(320.0));
+                    ui.label("Уникальный идентификатор — латиница и дефисы");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_channel_slug)
+                        .hint_text("new-channel").desired_width(320.0));
+                    ui.checkbox(&mut self.new_channel_private, "Приватный канал");
+                    if ui.button("Создать").clicked() {
+                        let team_id = if self.team_id.is_empty() {
+                            self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+                        } else { self.team_id.clone() };
+                        if !team_id.is_empty() {
+                            self.command(Command::CreateChannel {
+                                team_id,
+                                name: self.new_channel_slug.clone(),
+                                display_name: self.new_channel_title.clone(),
+                                private: self.new_channel_private,
+                            });
+                        } else {
+                            self.notice = "Выбери команду перед созданием канала".into();
+                        }
+                    }
+                });
+            self.create_open = open;
+        }
         if self.members_open {
             let mut open = true;
             egui::Window::new("Участники канала")
                 .open(&mut open).default_width(370.0).show(ctx, |ui| {
                     ui.label(format!("Показаны первые {} участников", self.member_users.len()));
+                    ui.horizontal(|ui| {
+                        let field = ui.add(egui::TextEdit::singleline(&mut self.invite_query)
+                            .hint_text("Найти пользователя для приглашения"));
+                        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (enter || ui.button("Найти").clicked()) &&
+                            self.invite_query.chars().count() >= 2 {
+                            self.command(Command::SearchInvite(self.invite_query.clone()));
+                        }
+                    });
+                    let mut invite = None;
+                    for user in &self.invite_users {
+                        if !self.member_users.iter().any(|u| u.id == user.id) {
+                            if ui.button(format!("Пригласить @{}", user.username)).clicked() {
+                                invite = Some(user.id.clone());
+                            }
+                        }
+                    }
+                    if let Some(user_id) = invite {
+                        self.command(Command::InviteMember {
+                            channel_id: self.channel_id.clone(), user_id
+                        });
+                    }
                     ui.separator();
                     let mut selected = None;
                     egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
