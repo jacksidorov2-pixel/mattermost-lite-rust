@@ -1,5 +1,5 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, realtime::{self, Signal}};
+use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, UserStatus, CustomEmoji, ChannelBookmark}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -53,6 +53,7 @@ pub enum Command {
     MarkPostUnread(String),
     DeletePost(String),
     React { post_id: String, emoji: String },
+    LoadStatuses(Vec<String>),
     LoadAvatar(String),
     LoadThumbnail(String),
     UploadFile { channel_id: String, path: PathBuf, root_id: Option<String> },
@@ -104,6 +105,7 @@ pub enum Event {
     Viewed(String),
     OperationDone(String),
     FileName { file_id: String, name: String },
+    UserStatuses(Vec<UserStatus>),
     AvatarBytes { user_id: String, bytes: Vec<u8> },
     ThumbnailBytes { file_id: String, bytes: Vec<u8> },
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
@@ -988,6 +990,13 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     match api.download_file(&file_id, &path) {
                         Ok(()) => { let _ = events.send(Event::OperationDone("Файл скачан".into())); }
                         Err(err) => { let _ = events.send(Event::Error(format!("Скачивание файла: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::LoadStatuses(ids)) => {
+                if let Some(api) = api.as_ref() {
+                    if let Ok(statuses) = api.user_statuses(&ids) {
+                        let _ = events.send(Event::UserStatuses(statuses));
                     }
                 }
             }

@@ -475,6 +475,15 @@ impl Api {
         self.get(&format!("/users/{user_id}"))
     }
 
+    /// Batch only IDs of currently listed direct-message participants, not
+    /// the entire organization; keep server usage and client RAM bounded.
+    pub fn user_statuses(&self, user_ids: &[String]) -> Result<Vec<UserStatus>> {
+        let ids: Vec<&str> = user_ids.iter().filter(|id| safe_file_id(id).is_ok())
+            .take(48).map(String::as_str).collect();
+        if ids.is_empty() { return Ok(Vec::new()); }
+        self.post_json("/users/status/ids", &ids)
+    }
+
     pub fn user_status(&self, user_id: &str) -> Result<UserStatus> {
         safe_file_id(user_id)?;
         self.get(&format!("/users/{user_id}/status"))
