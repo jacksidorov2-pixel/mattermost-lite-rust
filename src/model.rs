@@ -56,6 +56,35 @@ pub struct UserStatus {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct SidebarCategory {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OrderedSidebarCategories {
+    #[serde(default)]
+    pub categories: Vec<SidebarCategory>,
+    #[serde(default)]
+    pub order: Vec<String>,
+}
+
+impl OrderedSidebarCategories {
+    pub fn in_display_order(mut self) -> Vec<SidebarCategory> {
+        let order = self.order;
+        self.categories.sort_by_key(|cat| order.iter().position(|id| id == &cat.id).unwrap_or(usize::MAX));
+        self.categories
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ChannelMember {
     pub channel_id: String,
     #[serde(default)]
