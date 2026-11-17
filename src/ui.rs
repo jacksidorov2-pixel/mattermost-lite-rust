@@ -1684,22 +1684,23 @@ impl LiteApp {
                                     unread > 0 || mention > 0, &self.users, &self.my_id) {
                                     continue;
                                 }
-                                let icon = match ch.kind.as_str() {
-                                    "P" => "♙", "D" => "●", "G" => "◉", _ => "#"
-                                };
+                                /* status and channel icon rendered separately */
                                 let mut label = ch.label(&self.users, &self.my_id);
                                 if let Some(rest) = label.strip_prefix("# ") { label = rest.to_string(); }
+                                if ch.kind == "D" { label = label.trim_start_matches('@').to_owned(); }
                                 if label.chars().count() > 25 {
                                     label = format!("{}…", label.chars().take(24).collect::<String>());
                                 }
                                 let selected = ch.id == self.channel_id;
                                 ui.horizontal(|ui| {
                                     let fg = if selected || mention > 0 || unread > 0 { WHITE } else { MUTED };
-                                    let text = RichText::new(format!("{}  {}", icon, label))
-                                        .color(fg).size(12.5);
+                                    paint_sidebar_identity(ui, ch, &self.my_id,
+                                        &self.avatars, &self.user_statuses, self.dark);
+                                    let text = RichText::new(label.clone())
+                                        .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
                                         .fill(if selected { ACTIVE } else { NAV }).frame(selected);
-                                    let width = (ui.available_width() - 33.0).max(70.0);
+                                    let width = (ui.available_width() - 23.0).max(64.0);
                                     if ui.add_sized([width, 23.0], btn).clicked() {
                                         open_channel = Some(ch.id.clone());
                                     }
@@ -1734,23 +1735,24 @@ impl LiteApp {
                                 .unwrap_or((0, 0));
                             if !is_visible(ch, &self.team_id, &filter, self.unread_only,
                                 unread > 0 || mention > 0, &self.users, &self.my_id) { continue; }
-                            let icon = match ch.kind.as_str() {
-                                "P" => "♙", "D" => "●", "G" => "◉", _ => "#"
-                            };
+                            /* status and channel icon rendered separately */
                             let mut text = ch.label(&self.users, &self.my_id);
                             if let Some(s) = text.strip_prefix("# ") { text = s.to_string(); }
+                            if ch.kind == "D" { text = text.trim_start_matches('@').to_owned(); }
                             if text.chars().count() > 25 {
                                 text = format!("{}…", text.chars().take(24).collect::<String>());
                             }
                             let selected = ch.id == self.channel_id;
                             ui.horizontal(|ui| {
                                 let fg = if selected || mention > 0 || unread > 0 { WHITE } else { MUTED };
-                                let label = RichText::new(format!("{}  {}", icon, text))
-                                    .color(fg).size(12.5);
+                                paint_sidebar_identity(ui, ch, &self.my_id,
+                                    &self.avatars, &self.user_statuses, self.dark);
+                                let label = RichText::new(text.clone())
+                                    .color(fg).size(13.0);
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
                                     .fill(if selected { ACTIVE } else { NAV })
                                     .frame(selected);
-                                let width = (ui.available_width() - 33.0).max(70.0);
+                                let width = (ui.available_width() - 23.0).max(64.0);
                                 if ui.add_sized([width, 23.0], button).clicked() {
                                     open_channel = Some(ch.id.clone());
                                 }
