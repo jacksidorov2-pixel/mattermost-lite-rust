@@ -81,4 +81,17 @@ mod tests {
         assert!(source.contains("seguiemj.ttf"));
         assert!(!source.contains(&["include", "_bytes", "!"].concat()));
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_windows_fonts_can_initialize_egui_without_a_display() {
+        let ctx = eframe::egui::Context::default();
+        let _report = super::install(&ctx);
+        let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
+            let font = eframe::egui::FontId::proportional(16.0);
+            ctx.fonts(|fonts| {
+                assert!(fonts.has_glyphs(&font, "Привет"));
+            });
+        });
+    }
 }
