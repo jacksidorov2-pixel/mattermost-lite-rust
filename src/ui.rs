@@ -1,0 +1,575 @@
+use std::{collections::{HashMap, HashSet}, time::Duration};
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{self, Color32, RichText};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team}, worker::{Command, Event, Worker}};
+
+const BLUE: Color32 = Color32::from_rgb(28, 72, 130);
+const NAV: Color32 = Color32::from_rgb(31, 58, 96);
+const RAIL: Color32 = Color32::from_rgb(19, 43, 77);
+const ACTIVE: Color32 = Color32::from_rgb(50, 93, 143);
+const WHITE: Color32 = Color32::WHITE;
+
+pub struct LiteApp {
+    worker: Worker,
+    server: String, login: String, password: String, otp: String, token: String,
+    token_mode: bool, connecting: bool, connected: bool,
+    me: String, my_id: String,
+    teams: Vec<Team>, team_id: String,
+    channels: Vec<Channel>, users: HashMap<String, String>,
+    membership: HashMap<String, ChannelMember>, favorites: HashSet<String>,
+    channel_id: String, posts: Vec<Post>,
+    thread_id: String, thread_posts: Vec<Post>,
+    channel_filter: String, search_text: String,
+    search_open: bool, search_loading: bool, search_posts: Vec<Post>,
+    unread_only: bool, sections: [bool;3],
+    draft: String, thread_draft: String, sending: bool, sending_thread: bool,
+    editing_id: String, editing_text: String, delete_id: String,
+    notice: String, dark: bool,
+}
+
+impl Default for LiteApp {
+    fn default() -> Self {
+        Self {
+            worker: Worker::start(),
+            server: String::new(), login: String::new(), password: String::new(),
+            otp: String::new(), token: String::new(), token_mode: false,
+            connecting: false, connected: false, me: String::new(), my_id: String::new(),
+            teams: vec![], team_id: String::new(), channels: vec![],
+            users: HashMap::new(), membership: HashMap::new(), favorites: HashSet::new(),
+            channel_id: String::new(), posts: vec![], thread_id: String::new(), thread_posts: vec![],
+            channel_filter: String::new(), search_text: String::new(),
+            search_open: false, search_loading: false, search_posts: vec![],
+            unread_only: false, sections: [true, true, true],
+            draft: String::new(), thread_draft: String::new(),
+            sending: false, sending_thread: false,
+            editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
+            notice: String::new(), dark: false,
+        }
+    }
+}
+
+enum Action {
+    Thread(String), React(String), Edit(String, String), Save(String),
+    CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
+    Channel(String),
+}
+
+fn initials(text: &str) -> String {
+    text.split_whitespace()
+        .filter_map(|word| word.chars().next())
+        .take(2).collect::<String>().to_uppercase()
+}
+
+fn time_label(timestamp: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(timestamp)
+        .map(|date| date.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn is_visible(ch: &Channel, team: &str, search: &str, unread_only: bool,
+              unread: bool, users: &HashMap<String,String>, me: &str) -> bool {
+    (team.is_empty() || ch.team_id == team || ch.kind == "D" || ch.kind == "G")
+        && (search.is_empty() || ch.label(users, me).to_lowercase().contains(search))
+        && (!unread_only || unread)
+}
+
+fn markdown_light(ui: &mut egui::Ui, text: &str) {
+    let mut code = false;
+    for line in text.lines().take(160) {
+        if line.starts_with("~~~") || line.starts_with("\x60\x60\x60") {
+            code = !code;
+        } else if code {
+            ui.monospace(line);
+        } else if let Some(t) = line.strip_prefix("### ") {
+            ui.strong(t);
+        } else if let Some(t) = line.strip_prefix("## ") {
+            ui.label(RichText::new(t).size(16.0).strong());
+        } else if let Some(t) = line.strip_prefix("# ") {
+            ui.label(RichText::new(t).size(19.0).strong());
+        } else if let Some(t) = line.strip_prefix("- ") {
+            ui.label(format!("• {t}"));
+        } else if let Some(t) = line.strip_prefix("> ") {
+            ui.label(RichText::new(format!("│ {t}")).italics().color(Color32::GRAY));
+        } else {
+            ui.label(line);
+        }
+    }
+    if text.lines().count() > 160 { ui.small("… длинное сообщение сокращено"); }
+}
+
+impl LiteApp {
+    fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
+
+    fn events(&mut self) {
+        while let Ok(event) = self.worker.events.try_recv() {
+            match event {
+                Event::Connected { username, user_id } => {
+                    self.connected = true; self.connecting = false;
+                    self.me = username; self.my_id = user_id; self.notice.clear();
+                }
+                Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
+                Event::Teams(teams) => {
+                    if self.team_id.is_empty() {
+                        self.team_id = teams.first().map(|t| t.id.clone()).unwrap_or_default();
+                    }
+                    self.teams = teams;
+                }
+                Event::Memberships(members) => {
+                    self.membership = members.into_iter().map(|m| (m.channel_id.clone(),m)).collect();
+                }
+                Event::Posts { channel_id, posts, users } => {
+                    if channel_id == self.channel_id { self.posts = posts; }
+                    self.users.extend(users);
+                }
+                Event::Thread { root_id, posts, users } => {
+                    if root_id == self.thread_id { self.thread_posts = posts; }
+                    self.users.extend(users);
+                }
+                Event::SearchResults { posts, users } => {
+                    self.search_posts = posts;
+                    self.users.extend(users);
+                    self.search_loading = false; self.search_open = true;
+                }
+                Event::Viewed(id) => {
+                    if let Some(m) = self.membership.get_mut(&id) {
+                        m.msg_count = 0; m.mention_count = 0;
+                    }
+                }
+                Event::Sent { in_thread } => {
+                    if in_thread { self.thread_draft.clear(); self.sending_thread = false; }
+                    else { self.draft.clear(); self.sending = false; }
+                    self.notice.clear();
+                }
+                Event::OperationDone(message) => {
+                    self.editing_id.clear(); self.delete_id.clear(); self.notice = message;
+                }
+                Event::Disconnected => {
+                    self.connected = false; self.connecting = false;
+                    self.channel_id.clear(); self.thread_id.clear();
+                    self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
+                    self.teams.clear(); self.membership.clear(); self.users.clear();
+                    self.favorites.clear(); self.search_posts.clear(); self.search_open = false;
+                }
+                Event::Error(e) => {
+                    self.notice = e; self.connecting = false;
+                    self.sending = false; self.sending_thread = false; self.search_loading = false;
+                }
+            }
+        }
+    }
+
+    fn connect(&mut self) {
+        let auth = if self.token_mode {
+            Authentication::Token(std::mem::take(&mut self.token))
+        } else {
+            Authentication::Password {
+                login: self.login.clone(), password: std::mem::take(&mut self.password),
+                otp: std::mem::take(&mut self.otp)
+            }
+        };
+        self.notice.clear(); self.connecting = true;
+        self.command(Command::Connect { server: self.server.clone(), auth });
+    }
+
+    fn open_channel(&mut self, id: String) {
+        self.channel_id = id.clone();
+        self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
+        self.search_open = false; self.draft.clear(); self.thread_draft.clear();
+        self.command(Command::SelectChannel(id));
+    }
+
+    fn search(&mut self) {
+        if self.search_text.trim().is_empty() { return; }
+        self.search_open = true; self.search_loading = true;
+        self.thread_id.clear();
+        self.command(Command::Search(self.search_text.trim().to_owned()));
+    }
+
+    fn send(&mut self, thread: bool) {
+        let text = if thread { &self.thread_draft } else { &self.draft };
+        let pending = if thread { self.sending_thread } else { self.sending };
+        if text.trim().is_empty() || pending || self.channel_id.is_empty() { return; }
+        self.command(Command::Send {
+            channel_id: self.channel_id.clone(), message: text.trim().to_owned(),
+            root_id: if thread { Some(self.thread_id.clone()) } else { None }
+        });
+        if thread { self.sending_thread = true; } else { self.sending = true; }
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Thread(id) => {
+                self.thread_id = id.clone(); self.thread_posts.clear();
+                self.search_open = false; self.command(Command::OpenThread(id));
+            }
+            Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
+            Action::Edit(id, text) => { self.editing_id = id; self.editing_text = text; }
+            Action::Save(id) => {
+                if !self.editing_text.trim().is_empty() {
+                    self.command(Command::EditPost { post_id: id, message: self.editing_text.trim().into() });
+                }
+            }
+            Action::CancelEdit => { self.editing_id.clear(); self.editing_text.clear(); }
+            Action::Delete(id) => self.delete_id = id,
+            Action::ConfirmDelete(id) => self.command(Command::DeletePost(id)),
+            Action::CancelDelete => self.delete_id.clear(),
+            Action::Channel(id) => self.open_channel(id),
+        }
+    }
+
+    fn login_screen(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(45.0);
+                ui.heading(RichText::new("Mattermost Lite").size(28.0).color(BLUE));
+                ui.label("Нативный Rust-клиент, без Electron");
+                ui.add_space(24.0);
+            });
+            ui.vertical_centered(|ui| {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.label("Адрес Mattermost (HTTPS)");
+                    ui.add(egui::TextEdit::singleline(&mut self.server).hint_text("https://chat.example.com").desired_width(400.0));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.token_mode, false, "Логин / пароль");
+                        ui.radio_value(&mut self.token_mode, true, "API-токен");
+                    });
+                    if self.token_mode {
+                        ui.label("Токен");
+                        ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(400.0));
+                    } else {
+                        ui.label("Логин или email");
+                        ui.add(egui::TextEdit::singleline(&mut self.login).desired_width(400.0));
+                        ui.label("Пароль");
+                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(400.0));
+                        ui.label("Код MFA (опционально)");
+                        ui.add(egui::TextEdit::singleline(&mut self.otp).desired_width(400.0));
+                    }
+                    ui.add_space(12.0);
+                    if ui.add_enabled(!self.connecting,
+                        egui::Button::new(if self.connecting { "Подключение…" } else { "Войти" }))
+                        .clicked() { self.connect(); }
+                    ui.add_space(8.0);
+                    ui.small("Корпоративный SSO пока не поддерживается; пароли на диск не сохраняются.");
+                });
+            });
+        });
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("app_header")
+            .frame(egui::Frame::default().fill(BLUE).inner_margin(egui::Margin::symmetric(10, 8)))
+            .show(ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Mattermost Lite").color(WHITE).size(16.0).strong());
+                    ui.add_space(22.0);
+                    let response = ui.add_sized([340.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.search_text)
+                        .hint_text("Поиск сообщений…"));
+                    let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Найти").clicked() || enter { self.search(); }
+                    if ui.small_button("✕").clicked() { self.search_open = false; }
+                    ui.separator();
+                    if ui.small_button(if self.dark { "Светлая" } else { "Тёмная" }).clicked() { self.dark = !self.dark; }
+                    ui.label(format!("● {}", self.me));
+                });
+            });
+    }
+
+    fn teams_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("team_rail").resizable(false).exact_width(66.0)
+            .frame(egui::Frame::default().fill(RAIL).inner_margin(egui::Margin::symmetric(6, 10)))
+            .show(ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.vertical_centered(|ui| {
+                    ui.small("КОМ.");
+                    ui.add_space(12.0);
+                    if ui.add_sized([46.0, 42.0], egui::Button::new("◎")
+                        .fill(if self.team_id.is_empty() { ACTIVE } else { RAIL }))
+                        .on_hover_text("Все команды").clicked() { self.team_id.clear(); }
+                    ui.add_space(8.0);
+                    for team in &self.teams {
+                        let short = initials(team.label());
+                        let fill = if team.id == self.team_id { ACTIVE } else { RAIL };
+                        if ui.add_sized([46.0, 45.0],
+                            egui::Button::new(RichText::new(if short.is_empty() { "?" } else { &short }).strong().color(WHITE))
+                                .fill(fill))
+                            .on_hover_text(team.label()).clicked() {
+                            self.team_id = team.id.clone();
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+    }
+
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("channel_sidebar").resizable(true).default_width(255.0).min_width(190.0)
+            .frame(egui::Frame::default().fill(NAV).inner_margin(egui::Margin::symmetric(8, 10)))
+            .show(ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(WHITE);
+                let team = self.teams.iter().find(|t| t.id == self.team_id)
+                    .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".into());
+                ui.heading(RichText::new(team).color(WHITE).size(18.0));
+                ui.label(RichText::new(format!("{} · онлайн", self.me)).color(WHITE).size(12.0));
+                ui.add_space(8.0);
+                ui.add(egui::TextEdit::singleline(&mut self.channel_filter)
+                    .hint_text("Найти канал или диалог").desired_width(240.0));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.unread_only, "Непрочитанные");
+                    if ui.small_button("↻").on_hover_text("Обновить").clicked() {
+                        self.command(Command::RefreshChannels);
+                    }
+                });
+                ui.separator();
+                let filter = self.channel_filter.trim().to_lowercase();
+                let mut open_channel = None;
+                let mut sections = self.sections;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for (kind, title) in [(0, "★ ИЗБРАННОЕ"), (1, "▤ КАНАЛЫ"), (2, "◉ ЛИЧНЫЕ СООБЩЕНИЯ")] {
+                        ui.add_space(8.0);
+                        if ui.selectable_label(false,
+                            RichText::new(format!("{} {title}", if sections[kind] { "⌄" } else { "›" })).color(WHITE).strong().size(11.0))
+                            .clicked() { sections[kind] = !sections[kind]; }
+                        if !sections[kind] { continue; }
+                        for ch in &self.channels {
+                            let dm = ch.kind == "D" || ch.kind == "G";
+                            let fav = self.favorites.contains(&ch.id);
+                            if (kind == 0 && !fav) || (kind == 1 && (dm || fav)) || (kind == 2 && (!dm || fav)) { continue; }
+                            let (unread, mention) = self.membership.get(&ch.id)
+                                .map(|m| (m.msg_count, m.mention_count)).unwrap_or((0, 0));
+                            if !is_visible(ch, &self.team_id, &filter, self.unread_only,
+                                unread > 0 || mention > 0, &self.users, &self.my_id) { continue; }
+                            let mut title = ch.label(&self.users, &self.my_id);
+                            if mention > 0 { title.push_str(&format!("  @{mention}")); }
+                            else if unread > 0 { title.push_str(&format!("  •{unread}")); }
+                            let selected = ch.id == self.channel_id;
+                            let button = egui::Button::new(RichText::new(title).color(WHITE).strong())
+                                .fill(if selected { ACTIVE } else { NAV }).frame(selected);
+                            if ui.add_sized([ui.available_width(), 25.0], button).clicked() {
+                                open_channel = Some(ch.id.clone());
+                            }
+                        }
+                    }
+                });
+                self.sections = sections;
+                if let Some(id) = open_channel { self.open_channel(id); }
+                ui.separator();
+                if ui.small_button("Выйти").clicked() { self.command(Command::Disconnect); }
+            });
+    }
+
+    fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
+        let mut action = None;
+        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            for post in posts.iter().filter(|p| p.delete_at == 0) {
+                let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
+                let short = initials(user);
+                let is_mine = post.user_id == self.my_id;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if short.is_empty() { "●" } else { &short }).color(BLUE).strong().size(17.0));
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(user);
+                            ui.weak(time_label(post.create_at));
+                            if post.edit_at > 0 { ui.weak("(изменено)"); }
+                        });
+                        if self.editing_id == post.id {
+                            ui.add(egui::TextEdit::multiline(&mut self.editing_text).desired_rows(3));
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Сохранить").clicked() { action = Some(Action::Save(post.id.clone())); }
+                                if ui.small_button("Отмена").clicked() { action = Some(Action::CancelEdit); }
+                            });
+                        } else {
+                            markdown_light(ui, &post.message);
+                        }
+                        if !post.file_ids.is_empty() {
+                            ui.small(format!("📎 Вложений: {} (просмотр в следующем этапе)", post.file_ids.len()));
+                        }
+                        ui.horizontal(|ui| {
+                            if !thread && ui.small_button("↳ Ответить").clicked() {
+                                action = Some(Action::Thread(if post.root_id.is_empty() {
+                                    post.id.clone()
+                                } else { post.root_id.clone() }));
+                            }
+                            if ui.small_button("👍").on_hover_text("Реакция").clicked() {
+                                action = Some(Action::React(post.id.clone()));
+                            }
+                            if is_mine {
+                                if ui.small_button("Изменить").clicked() {
+                                    action = Some(Action::Edit(post.id.clone(), post.message.clone()));
+                                }
+                                if ui.small_button("Удалить").clicked() { action = Some(Action::Delete(post.id.clone())); }
+                            }
+                        });
+                        if self.delete_id == post.id {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(Color32::RED, "Удалить сообщение?");
+                                if ui.small_button("Да, удалить").clicked() {
+                                    action = Some(Action::ConfirmDelete(post.id.clone()));
+                                }
+                                if ui.small_button("Отмена").clicked() { action = Some(Action::CancelDelete); }
+                            });
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                ui.separator();
+            }
+        });
+        action
+    }
+
+    fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
+        let pending = if thread { self.sending_thread } else { self.sending };
+        let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.add_enabled(!pending, egui::TextEdit::multiline(draft).desired_rows(3)
+                .desired_width(f32::INFINITY).hint_text(if thread { "Ответ в треде…" } else { "Написать сообщение…" }));
+            ui.horizontal(|ui| {
+                ui.small("**B**  _I_  @  #");
+                if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                    egui::Button::new(if pending { "Отправка…" } else { "Отправить ➤" }))
+                    .clicked() { self.send(thread); }
+            });
+        });
+    }
+
+    fn center(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.channel_id.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(110.0);
+                    ui.heading("Выбери канал или личный диалог");
+                    ui.label("Нативное приложение, без Electron и Chromium");
+                });
+                return;
+            }
+            let ch = self.channels.iter().find(|ch| ch.id == self.channel_id);
+            let name = ch.map(|ch| ch.label(&self.users, &self.my_id)).unwrap_or_else(|| "Канал".into());
+            let header = ch.map(|ch| ch.header.clone()).unwrap_or_default();
+            let mut toggle_fav = false;
+            ui.horizontal(|ui| {
+                if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
+                    .on_hover_text("Избранное в рамках текущего сеанса").clicked() { toggle_fav = true; }
+                ui.heading(name);
+                ui.separator();
+                if ui.small_button("↻").clicked() { self.command(Command::SelectChannel(self.channel_id.clone())); }
+            });
+            if toggle_fav {
+                if !self.favorites.insert(self.channel_id.clone()) {
+                    self.favorites.remove(&self.channel_id);
+                }
+            }
+            if !header.is_empty() { ui.small(header); }
+            ui.separator();
+            let height = (ui.available_height() - 135.0).max(160.0);
+            let posts = self.posts.clone();
+            let mut action = None;
+            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                action = self.posts_view(ui, &posts, false);
+            });
+            if let Some(action) = action { self.act(action); }
+            ui.add_space(5.0);
+            self.composer(ui, false);
+        });
+    }
+
+    fn right(&mut self, ctx: &egui::Context) {
+        if !self.search_open && self.thread_id.is_empty() { return; }
+        egui::SidePanel::right("right_panel").resizable(true).default_width(355.0).min_width(275.0)
+            .show(ctx, |ui| {
+                if self.search_open {
+                    ui.horizontal(|ui| {
+                        ui.heading("Поиск");
+                        if ui.small_button("✕").clicked() { self.search_open = false; }
+                    });
+                    ui.label(format!("Запрос: {}", self.search_text));
+                    ui.separator();
+                    if self.search_loading { ui.spinner(); }
+                    let mut action = None;
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for post in &self.search_posts {
+                            let author = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
+                            ui.strong(format!("{} · {}", author, time_label(post.create_at)));
+                            ui.label(post.message.chars().take(500).collect::<String>());
+                            if ui.small_button("Открыть канал").clicked() {
+                                action = Some(Action::Channel(post.channel_id.clone()));
+                            }
+                            ui.separator();
+                        }
+                    });
+                    if let Some(action) = action { self.act(action); }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.heading("Тред");
+                        if ui.small_button("✕").clicked() {
+                            self.thread_id.clear(); self.thread_posts.clear();
+                            self.command(Command::CloseThread);
+                        }
+                    });
+                    ui.separator();
+                    let posts = self.thread_posts.clone();
+                    let mut action = None;
+                    let height = (ui.available_height() - 135.0).max(160.0);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                        action = self.posts_view(ui, &posts, true);
+                    });
+                    if let Some(action) = action { self.act(action); }
+                    ui.add_space(5.0);
+                    self.composer(ui, true);
+                }
+            });
+    }
+}
+
+impl eframe::App for LiteApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.events();
+        ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        if !self.notice.is_empty() {
+            egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {
+                ui.label(RichText::new(&self.notice).color(Color32::from_rgb(196, 69, 40)));
+            });
+        }
+        if self.connected {
+            self.top_bar(ctx);
+            self.teams_panel(ctx);
+            self.sidebar(ctx);
+            self.right(ctx);
+            self.center(ctx);
+        } else { self.login_screen(ctx); }
+        ctx.request_repaint_after(Duration::from_millis(750));
+    }
+}
+
+pub fn launch() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 790.0]).with_min_inner_size([850.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Mattermost Lite — Rust", options,
+        Box::new(|_cc| Ok(Box::new(LiteApp::default()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{initials, is_visible};
+    use std::collections::HashMap;
+    use crate::model::Channel;
+
+    #[test]
+    fn unicode_initials() { assert_eq!(initials("Иван Сидоров"), "ИС"); }
+
+    #[test]
+    fn channel_team_filter() {
+        let ch = Channel { id: "c".into(), name: "general".into(),
+            display_name: "General".into(), team_id: "a".into(),
+            header: String::new(), kind: "O".into() };
+        assert!(!is_visible(&ch, "b", "", false, false, &HashMap::new(), "me"));
+        assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));
+    }
+}

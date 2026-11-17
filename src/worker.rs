@@ -1,5 +1,5 @@
 use std::{collections::HashMap, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, Post}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -8,12 +8,21 @@ pub enum Command {
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
     RefreshChannels,
+    Search(String),
+    EditPost { post_id: String, message: String },
+    DeletePost(String),
+    React { post_id: String, emoji: String },
     Disconnect,
 }
 
 pub enum Event {
     Connected { username: String, user_id: String },
     Channels { channels: Vec<Channel>, users: HashMap<String, String> },
+    Teams(Vec<Team>),
+    Memberships(Vec<ChannelMember>),
+    SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
+    Viewed(String),
+    OperationDone(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Sent { in_thread: bool },
@@ -67,6 +76,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let mut last_posts: Vec<Post> = vec![];
     let mut last_thread: Vec<Post> = vec![];
     let mut last_refresh = Instant::now();
+    let mut last_membership_refresh = Instant::now();
     let mut last_error = String::new();
 
     while !stop.load(Ordering::Relaxed) {
@@ -84,17 +94,28 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             Ok(channels) => { let _ = events.send(Event::Channels { channels, users: connected.user_labels() }); }
                             Err(err) => { let _ = events.send(Event::Error(format!("Каналы: {err}"))); }
                         }
+                        if let Ok(teams) = connected.teams() {
+                            let _ = events.send(Event::Teams(teams));
+                        }
+                        if let Ok(members) = connected.memberships() {
+                            let _ = events.send(Event::Memberships(members));
+                        }
                         api = Some(connected);
+                        last_membership_refresh = Instant::now();
                     }
                     Err(err) => { let _ = events.send(Event::Error(format!("Авторизация: {err}"))); }
                 }
             }
             Ok(Command::SelectChannel(id)) => {
+                let previous = channel.clone();
                 channel = id;
                 thread_root.clear();
                 last_posts.clear();
                 last_thread.clear();
                 if let Some(api) = api.as_mut() {
+                    if api.mark_viewed(&channel, &previous).is_ok() {
+                        let _ = events.send(Event::Viewed(channel.clone()));
+                    }
                     if let Err(err) = emit_posts(api, &channel, &events, &mut last_posts) {
                         let _ = events.send(Event::Error(format!("Сообщения: {err}")));
                     }
@@ -137,6 +158,57 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Ok(channels) => { let _ = events.send(Event::Channels { channels, users: api.user_labels() }); }
                         Err(err) => { let _ = events.send(Event::Error(format!("Обновление каналов: {err}"))); }
                     }
+                    if let Ok(members) = api.memberships() {
+                        let _ = events.send(Event::Memberships(members));
+                    }
+                }
+            }
+            Ok(Command::Search(terms)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.search_posts(&terms) {
+                        Ok(posts) => { let _ = events.send(Event::SearchResults { posts, users: api.user_labels() }); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Поиск: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::EditPost { post_id, message }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.edit_post(&post_id, &message) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone("Сообщение изменено".into()));
+                            last_posts.clear();
+                            last_thread.clear();
+                            if !channel.is_empty() { let _ = emit_posts(api, &channel, &events, &mut last_posts); }
+                            if !thread_root.is_empty() { let _ = emit_thread(api, &thread_root, &events, &mut last_thread); }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Редактирование: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::DeletePost(post_id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.delete_post(&post_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone("Сообщение удалено".into()));
+                            last_posts.clear();
+                            last_thread.clear();
+                            if !channel.is_empty() { let _ = emit_posts(api, &channel, &events, &mut last_posts); }
+                            if !thread_root.is_empty() { let _ = emit_thread(api, &thread_root, &events, &mut last_thread); }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Удаление: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::React { post_id, emoji }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.react(&post_id, &emoji) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone(format!("Реакция :{emoji}: добавлена")));
+                            last_posts.clear();
+                            if !channel.is_empty() { let _ = emit_posts(api, &channel, &events, &mut last_posts); }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Реакция: {err}"))); }
+                    }
                 }
             }
             Ok(Command::Disconnect) => {
@@ -165,6 +237,14 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                 if e != last_error { let _ = events.send(Event::Error(format!("Обновление: {e}"))); }
                                 last_error = e;
                             }
+                        }
+                    }
+                }
+                if last_membership_refresh.elapsed() >= Duration::from_secs(45) {
+                    last_membership_refresh = Instant::now();
+                    if let Some(api) = api.as_mut() {
+                        if let Ok(members) = api.memberships() {
+                            let _ = events.send(Event::Memberships(members));
                         }
                     }
                 }
