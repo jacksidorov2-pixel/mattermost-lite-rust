@@ -268,7 +268,7 @@ fn safe_bookmark_target(bookmark: &ChannelBookmark, server: &str) -> Option<Stri
         || !url.username().is_empty() || url.password().is_some() {
         return None;
     }
-    Some(url.into())
+    Some(url.to_string())
 }
 
 fn quote_message(input: &str) -> String {
