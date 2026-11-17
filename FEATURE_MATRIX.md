@@ -66,3 +66,5 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Limits: max 48 saved drafts, 32 KiB each, up to 8 accounts; no plaintext fallback if encryption fails; no SSO or stored credentials.
 - Ctrl+Tab / Ctrl+Shift+Tab channel cycling, Ctrl+J drafts browser, F1 shortcut reference.
 - Still outstanding: true system tray/window minimize-to-tray, scheduled messages, integrated calls/screen share, plugin pages, Boards/Playbooks, comprehensive color emoji atlas and pixel-perfect formatting.
+
+- Typing awareness: incoming Mattermost WebSocket typing messages scoped to current channel/thread, with 5-second expiry; outgoing lightweight typing events via REST POST /users/me/typing throttled to 4s and user opt-out; never sends draft text.

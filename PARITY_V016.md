@@ -20,3 +20,8 @@
 - Unit tests validate bounded snapshots, channel/thread namespace separation and a Windows DPAPI round-trip without writing plaintext files.
 - GitHub Windows CI runs Rust tests and produces a native x64 Release build with a checksum.
 - Hands-on verification of crash recovery, accessibility, multi-account switching and actual RAM use on the target workstation is still required.
+
+## Typing awareness
+- Incoming typed-by-user events are derived from Mattermost's authenticated WebSocket channel and parent thread context; stale indicators expire after 5 seconds.
+- Outbound notifications use the standard authenticated typing REST endpoint, which publishes a WebSocket event without sending any draft text. Sent only while editing a nonempty draft, no more than once every 4 seconds per active context.
+- The profile menu lets the user opt out; no cross-channel names leak into the active view. Old servers may disable the event without blocking the composer.
