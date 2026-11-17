@@ -859,11 +859,16 @@ impl LiteApp {
 
     fn schedule_images(&mut self, posts: &[Post]) {
         let mut names = Vec::new();
+        let mut image_ids = Vec::new();
         for post in posts.iter().take(90) {
-            if self.inline_emoji_requested.len() >= 96 { break; }
             for name in shortcode_candidates(&post.message) {
-                if self.inline_emoji.contains_key(&name) { continue; }
-                if self.inline_emoji_requested.insert(name.clone()) {
+                if let Some(id) = self.inline_emoji.get(&name) {
+                    if self.emoji_image_requested.len() < 96
+                        && self.emoji_image_requested.insert(id.clone()) {
+                        image_ids.push(id.clone());
+                    }
+                } else if self.inline_emoji_requested.len() < 96
+                    && self.inline_emoji_requested.insert(name.clone()) {
                     names.push(name);
                 }
             }
@@ -871,6 +876,7 @@ impl LiteApp {
         for chunk in names.chunks(8) {
             self.command(Command::ResolveInlineEmojis(chunk.to_vec()));
         }
+        for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
         for post in posts {
             if self.avatar_requests.len() < 48
                 && self.avatar_requests.insert(post.user_id.clone()) {
