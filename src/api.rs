@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -199,6 +199,21 @@ impl Api {
         Ok(())
     }
 
+
+    pub fn search_emoji(&self, term: &str) -> Result<Vec<CustomEmoji>> {
+        let term = term.trim().trim_matches(':');
+        if term.chars().count() < 2 || term.chars().count() > 64 {
+            return Ok(Vec::new());
+        }
+        if !term.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+') {
+            bail!("В поиске эмодзи допустимы только буквы, цифры и _ - +");
+        }
+        let mut results: Vec<CustomEmoji> = self.post_json("/emoji/search",
+            &json!({"term": term, "prefix_only": false}))?;
+        results.retain(|e| !e.name.is_empty() && e.name.len() <= 64);
+        results.truncate(50);
+        Ok(results)
+    }
 
     pub fn search_users(&self, term: &str) -> Result<Vec<User>> {
         let term = term.trim();
