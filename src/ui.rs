@@ -425,6 +425,7 @@ impl LiteApp {
     fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
         let pending = if thread { self.sending_thread } else { self.sending };
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+        let mut should_send = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.add_enabled(!pending, egui::TextEdit::multiline(draft).desired_rows(3)
                 .desired_width(f32::INFINITY).hint_text(if thread { "Ответ в треде…" } else { "Написать сообщение…" }));
@@ -432,9 +433,10 @@ impl LiteApp {
                 ui.small("**B**  _I_  @  #");
                 if ui.add_enabled(!pending && !draft.trim().is_empty(),
                     egui::Button::new(if pending { "Отправка…" } else { "Отправить ➤" }))
-                    .clicked() { self.send(thread); }
+                    .clicked() { should_send = true; }
             });
         });
+        if should_send { self.send(thread); }
     }
 
     fn center(&mut self, ctx: &egui::Context) {
@@ -466,11 +468,12 @@ impl LiteApp {
             if !header.is_empty() { ui.small(header); }
             ui.separator();
             let height = (ui.available_height() - 135.0).max(160.0);
-            let posts = self.posts.clone();
+            let posts = std::mem::take(&mut self.posts);
             let mut action = None;
             ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                 action = self.posts_view(ui, &posts, false);
             });
+            self.posts = posts;
             if let Some(action) = action { self.act(action); }
             ui.add_space(5.0);
             self.composer(ui, false);
@@ -511,12 +514,13 @@ impl LiteApp {
                         }
                     });
                     ui.separator();
-                    let posts = self.thread_posts.clone();
+                    let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
                     let height = (ui.available_height() - 135.0).max(160.0);
                     ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                         action = self.posts_view(ui, &posts, true);
                     });
+                    self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
                     ui.add_space(5.0);
                     self.composer(ui, true);
