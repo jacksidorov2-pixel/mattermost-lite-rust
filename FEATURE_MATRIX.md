@@ -2,12 +2,14 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.10 status |
+| Area | Current v0.11 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Implemented |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites and server-defined categories fetched per team, fallback grouping for unsupported servers |
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
+| Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
+| Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
 | Thread replies in right panel | Implemented; native mark-thread-unread for followed threads |
 | Followed threads and follow/unfollow | Server-backed first page (up to 60) with thread open and follow/unfollow; pagination pending |
 | Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |

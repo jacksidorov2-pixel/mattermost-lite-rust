@@ -27,6 +27,29 @@ impl User {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct ChannelBookmark {
+    pub id: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub link_url: String,
+    #[serde(default)]
+    pub file_id: String,
+    #[serde(default)]
+    pub target_id: String,
+    #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub delete_at: i64,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct CustomEmoji {
     pub id: String,
     pub name: String,
@@ -242,6 +265,18 @@ mod tests {
         assert_eq!(parsed.threads.len(), 1);
         assert!(parsed.threads[0].post.is_none());
         assert_eq!(parsed.threads[0].unread_replies, 0);
+    }
+
+    #[test]
+    fn accepts_channel_file_and_link_bookmarks() {
+        let link: ChannelBookmark = serde_json::from_str(
+            r#"{"id":"a","display_name":"Ссылка","type":"link","link_url":"https://example.com"}"#
+        ).unwrap();
+        let file: ChannelBookmark = serde_json::from_str(
+            r#"{"id":"b","display_name":"Отчёт","type":"file","file_id":"file1"}"#
+        ).unwrap();
+        assert_eq!(link.kind, "link");
+        assert_eq!(file.file_id, "file1");
     }
 
     #[test]

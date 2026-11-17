@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji}, worker::{Command, Event, Worker}};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -40,6 +40,10 @@ pub struct LiteApp {
     settings_open: bool, settings_id: String, settings_title: String,
     settings_purpose: String, settings_header: String, settings_kind: String,
     settings_desktop: String,
+    bookmarks: Vec<ChannelBookmark>, bookmarks_channel: String,
+    bookmarks_open: bool, bookmarks_error: String,
+    bookmark_name: String, bookmark_link: String,
+    bookmark_edit_id: Option<String>, bookmark_delete_confirm: Option<(String, String)>,
     mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
@@ -95,6 +99,10 @@ impl Default for LiteApp {
             settings_title: String::new(), settings_purpose: String::new(),
             settings_header: String::new(), settings_kind: String::new(),
             settings_desktop: "default".into(),
+            bookmarks: vec![], bookmarks_channel: String::new(),
+            bookmarks_open: false, bookmarks_error: String::new(),
+            bookmark_name: String::new(), bookmark_link: String::new(),
+            bookmark_edit_id: None, bookmark_delete_confirm: None,
             mention_users: vec![], mention_query: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
@@ -162,6 +170,46 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
 }
 
 
+fn markdown_delimiter(snippet: &str) -> Option<&'static str> {
+    match snippet {
+        "**жирный текст**" => Some("**"),
+        "*курсив*" => Some("*"),
+        "~~текст~~" => Some("~~"),
+        "`код`" => Some("`"),
+        _ => None,
+    }
+}
+
+/// Toggle Markdown around highlighted text using character offsets rather than bytes.
+fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursorRange,
+    delimiter: &str) -> bool {
+    let start = range.primary.index.min(range.secondary.index);
+    let end = range.primary.index.max(range.secondary.index);
+    let total = draft.chars().count();
+    if start == end || end > total { return false; }
+    let count = delimiter.chars().count();
+    let offset = |text: &str, index: usize| -> usize {
+        text.char_indices().nth(index).map(|(i, _)| i).unwrap_or(text.len())
+    };
+    let already_wrapped = start >= count && end + count <= total
+        && draft.get(offset(draft, start - count)..offset(draft, start)) == Some(delimiter)
+        && draft.get(offset(draft, end)..offset(draft, end + count)) == Some(delimiter);
+    if already_wrapped {
+        let suffix = offset(draft, end)..offset(draft, end + count);
+        draft.replace_range(suffix, "");
+        let prefix = offset(draft, start - count)..offset(draft, start);
+        draft.replace_range(prefix, "");
+        range.primary.index -= count;
+        range.secondary.index -= count;
+    } else {
+        draft.insert_str(offset(draft, end), delimiter);
+        draft.insert_str(offset(draft, start), delimiter);
+        range.primary.index += count;
+        range.secondary.index += count;
+    }
+    true
+}
+
 fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     if !draft.is_empty() && !snippet.starts_with('\n')
         && draft.chars().last().is_some_and(|c| !c.is_whitespace()) {
@@ -205,6 +253,22 @@ fn highlighted_snippet(message: &str, query: &str) -> egui::text::LayoutJob {
     }
     job.append(rest, 0.0, plain);
     job
+}
+
+fn safe_bookmark_target(bookmark: &ChannelBookmark, server: &str) -> Option<String> {
+    if bookmark.kind == "file" { return None; }
+    let value = bookmark.link_url.trim();
+    let url = if bookmark.kind == "board" && value.starts_with('/')
+        && !value.starts_with("//") && !value.contains("://") {
+        reqwest::Url::parse(server).ok()?.join(value).ok()?
+    } else {
+        reqwest::Url::parse(value).ok()?
+    };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 fn quote_message(input: &str) -> String {
@@ -355,6 +419,28 @@ impl LiteApp {
                     }
                     self.settings_open = false;
                     self.notice = "Изменения канала сохранены".into();
+                }
+                Event::ChannelBookmarks { channel_id, bookmarks } => {
+                    if channel_id == self.channel_id {
+                        self.bookmarks_channel = channel_id;
+                        self.bookmarks = bookmarks;
+                        self.bookmarks_error.clear();
+                    }
+                }
+                Event::BookmarkError { channel_id, message } => {
+                    if channel_id == self.channel_id {
+                        self.bookmarks_error = message.chars().take(250).collect();
+                    }
+                }
+                Event::BookmarkChanged(channel_id) => {
+                    if channel_id == self.channel_id {
+                        self.bookmark_name.clear();
+                        self.bookmark_link.clear();
+                        self.bookmark_edit_id = None;
+                        self.bookmark_delete_confirm = None;
+                        self.bookmarks_error.clear();
+                        self.notice = "Закладки обновлены".into();
+                    }
                 }
                 Event::ChannelNotifyUpdated { channel_id, desktop } => {
                     if let Some(member) = self.membership.get_mut(&channel_id) {
@@ -543,6 +629,10 @@ impl LiteApp {
                     self.members_open = false; self.member_users.clear();
                     self.profile = None; self.leave_confirm = false;
                     self.settings_open = false; self.remove_member_confirm = None;
+                    self.bookmarks.clear(); self.bookmarks_channel.clear();
+                    self.bookmarks_open = false; self.bookmarks_error.clear();
+                    self.bookmark_edit_id = None; self.bookmark_delete_confirm = None;
+                    self.bookmark_name.clear(); self.bookmark_link.clear();
                     self.custom_open = false; self.custom_label.clear();
                     self.followed_open = false; self.followed_team.clear();
                     self.followed_threads.clear(); self.followed_roots.clear();
@@ -596,9 +686,14 @@ impl LiteApp {
         self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
         self.search_open = false; self.saved_view = false; self.pinned_view = false;
         self.members_open = false; self.leave_confirm = false;
+        self.bookmarks.clear(); self.bookmarks_channel.clear();
+        self.bookmarks_open = false; self.bookmarks_error.clear();
+        self.bookmark_edit_id = None; self.bookmark_delete_confirm = None;
+        self.bookmark_name.clear(); self.bookmark_link.clear();
         self.jump_target = None; self.jump_mode = false;
         self.draft = restore; self.thread_draft.clear();
-        self.command(Command::SelectChannel(id));
+        self.command(Command::SelectChannel(id.clone()));
+        self.command(Command::LoadBookmarks(id));
     }
 
     fn search(&mut self) {
@@ -1230,15 +1325,27 @@ impl LiteApp {
         let mut attach = false;
         let mut active = false;
         let mut insert: Option<&'static str> = None;
+        let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
             .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 let editor = egui::TextEdit::multiline(draft)
-                    .id(egui::Id::new(if thread { "thread_draft" } else { "channel_draft" }))
+                    .id(editor_id)
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
                     .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" });
                 active = ui.add_enabled(!pending, editor).has_focus();
+                if active && !pending {
+                    for (key, snippet) in [
+                        (egui::Key::B, "**жирный текст**"),
+                        (egui::Key::I, "*курсив*"),
+                    ] {
+                        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
+                        if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
+                            insert = Some(snippet);
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     for (label, tooltip, snippet) in [
                         ("B", "Вставить жирный Markdown", "**жирный текст**"),
@@ -1263,7 +1370,21 @@ impl LiteApp {
             });
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-            append_markdown_snippet(draft, snippet);
+            let mut formatted = false;
+            if let Some(delimiter) = markdown_delimiter(snippet) {
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                    if let Some(mut selection) = state.cursor.char_range() {
+                        formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
+                        if formatted {
+                            state.cursor.set_char_range(Some(selection));
+                            state.store(ui.ctx(), editor_id);
+                        }
+                    }
+                }
+            }
+            if !formatted {
+                append_markdown_snippet(draft, snippet);
+            }
         }
         if active {
             let text = if thread { &self.thread_draft } else { &self.draft };
@@ -1338,6 +1459,7 @@ impl LiteApp {
                 let mut favorite = false;
                 let mut open_members = false;
                 let mut open_pinned = false;
+                let mut open_bookmarks = false;
                 ui.horizontal(|ui| {
                     if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
                         .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
@@ -1348,6 +1470,9 @@ impl LiteApp {
                     }
                     if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
                         open_pinned = true;
+                    }
+                    if ui.small_button("🔖").on_hover_text("Закладки канала").clicked() {
+                        open_bookmarks = true;
                     }
                     ui.menu_button("⋯", |ui| {
                         if ui.button("Настройки канала…").clicked() {
@@ -1383,6 +1508,11 @@ impl LiteApp {
                 if open_members {
                     self.command(Command::ChannelMembers(self.channel_id.clone()));
                 }
+                if open_bookmarks {
+                    self.bookmarks_open = true;
+                    self.bookmarks_error.clear();
+                    self.command(Command::LoadBookmarks(self.channel_id.clone()));
+                }
                 if open_pinned {
                     self.pinned_view = true;
                     self.saved_view = false;
@@ -1397,6 +1527,32 @@ impl LiteApp {
                     });
                 }
                 if !header.is_empty() { ui.label(RichText::new(header).color(MUTED).size(11.0)); }
+                if self.bookmarks_channel == self.channel_id && !self.bookmarks.is_empty() {
+                    let mut download = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("🔖 Закладки").color(MUTED).size(11.0));
+                        for bookmark in self.bookmarks.iter().take(12) {
+                            let label: String = bookmark.display_name.chars().take(36).collect();
+                            match bookmark.kind.as_str() {
+                                "file" if !bookmark.file_id.is_empty() => {
+                                    if ui.small_button(format!("📎 {label}")).clicked() {
+                                        download = Some(bookmark.file_id.clone());
+                                    }
+                                }
+                                _ => {
+                                    if let Some(target) = safe_bookmark_target(bookmark, &self.server) {
+                                        ui.hyperlink_to(label, target);
+                                    } else {
+                                        ui.label(RichText::new(label).color(MUTED));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if let Some(file_id) = download {
+                        self.command(Command::FileName(file_id));
+                    }
+                }
                 ui.add_space(5.0);
                 ui.separator();
                 if ui.small_button("↑ Показать предыдущие сообщения").clicked() {
@@ -1500,6 +1656,124 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if self.bookmarks_open {
+            let mut open = true;
+            egui::Window::new("Закладки канала")
+                .open(&mut open).default_width(520.0).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Закладки");
+                        if ui.small_button("↻ Обновить").clicked() {
+                            self.command(Command::LoadBookmarks(self.channel_id.clone()));
+                        }
+                    });
+                    if !self.bookmarks_error.is_empty() {
+                        ui.colored_label(Color32::YELLOW, &self.bookmarks_error);
+                    }
+                    let mut edit = None;
+                    let mut delete = None;
+                    let mut download = None;
+                    let mut reorder = None;
+                    egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+                        for (position, bookmark) in self.bookmarks.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                let label = format!("{} {}", match bookmark.kind.as_str() {
+                                    "file" => "📎", "board" => "▦", _ => "🔗"
+                                }, bookmark.display_name);
+                                if bookmark.kind == "file" && !bookmark.file_id.is_empty() {
+                                    if ui.link(label).clicked() {
+                                        download = Some(bookmark.file_id.clone());
+                                    }
+                                } else if let Some(url) = safe_bookmark_target(bookmark, &self.server) {
+                                    ui.hyperlink_to(label, url);
+                                } else {
+                                    ui.label(label);
+                                }
+                                if bookmark.kind == "link"
+                                    && ui.small_button("✎").on_hover_text("Изменить").clicked() {
+                                    edit = Some(bookmark.clone());
+                                }
+                                if bookmark.kind != "board"
+                                    && ui.small_button("×").on_hover_text("Удалить закладку").clicked() {
+                                    delete = Some((bookmark.id.clone(), bookmark.display_name.clone()));
+                                }
+                                if position > 0 && ui.small_button("↑").on_hover_text("Переместить выше").clicked() {
+                                    reorder = Some((bookmark.id.clone(), (position - 1) as i64));
+                                }
+                                if position + 1 < self.bookmarks.len()
+                                    && ui.small_button("↓").on_hover_text("Переместить ниже").clicked() {
+                                    reorder = Some((bookmark.id.clone(), (position + 1) as i64));
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+                    if let Some(bookmark) = edit {
+                        self.bookmark_edit_id = Some(bookmark.id);
+                        self.bookmark_name = bookmark.display_name;
+                        self.bookmark_link = bookmark.link_url;
+                    }
+                    if let Some(item) = delete { self.bookmark_delete_confirm = Some(item); }
+                    if let Some(file_id) = download {
+                        self.command(Command::FileName(file_id));
+                    }
+                    if let Some((bookmark_id, order)) = reorder {
+                        self.command(Command::ReorderBookmark {
+                            channel_id: self.channel_id.clone(), bookmark_id, order
+                        });
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(if self.bookmark_edit_id.is_some() {
+                        "Изменить ссылку" } else { "Добавить ссылку" }).strong());
+                    ui.label("Название");
+                    ui.add(egui::TextEdit::singleline(&mut self.bookmark_name)
+                        .hint_text("Полезный ресурс").desired_width(f32::INFINITY));
+                    ui.label("Адрес HTTP(S)");
+                    ui.add(egui::TextEdit::singleline(&mut self.bookmark_link)
+                        .hint_text("https://example.com").desired_width(f32::INFINITY));
+                    ui.horizontal(|ui| {
+                        if ui.button(if self.bookmark_edit_id.is_some() { "Сохранить" } else { "Добавить" }).clicked() {
+                            let name = self.bookmark_name.trim().to_owned();
+                            let link = self.bookmark_link.trim().to_owned();
+                            if name.is_empty() || link.is_empty() {
+                                self.bookmarks_error = "Заполните название и адрес".into();
+                            } else if let Some(bookmark_id) = self.bookmark_edit_id.clone() {
+                                self.command(Command::UpdateLinkBookmark {
+                                    channel_id: self.channel_id.clone(), bookmark_id, name, link
+                                });
+                            } else {
+                                self.command(Command::CreateLinkBookmark {
+                                    channel_id: self.channel_id.clone(), name, link
+                                });
+                            }
+                        }
+                        if self.bookmark_edit_id.is_some() && ui.small_button("Отменить правку").clicked() {
+                            self.bookmark_edit_id = None;
+                            self.bookmark_name.clear();
+                            self.bookmark_link.clear();
+                        }
+                    });
+                });
+            self.bookmarks_open = open;
+        }
+        if let Some((id, name)) = self.bookmark_delete_confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Удалить закладку?")
+                .open(&mut open).collapsible(false).show(ctx, |ui| {
+                    ui.label(format!("Удалить «{}» из текущего канала?", name));
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            self.command(Command::DeleteBookmark {
+                                channel_id: self.channel_id.clone(), bookmark_id: id.clone()
+                            });
+                            self.bookmark_delete_confirm = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.bookmark_delete_confirm = None;
+                        }
+                    });
+                });
+            if !open { self.bookmark_delete_confirm = None; }
+        }
         if let Some(post_id) = self.emoji_picker_post.clone() {
             let mut open = true;
             egui::Window::new("Реакция на сообщение")
@@ -1974,6 +2248,29 @@ mod tests {
     use crate::model::Channel;
 
     #[test]
+    fn markdown_formats_unicode_selection_and_can_toggle_off() {
+        use eframe::egui::text::{CCursor, CCursorRange};
+        let mut draft = String::from("Привет мир");
+        let mut range = CCursorRange::two(CCursor::new(0), CCursor::new(6));
+        assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
+        assert_eq!(draft, "**Привет** мир");
+        let [start, end] = range.sorted();
+        assert_eq!((start.index, end.index), (2, 8));
+        assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
+        assert_eq!(draft, "Привет мир");
+        let [start, end] = range.sorted();
+        assert_eq!((start.index, end.index), (0, 6));
+    }
+    #[test]
+    fn markdown_selection_with_empty_range_keeps_draft() {
+        use eframe::egui::text::{CCursor, CCursorRange};
+        let mut draft = String::from("hello");
+        let mut range = CCursorRange::one(CCursor::new(5));
+        assert!(!super::toggle_markdown_selection(&mut draft, &mut range, "*"));
+        assert_eq!(draft, "hello");
+    }
+
+    #[test]
     fn markdown_toolbar_inserts_snippets() {
         let mut text = "Готово".to_string();
         super::append_markdown_snippet(&mut text, "**важно**");
@@ -1998,6 +2295,26 @@ mod tests {
         assert!(job.sections.len() > 2);
         let safe = super::highlighted_snippet("ok", "from:alice");
         assert_eq!(safe.sections.len(), 1);
+    }
+
+    #[test]
+    fn does_not_open_unsafe_bookmark_schemes() {
+        let mut link = crate::model::ChannelBookmark {
+            id: "id".into(), channel_id: String::new(), display_name: "Example".into(),
+            link_url: "javascript:alert(1)".into(), file_id: String::new(),
+            target_id: String::new(), emoji: String::new(), sort_order: 0,
+            delete_at: 0, kind: "link".into()
+        };
+        assert!(super::safe_bookmark_target(&link, "https://example.com").is_none());
+        link.link_url = "https://example.org/path".into();
+        assert_eq!(super::safe_bookmark_target(&link, "https://example.com").as_deref(),
+            Some("https://example.org/path"));
+        link.kind = "board".into();
+        link.link_url = "/boards/abc".into();
+        assert_eq!(super::safe_bookmark_target(&link, "https://example.com").as_deref(),
+            Some("https://example.com/boards/abc"));
+        link.link_url = "//evil.example".into();
+        assert!(super::safe_bookmark_target(&link, "https://example.com").is_none());
     }
 
     #[test]

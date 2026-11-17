@@ -1,5 +1,5 @@
 use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji}, realtime::{self, Signal}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -24,6 +24,11 @@ pub enum Command {
     SetCustomStatus { text: String, emoji: String, duration: String },
     ClearCustomStatus,
     LoadPinned(String),
+    LoadBookmarks(String),
+    CreateLinkBookmark { channel_id: String, name: String, link: String },
+    UpdateLinkBookmark { channel_id: String, bookmark_id: String, name: String, link: String },
+    DeleteBookmark { channel_id: String, bookmark_id: String },
+    ReorderBookmark { channel_id: String, bookmark_id: String, order: i64 },
     SearchMentions(String),
     ToggleFavorite { channel_id: String, enabled: bool },
     ToggleSaved { post_id: String, enabled: bool },
@@ -74,6 +79,9 @@ pub enum Event {
     MyStatus(String),
     CustomStatusChanged { text: String, emoji: String },
     PinnedPosts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    ChannelBookmarks { channel_id: String, bookmarks: Vec<ChannelBookmark> },
+    BookmarkError { channel_id: String, message: String },
+    BookmarkChanged(String),
     Jumped { channel_id: String, post_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     MentionsFound(Vec<User>),
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
@@ -513,6 +521,79 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                         Err(err) => {
                             let _ = events.send(Event::Error(format!("Сброс статуса: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::LoadBookmarks(channel_id)) => {
+                if let Some(api) = api.as_ref() {
+                    match api.channel_bookmarks(&channel_id) {
+                        Ok(bookmarks) => {
+                            let _ = events.send(Event::ChannelBookmarks { channel_id, bookmarks });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::BookmarkError {
+                                channel_id, message: format!("Закладки канала недоступны: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::CreateLinkBookmark { channel_id, name, link }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.create_link_bookmark(&channel_id, &name, &link) {
+                        Ok(()) => {
+                            let _ = events.send(Event::BookmarkChanged(channel_id.clone()));
+                            if let Ok(bookmarks) = api.channel_bookmarks(&channel_id) {
+                                let _ = events.send(Event::ChannelBookmarks { channel_id, bookmarks });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Создание закладки: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::UpdateLinkBookmark { channel_id, bookmark_id, name, link }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.patch_link_bookmark(&channel_id, &bookmark_id, &name, &link) {
+                        Ok(()) => {
+                            let _ = events.send(Event::BookmarkChanged(channel_id.clone()));
+                            if let Ok(bookmarks) = api.channel_bookmarks(&channel_id) {
+                                let _ = events.send(Event::ChannelBookmarks { channel_id, bookmarks });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Изменение закладки: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::ReorderBookmark { channel_id, bookmark_id, order }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.reorder_channel_bookmark(&channel_id, &bookmark_id, order) {
+                        Ok(()) => {
+                            if let Ok(bookmarks) = api.channel_bookmarks(&channel_id) {
+                                let _ = events.send(Event::ChannelBookmarks { channel_id, bookmarks });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Порядок закладок: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::DeleteBookmark { channel_id, bookmark_id }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.remove_channel_bookmark(&channel_id, &bookmark_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::BookmarkChanged(channel_id.clone()));
+                            if let Ok(bookmarks) = api.channel_bookmarks(&channel_id) {
+                                let _ = events.send(Event::ChannelBookmarks { channel_id, bookmarks });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Удаление закладки: {err}")));
                         }
                     }
                 }

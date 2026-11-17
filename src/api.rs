@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -28,6 +28,23 @@ fn emoji_name(value: &str) -> Result<&str> {
         bail!("Некорректное имя эмодзи");
     }
     Ok(value)
+}
+
+fn validate_bookmark(name: &str, link: &str) -> Result<()> {
+    let name = name.trim();
+    let link = link.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        bail!("Название закладки должно содержать от 1 до 64 символов");
+    }
+    if link.is_empty() || link.chars().count() > 1024 {
+        bail!("Адрес закладки должен содержать от 1 до 1024 символов");
+    }
+    let url = reqwest::Url::parse(link).context("Некорректная ссылка на закладку")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some() {
+        bail!("Закладка должна вести на HTTP(S)-ссылку без встроенного логина и пароля");
+    }
+    Ok(())
 }
 
 fn safe_file_id(id: &str) -> Result<()> {
@@ -430,6 +447,66 @@ impl Api {
         Ok(())
     }
 
+    pub fn channel_bookmarks(&self, channel_id: &str) -> Result<Vec<ChannelBookmark>> {
+        safe_file_id(channel_id)?;
+        let mut list: Vec<ChannelBookmark> =
+            self.get(&format!("/channels/{channel_id}/bookmarks"))?;
+        list.retain(|bookmark| bookmark.delete_at == 0);
+        list.sort_by_key(|bookmark| (bookmark.sort_order, bookmark.id.clone()));
+        list.truncate(50);
+        Ok(list)
+    }
+
+    pub fn create_link_bookmark(&self, channel_id: &str,
+        name: &str, link: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        validate_bookmark(name, link)?;
+        let _: ChannelBookmark = self.post_json(
+            &format!("/channels/{channel_id}/bookmarks"),
+            &json!({"display_name": name.trim(), "type": "link", "link_url": link.trim()})
+        )?;
+        Ok(())
+    }
+
+    pub fn patch_link_bookmark(&self, channel_id: &str,
+        bookmark_id: &str, name: &str, link: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        safe_file_id(bookmark_id)?;
+        validate_bookmark(name, link)?;
+        response_ok(self.client.patch(self.url(&format!(
+            "/channels/{channel_id}/bookmarks/{bookmark_id}"
+        ))).bearer_auth(&self.token)
+            .json(&json!({"display_name": name.trim(), "link_url": link.trim()}))
+            .send().context("Не удалось изменить закладку")?)?;
+        Ok(())
+    }
+
+    pub fn reorder_channel_bookmark(&self, channel_id: &str,
+        bookmark_id: &str, order: i64) -> Result<()> {
+        safe_file_id(channel_id)?;
+        safe_file_id(bookmark_id)?;
+        if !(0..50).contains(&order) {
+            bail!("Недопустимый порядок закладки");
+        }
+        response_ok(self.client.post(self.url(&format!(
+            "/channels/{channel_id}/bookmarks/{bookmark_id}/sort_order"
+        ))).bearer_auth(&self.token)
+            .json(&order)
+            .send().context("Не удалось переместить закладку")?)?;
+        Ok(())
+    }
+
+    pub fn remove_channel_bookmark(&self, channel_id: &str,
+        bookmark_id: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        safe_file_id(bookmark_id)?;
+        response_ok(self.client.delete(self.url(&format!(
+            "/channels/{channel_id}/bookmarks/{bookmark_id}"
+        ))).bearer_auth(&self.token)
+            .send().context("Не удалось удалить закладку")?)?;
+        Ok(())
+    }
+
     pub fn channel_pinned(&mut self, channel_id: &str) -> Result<Vec<Post>> {
         safe_file_id(channel_id)?;
         let page: PostsPage = self.get(&format!("/channels/{channel_id}/pinned"))?;
@@ -664,6 +741,16 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::{normalize_base, emoji_name};
+
+    #[test]
+    fn validates_bookmark_urls_and_names() {
+        assert!(super::validate_bookmark("Описание", "https://example.com/path").is_ok());
+        assert!(super::validate_bookmark("Тест", "http://localhost/").is_ok());
+        assert!(super::validate_bookmark(" ", "https://example.com").is_err());
+        assert!(super::validate_bookmark("Тест", "file:///C:/private").is_err());
+        assert!(super::validate_bookmark("Тест", "javascript:alert(1)").is_err());
+        assert!(super::validate_bookmark("Тест", "https://alice:secret@example.com").is_err());
+    }
 
     #[test]
     fn normalizes_and_checks_emoji_short_names() {
