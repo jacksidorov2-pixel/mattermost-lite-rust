@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -415,6 +415,70 @@ impl Api {
         let posts = page.chronological();
         self.resolve_post_authors(&posts)?;
         Ok(posts)
+    }
+
+    pub fn followed_threads(&self, team_id: &str) -> Result<Vec<FollowedThread>> {
+        safe_file_id(team_id)?;
+        let mut page: FollowedThreadsPage = self.get(&format!(
+            "/users/{}/teams/{team_id}/threads?page=0&per_page=60&extended=false",
+            self.me.id
+        ))?;
+        page.threads.truncate(60);
+        Ok(page.threads)
+    }
+
+    pub fn set_thread_following(&self, team_id: &str, root_id: &str, follow: bool) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(root_id)?;
+        let route = self.url(&format!(
+            "/users/{}/teams/{team_id}/threads/{root_id}/following", self.me.id
+        ));
+        let req = if follow { self.client.put(route) } else { self.client.delete(route) };
+        response_ok(req.bearer_auth(&self.token).send()
+            .context("Не удалось изменить отслеживание обсуждения")?)?;
+        Ok(())
+    }
+
+    pub fn set_custom_status(&self, text: &str, emoji: &str, duration: &str) -> Result<()> {
+        let text = text.trim();
+        let emoji = emoji.trim().trim_matches(':');
+        if text.is_empty() || text.chars().count() > 100 {
+            bail!("Статус должен содержать от 1 до 100 символов");
+        }
+        if emoji.is_empty() || emoji.len() > 64 ||
+            !emoji.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+') {
+            bail!("Укажите стандартное имя эмодзи, например speech_balloon");
+        }
+        if !matches!(duration, "thirty_minutes" | "one_hour" | "four_hours" | "today" | "this_week") {
+            bail!("Неподдерживаемый срок действия статуса");
+        }
+        response_ok(self.client.put(self.url(&format!(
+            "/users/{}/status/custom", self.me.id
+        ))).bearer_auth(&self.token).json(&json!({
+            "emoji": emoji, "text": text, "duration": duration
+        })).send().context("Не удалось обновить пользовательский статус")?)?;
+        Ok(())
+    }
+
+    pub fn clear_custom_status(&self) -> Result<()> {
+        response_ok(self.client.delete(self.url(&format!(
+            "/users/{}/status/custom", self.me.id
+        ))).bearer_auth(&self.token).send()
+            .context("Не удалось удалить пользовательский статус")?)?;
+        Ok(())
+    }
+
+    pub fn remove_channel_member(&self, channel_id: &str, user_id: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        safe_file_id(user_id)?;
+        if user_id == self.me.id {
+            bail!("Используй команду выхода из канала для своей учётной записи");
+        }
+        response_ok(self.client.delete(self.url(&format!(
+            "/channels/{channel_id}/members/{user_id}"
+        ))).bearer_auth(&self.token).send()
+            .context("Не удалось удалить участника канала")?)?;
+        Ok(())
     }
 
     pub fn sidebar_categories(&self, team_id: &str) -> Result<Vec<SidebarCategory>> {
