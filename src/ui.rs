@@ -83,6 +83,8 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
+    user_statuses: HashMap<String, String>,
+    last_presence_refresh: Instant,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
     emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
@@ -152,6 +154,8 @@ impl Default for LiteApp {
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
+            user_statuses: HashMap::new(),
+            last_presence_refresh: Instant::now() - Duration::from_secs(120),
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
             emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
@@ -554,6 +558,71 @@ fn reply_count_label(count: i64) -> String {
     format!("{n} {suffix}")
 }
 
+fn direct_peer_id<'a>(channel: &'a Channel, my_id: &str) -> Option<&'a str> {
+    if channel.kind != "D" { return None; }
+    channel.name.split("__").find(|id| !id.is_empty() && *id != my_id)
+}
+
+fn direct_peer_ids(channels: &[Channel], my_id: &str, cap: usize) -> Vec<String> {
+    let mut ids: Vec<String> = channels.iter().filter_map(|ch|
+        direct_peer_id(ch, my_id).map(str::to_owned)).collect();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(cap);
+    ids
+}
+
+fn presence_color(status: &str) -> Color32 {
+    match status {
+        "online" => Color32::from_rgb(49, 178, 105),
+        "away" => Color32::from_rgb(228, 182, 57),
+        "dnd" => Color32::from_rgb(226, 83, 82),
+        _ => Color32::from_rgb(137, 155, 163),
+    }
+}
+
+/// Render identities without Unicode symbols or extra images. DM photos reuse
+/// the existing 48-user avatar cache and show server-backed presence.
+fn paint_sidebar_identity(
+    ui: &mut egui::Ui, ch: &Channel, my_id: &str,
+    avatars: &HashMap<String, egui::TextureHandle>,
+    statuses: &HashMap<String, String>, dark: bool
+) {
+    let (rect, _response) = ui.allocate_exact_size(
+        egui::vec2(21.0, 21.0), egui::Sense::hover());
+    let p = ui.painter();
+    let foreground = if dark { WHITE } else { Color32::from_rgb(35, 55, 68) };
+    if let Some(peer) = direct_peer_id(ch, my_id) {
+        let avatar_rect = egui::Rect::from_min_size(rect.min + egui::vec2(1.0, 1.0),
+            egui::vec2(17.0, 17.0));
+        if let Some(texture) = avatars.get(peer) {
+            p.image(texture.id(), avatar_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE);
+        } else {
+            let hash = peer.bytes().fold(0usize, |v, x| v.wrapping_add(x as usize));
+            let palette = [
+                Color32::from_rgb(83, 131, 168),
+                Color32::from_rgb(136, 104, 158),
+                Color32::from_rgb(91, 154, 118)
+            ];
+            p.circle_filled(avatar_rect.center(), 8.2, palette[hash % palette.len()]);
+            p.text(avatar_rect.center(), egui::Align2::CENTER_CENTER,
+                peer.chars().next().unwrap_or('U').to_ascii_uppercase().to_string(),
+                egui::FontId::proportional(9.0), Color32::WHITE);
+        }
+        let status = statuses.get(peer).map(String::as_str).unwrap_or("offline");
+        p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 4.0,
+            if dark { NAV } else { Color32::WHITE });
+        p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 2.8,
+            presence_color(status));
+    } else {
+        let marker = match ch.kind.as_str() { "P" => "L", "G" => "G", _ => "#" };
+        p.text(rect.center(), egui::Align2::CENTER_CENTER,
+            marker, egui::FontId::proportional(15.0), foreground);
+    }
+}
+
 fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
     let colors = [
         Color32::from_rgb(99, 125, 151), Color32::from_rgb(133, 99, 155),
@@ -577,7 +646,11 @@ impl LiteApp {
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
                 }
-                Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
+                Event::Channels { channels, users } => {
+                    self.channels = channels;
+                    self.users.extend(users);
+                    self.refresh_dm_identities(true);
+                }
                 Event::BackgroundPost { channel_id, mentioned, direct } => {
                     let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
@@ -903,6 +976,14 @@ impl LiteApp {
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
                 }
+                Event::UserStatuses(statuses) => {
+                    for status in statuses {
+                        if self.user_statuses.len() < 64
+                            || self.user_statuses.contains_key(&status.user_id) {
+                            self.user_statuses.insert(status.user_id, status.status);
+                        }
+                    }
+                }
                 Event::AvatarBytes { user_id, bytes } => {
                     if self.avatars.len() < 50 {
                         if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
@@ -947,6 +1028,8 @@ impl LiteApp {
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
+                    self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
@@ -982,6 +1065,24 @@ impl LiteApp {
                     self.sending = false; self.sending_thread = false; self.search_loading = false;
                 }
             }
+        }
+    }
+
+    fn refresh_dm_identities(&mut self, force: bool) {
+        if !self.connected { return; }
+        if !force && self.last_presence_refresh.elapsed() < Duration::from_secs(75) {
+            return;
+        }
+        self.last_presence_refresh = Instant::now();
+        let ids = direct_peer_ids(&self.channels, &self.my_id, 40);
+        for id in &ids {
+            if self.avatar_requests.len() < 48 &&
+                self.avatar_requests.insert(id.clone()) {
+                self.command(Command::LoadAvatar(id.clone()));
+            }
+        }
+        if !ids.is_empty() {
+            self.command(Command::LoadStatuses(ids));
         }
     }
 
@@ -2921,6 +3022,7 @@ impl LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if self.connected { self.refresh_dm_identities(false); }
         if self.connected && !self.channel_id.is_empty() {
             // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
             let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
@@ -3045,6 +3147,19 @@ mod tests {
         let display = super::render_standard_emoji_shortcodes_with_fallback(
             original, |_| true);
         assert!(display.contains('🚀'));
+    }
+
+    #[test]
+    fn direct_peers_are_unique_and_bounded() {
+        let channel = |name: &str| crate::model::Channel {
+            id: name.to_owned(), name: name.to_owned(),
+            display_name: "".into(), team_id: "".into(), total_msg_count: 0,
+            header: "".into(), purpose: "".into(), kind: "D".into()
+        };
+        let list = vec![channel("me__alice"), channel("alice__me"), channel("me__bob")];
+        let ids = super::direct_peer_ids(&list, "me", 1);
+        assert_eq!(ids, vec!["alice"]);
+        assert!(super::direct_peer_id(&list[0], "me").is_some());
     }
 
     #[test]
