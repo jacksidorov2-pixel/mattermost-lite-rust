@@ -2,13 +2,14 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.7 status |
+| Area | Current v0.8 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Implemented |
-| Team selection / user status menu | Implemented; status set via API |
+| Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites and server-defined categories fetched per team, fallback grouping for unsupported servers |
 | Chat posts and compose | Implemented; session-local per-channel drafts, bounded history paging |
 | Thread replies in right panel | Implemented |
+| Followed threads and follow/unfollow | Server-backed first page (up to 60) with thread open and follow/unfollow; pagination pending |
 | Search across channels | Implemented through REST API |
 | Edit / delete own messages | Implemented; server permissions apply |
 | Emoji reactions and counters | Basic six-emoji picker, displays server reactions when present |
@@ -21,7 +22,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | File upload/download | Implemented via native OS dialogs, streaming HTTP | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
-| Channel member list, invites and user profiles | First 100 members, member invitations, profile and presence lookups | 
+| Channel member list, invites and user profiles | First 100 members, member invitations, permission-controlled member removal with confirmation, profile and presence lookups | 
 | Channel properties and desktop notifications | Native edit dialog with server authorization; user notification mode stored by channel |
 | Search highlighting | Planned | 
 | Jump to a specific search/saved post | Implemented with bounded before/after context and scrolling |

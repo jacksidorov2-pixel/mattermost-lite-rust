@@ -1,5 +1,5 @@
 use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory}, realtime::{self, Signal}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -15,10 +15,13 @@ pub enum Command {
     SearchInvite(String),
     LeaveChannel(String),
     ChannelMembers(String),
+    RemoveMember { channel_id: String, user_id: String },
     PatchChannel { channel_id: String, title: String, purpose: String, header: String, kind: String },
     SetChannelNotify { channel_id: String, desktop: String },
     LoadUserProfile(String),
     SetMyStatus(String),
+    SetCustomStatus { text: String, emoji: String, duration: String },
+    ClearCustomStatus,
     LoadPinned(String),
     SearchMentions(String),
     ToggleFavorite { channel_id: String, enabled: bool },
@@ -26,6 +29,8 @@ pub enum Command {
     LoadSaved,
     PinPost { post_id: String, pin: bool },
     OpenThread(String),
+    LoadFollowedThreads(String),
+    SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
     RefreshChannels,
@@ -58,10 +63,12 @@ pub enum Event {
     InviteMatches(Vec<User>),
     ChannelLeft(String),
     Members { channel_id: String, users: Vec<User> },
+    MemberRemoved { channel_id: String, user_id: String },
     ChannelEdited(Channel),
     ChannelNotifyUpdated { channel_id: String, desktop: String },
     UserProfile { user: User, status: String },
     MyStatus(String),
+    CustomStatusChanged { text: String, emoji: String },
     PinnedPosts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Jumped { channel_id: String, post_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     MentionsFound(Vec<User>),
@@ -75,6 +82,8 @@ pub enum Event {
     ThumbnailBytes { file_id: String, bytes: Vec<u8> },
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    FollowedThreads { team_id: String, threads: Vec<FollowedThread> },
+    ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
     Sent { in_thread: bool },
     Disconnected,
     BackgroundPost(String),
@@ -405,6 +414,21 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
+            Ok(Command::RemoveMember { channel_id, user_id }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.remove_channel_member(&channel_id, &user_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::MemberRemoved {
+                                channel_id: channel_id.clone(), user_id
+                            });
+                            if let Ok(users) = api.channel_users(&channel_id) {
+                                let _ = events.send(Event::Members { channel_id, users });
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Удаление участника: {err}"))); }
+                    }
+                }
+            }
             Ok(Command::PatchChannel { channel_id, title, purpose, header, kind }) => {
                 if let Some(api) = api.as_mut() {
                     match api.patch_channel(&channel_id, &title, &purpose, &header, &kind) {
@@ -452,6 +476,32 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     match api.update_my_status(&status) {
                         Ok(()) => { let _ = events.send(Event::MyStatus(status)); }
                         Err(err) => { let _ = events.send(Event::Error(format!("Статус: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::SetCustomStatus { text, emoji, duration }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.set_custom_status(&text, &emoji, &duration) {
+                        Ok(()) => {
+                            let _ = events.send(Event::CustomStatusChanged { text, emoji });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Пользовательский статус: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::ClearCustomStatus) => {
+                if let Some(api) = api.as_mut() {
+                    match api.clear_custom_status() {
+                        Ok(()) => {
+                            let _ = events.send(Event::CustomStatusChanged {
+                                text: String::new(), emoji: String::new()
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Сброс статуса: {err}")));
+                        }
                     }
                 }
             }
@@ -535,6 +585,35 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(api) = api.as_mut() {
                     if let Err(err) = emit_thread(api, &thread_root, &events, &mut last_thread) {
                         let _ = events.send(Event::Error(format!("Тред: {err}")));
+                    }
+                }
+            }
+            Ok(Command::LoadFollowedThreads(team_id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.followed_threads(&team_id) {
+                        Ok(threads) => {
+                            let _ = events.send(Event::FollowedThreads { team_id, threads });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Отслеживаемые обсуждения: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::SetThreadFollowing { team_id, root_id, follow }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.set_thread_following(&team_id, &root_id, follow) {
+                        Ok(()) => {
+                            let _ = events.send(Event::ThreadFollowingUpdated {
+                                team_id: team_id.clone(), root_id, following: follow
+                            });
+                            if let Ok(threads) = api.followed_threads(&team_id) {
+                                let _ = events.send(Event::FollowedThreads { team_id, threads });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Отслеживание треда: {err}")));
+                        }
                     }
                 }
             }

@@ -168,6 +168,31 @@ pub struct Post {
     pub metadata: PostMetadata,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct FollowedThread {
+    pub id: String,
+    #[serde(default)]
+    pub post: Option<Post>,
+    #[serde(default)]
+    pub reply_count: i64,
+    #[serde(default)]
+    pub unread_replies: i64,
+    #[serde(default)]
+    pub unread_mentions: i64,
+    #[serde(default)]
+    pub last_reply_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FollowedThreadsPage {
+    #[serde(default)]
+    pub threads: Vec<FollowedThread>,
+    #[serde(default)]
+    pub total: i64,
+    #[serde(default)]
+    pub total_unread_threads: i64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PostsPage {
     pub order: Vec<String>,
@@ -202,6 +227,15 @@ mod tests {
         }.in_display_order();
         assert_eq!(result[0].id, "b");
         assert!(result[0].collapsed);
+    }
+
+    #[test]
+    fn thread_page_accepts_missing_optional_fields() {
+        let parsed: FollowedThreadsPage = serde_json::from_str(
+            r#"{"threads":[{"id":"abc"}],"total":1}"#).unwrap();
+        assert_eq!(parsed.threads.len(), 1);
+        assert!(parsed.threads[0].post.is_none());
+        assert_eq!(parsed.threads[0].unread_replies, 0);
     }
 
     #[test]

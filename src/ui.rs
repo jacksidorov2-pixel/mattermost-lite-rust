@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory}, worker::{Command, Event, Worker}};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -32,6 +32,11 @@ pub struct LiteApp {
     members_open: bool, member_users: Vec<User>, invite_query: String, invite_users: Vec<User>,
     profile: Option<(User, String)>,
     my_status: String, leave_confirm: bool,
+    remove_member_confirm: Option<(String, String)>,
+    custom_open: bool, custom_text: String, custom_emoji: String,
+    custom_duration: String, custom_label: String,
+    followed_open: bool, followed_team: String, followed_threads: Vec<FollowedThread>,
+    followed_roots: HashSet<String>,
     settings_open: bool, settings_id: String, settings_title: String,
     settings_purpose: String, settings_header: String, settings_kind: String,
     settings_desktop: String,
@@ -75,6 +80,12 @@ impl Default for LiteApp {
             members_open: false, member_users: vec![],
             invite_query: String::new(), invite_users: vec![], profile: None,
             my_status: "online".into(), leave_confirm: false,
+            remove_member_confirm: None,
+            custom_open: false, custom_text: String::new(),
+            custom_emoji: "speech_balloon".into(), custom_duration: "today".into(),
+            custom_label: String::new(),
+            followed_open: false, followed_team: String::new(),
+            followed_threads: vec![], followed_roots: HashSet::new(),
             settings_open: false, settings_id: String::new(),
             settings_title: String::new(), settings_purpose: String::new(),
             settings_header: String::new(), settings_kind: String::new(),
@@ -276,6 +287,37 @@ impl LiteApp {
                     self.profile = Some((user, status));
                 }
                 Event::MyStatus(status) => { self.my_status = status; }
+                Event::CustomStatusChanged { text, emoji } => {
+                    self.custom_label = if text.is_empty() {
+                        String::new()
+                    } else { format!(":{}: {}", emoji, text) };
+                    self.custom_open = false;
+                    self.notice = if text.is_empty() {
+                        "Пользовательский статус очищен".into()
+                    } else { "Пользовательский статус сохранён".into() };
+                }
+                Event::MemberRemoved { channel_id, user_id } => {
+                    if channel_id == self.channel_id {
+                        self.member_users.retain(|u| u.id != user_id);
+                    }
+                    self.remove_member_confirm = None;
+                    self.notice = "Участник удалён из канала".into();
+                }
+                Event::FollowedThreads { team_id, threads } => {
+                    if team_id == self.followed_team {
+                        self.followed_roots = threads.iter().map(|t| t.id.clone()).collect();
+                        self.followed_threads = threads;
+                    }
+                }
+                Event::ThreadFollowingUpdated { team_id, root_id, following } => {
+                    if team_id == self.followed_team {
+                        if following { self.followed_roots.insert(root_id); }
+                        else { self.followed_roots.remove(&root_id); }
+                    }
+                    self.notice = if following {
+                        "Обсуждение отслеживается".into()
+                    } else { "Отслеживание прекращено".into() };
+                }
                 Event::MentionsFound(users) => {
                     self.mention_users = users;
                 }
@@ -419,7 +461,10 @@ impl LiteApp {
                     self.create_open = false; self.invite_users.clear();
                     self.members_open = false; self.member_users.clear();
                     self.profile = None; self.leave_confirm = false;
-                    self.settings_open = false;
+                    self.settings_open = false; self.remove_member_confirm = None;
+                    self.custom_open = false; self.custom_label.clear();
+                    self.followed_open = false; self.followed_team.clear();
+                    self.followed_threads.clear(); self.followed_roots.clear();
                     self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
                     self.avatar_requests.clear(); self.preview_requests.clear();
@@ -598,7 +643,10 @@ impl LiteApp {
                         let symbol = match self.my_status.as_str() {
                             "online" => "🟢", "away" => "🟡", "dnd" => "🔴", _ => "⚪",
                         };
-                        ui.menu_button(format!("{symbol} {}", self.me), |ui| {
+                        let display_name = if self.custom_label.is_empty() {
+                            self.me.clone()
+                        } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
+                        ui.menu_button(format!("{symbol} {display_name}"), |ui| {
                             for (status, title) in [
                                 ("online", "🟢 В сети"),
                                 ("away", "🟡 Отошёл"),
@@ -609,6 +657,15 @@ impl LiteApp {
                                     self.command(Command::SetMyStatus(status.into()));
                                     ui.close_menu();
                                 }
+                            }
+                            ui.separator();
+                            if ui.button("✎ Установить пользовательский статус").clicked() {
+                                self.custom_open = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Очистить пользовательский статус").clicked() {
+                                self.command(Command::ClearCustomStatus);
+                                ui.close_menu();
                             }
                         });
                     });
@@ -729,6 +786,16 @@ impl LiteApp {
                     }
                 });
                 ui.add_space(5.0);
+                if ui.small_button("↳ Отслеживаемые обсуждения").clicked() {
+                    let team_id = if self.team_id.is_empty() {
+                        self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+                    } else { self.team_id.clone() };
+                    if !team_id.is_empty() {
+                        self.followed_team = team_id.clone();
+                        self.followed_open = true;
+                        self.command(Command::LoadFollowedThreads(team_id));
+                    } else { self.notice = "Сначала выбери команду".into(); }
+                }
                 ui.horizontal(|ui| {
                     if ui.small_button("＋ Новый диалог").clicked() {
                         self.new_dm = !self.new_dm;
@@ -1215,14 +1282,36 @@ impl LiteApp {
                     });
                     if let Some(action) = action { self.act(action); }
                 } else {
+                    let mut follow_action = None;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("‹  Обсуждение").color(WHITE).strong().size(14.0));
+                        let following = self.followed_roots.contains(&self.thread_id);
+                        if ui.small_button(if following { "✓ Отслеживается" } else { "☆ Отслеживать" })
+                            .on_hover_text("Отслеживание обсуждения на сервере Mattermost").clicked() {
+                            follow_action = Some(!following);
+                        }
                         if ui.small_button("×").on_hover_text("Закрыть обсуждение").clicked() {
                             self.thread_id.clear();
                             self.thread_posts.clear();
                             self.command(Command::CloseThread);
                         }
                     });
+                    if let Some(follow) = follow_action {
+                        let team_id = self.channels.iter().find(|ch| ch.id == self.channel_id)
+                            .map(|ch| ch.team_id.clone())
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| {
+                                if self.team_id.is_empty() {
+                                    self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+                                } else { self.team_id.clone() }
+                            });
+                        if !team_id.is_empty() && !self.thread_id.is_empty() {
+                            self.followed_team = team_id.clone();
+                            self.command(Command::SetThreadFollowing {
+                                team_id, root_id: self.thread_id.clone(), follow
+                            });
+                        }
+                    }
                     ui.separator();
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
@@ -1239,6 +1328,110 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if self.custom_open {
+            let mut open = true;
+            egui::Window::new("Пользовательский статус")
+                .open(&mut open).default_width(390.0).show(ctx, |ui| {
+                    ui.label("Текст (до 100 символов)");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_text)
+                        .desired_width(f32::INFINITY).hint_text("На совещании"));
+                    ui.label("Имя эмодзи");
+                    ui.add(egui::TextEdit::singleline(&mut self.custom_emoji)
+                        .hint_text("speech_balloon"));
+                    egui::ComboBox::from_id_salt("custom_status_duration")
+                        .selected_text(match self.custom_duration.as_str() {
+                            "thirty_minutes" => "30 минут",
+                            "one_hour" => "1 час",
+                            "four_hours" => "4 часа",
+                            "this_week" => "Эта неделя",
+                            _ => "Сегодня",
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.custom_duration, "thirty_minutes".into(), "30 минут");
+                            ui.selectable_value(&mut self.custom_duration, "one_hour".into(), "1 час");
+                            ui.selectable_value(&mut self.custom_duration, "four_hours".into(), "4 часа");
+                            ui.selectable_value(&mut self.custom_duration, "today".into(), "Сегодня");
+                            ui.selectable_value(&mut self.custom_duration, "this_week".into(), "Эта неделя");
+                        });
+                    if ui.button("Сохранить статус").clicked() {
+                        self.command(Command::SetCustomStatus {
+                            text: self.custom_text.clone(),
+                            emoji: self.custom_emoji.clone(),
+                            duration: self.custom_duration.clone(),
+                        });
+                    }
+                });
+            self.custom_open = open;
+        }
+        if self.followed_open {
+            let mut open = true;
+            egui::Window::new("Отслеживаемые обсуждения")
+                .open(&mut open).default_width(470.0).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Обсуждения: {}", self.followed_threads.len()));
+                        if ui.small_button("↻ Обновить").clicked() {
+                            self.command(Command::LoadFollowedThreads(self.followed_team.clone()));
+                        }
+                    });
+                    ui.separator();
+                    let mut selected: Option<(String, String)> = None;
+                    let mut unfollow: Option<String> = None;
+                    egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                        for thread in &self.followed_threads {
+                            let Some(post) = &thread.post else { continue; };
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(post.message.chars().take(140).collect::<String>());
+                                    ui.small(format!("Ответов: {} · непрочитано: {}",
+                                        thread.reply_count, thread.unread_replies));
+                                });
+                                if ui.button("Открыть").clicked() {
+                                    selected = Some((post.channel_id.clone(), thread.id.clone()));
+                                }
+                                if ui.small_button("Не следить").clicked() {
+                                    unfollow = Some(thread.id.clone());
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+                    if let Some(root_id) = unfollow {
+                        self.command(Command::SetThreadFollowing {
+                            team_id: self.followed_team.clone(),
+                            root_id, follow: false
+                        });
+                    }
+                    if let Some((channel_id, root_id)) = selected {
+                        if !channel_id.is_empty() {
+                            self.open_channel(channel_id);
+                            self.thread_id = root_id.clone();
+                            self.thread_posts.clear();
+                            self.command(Command::OpenThread(root_id));
+                            self.followed_open = false;
+                        }
+                    }
+                });
+            self.followed_open &= open;
+        }
+        if let Some((user_id, display_name)) = self.remove_member_confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Удаление участника")
+                .open(&mut open).collapsible(false).show(ctx, |ui| {
+                    ui.label(format!("Удалить {} из текущего канала?", display_name));
+                    ui.small("Требуются соответствующие права в Mattermost.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить участника").clicked() {
+                            self.command(Command::RemoveMember {
+                                channel_id: self.channel_id.clone(), user_id: user_id.clone()
+                            });
+                            self.remove_member_confirm = None;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.remove_member_confirm = None;
+                        }
+                    });
+                });
+            if !open { self.remove_member_confirm = None; }
+        }
         if self.settings_open {
             let mut opened = true;
             egui::Window::new("Настройки канала")
@@ -1393,15 +1586,28 @@ impl LiteApp {
                     }
                     ui.separator();
                     let mut selected = None;
+                    let mut removal = None;
+                    let removable = self.channels.iter()
+                        .find(|ch| ch.id == self.channel_id)
+                        .is_some_and(|ch| ch.kind == "O" || ch.kind == "P");
                     egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
                         for user in &self.member_users {
-                            if ui.button(format!("{}  @{}", user.label(), user.username)).clicked() {
-                                selected = Some(user.id.clone());
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button(format!("{}  @{}", user.label(), user.username)).clicked() {
+                                    selected = Some(user.id.clone());
+                                }
+                                if removable && user.id != self.my_id &&
+                                    ui.small_button("Удалить").clicked() {
+                                    removal = Some((user.id.clone(), user.label()));
+                                }
+                            });
                         }
                     });
                     if let Some(id) = selected {
                         self.command(Command::LoadUserProfile(id));
+                    }
+                    if let Some(pending) = removal {
+                        self.remove_member_confirm = Some(pending);
                     }
                 });
             self.members_open = open;
