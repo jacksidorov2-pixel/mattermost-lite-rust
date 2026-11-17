@@ -90,6 +90,8 @@ pub struct ChannelMember {
     #[serde(default)]
     pub user_id: String,
     #[serde(default)]
+    pub notify_props: HashMap<String, String>,
+    #[serde(default)]
     pub msg_count: i64,
     #[serde(default)]
     pub mention_count: i64,

@@ -340,6 +340,40 @@ impl Api {
         Ok(())
     }
 
+    pub fn patch_channel(&self, channel_id: &str, title: &str,
+        purpose: &str, header: &str, channel_kind: &str) -> Result<Channel> {
+        safe_file_id(channel_id)?;
+        let body = if channel_kind == "D" || channel_kind == "G" {
+            json!({"header": header})
+        } else {
+            if title.trim().is_empty() || title.chars().count() > 64 {
+                bail!("Отображаемое имя канала должно содержать до 64 символов");
+            }
+            json!({"display_name": title.trim(), "purpose": purpose, "header": header})
+        };
+        response_ok(self.client.put(self.url(&format!("/channels/{channel_id}/patch")))
+            .bearer_auth(&self.token).json(&body)
+            .send().context("Не удалось изменить канал")?)?
+            .json().context("Сервер вернул неожиданный ответ для настроек канала")
+    }
+
+    pub fn channel_my_member(&self, channel_id: &str) -> Result<ChannelMember> {
+        safe_file_id(channel_id)?;
+        self.get(&format!("/channels/{channel_id}/members/{}", self.me.id))
+    }
+
+    pub fn set_channel_notifications(&self, channel_id: &str, desktop: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        if !matches!(desktop, "all" | "mention" | "none" | "default") {
+            bail!("Недопустимая настройка уведомлений");
+        }
+        response_ok(self.client.put(self.url(
+            &format!("/channels/{channel_id}/members/{}/notify_props", self.me.id)))
+            .bearer_auth(&self.token).json(&json!({"desktop": desktop}))
+            .send().context("Не удалось изменить уведомления канала")?)?;
+        Ok(())
+    }
+
     pub fn channel_users(&self, channel_id: &str) -> Result<Vec<User>> {
         safe_file_id(channel_id)?;
         let mut members: Vec<ChannelMember> = self.get(
