@@ -102,6 +102,18 @@ fn markdown_light(ui: &mut egui::Ui, text: &str) {
     if text.lines().count() > 160 { ui.small("… длинное сообщение сокращено"); }
 }
 
+fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
+    let colors = [
+        Color32::from_rgb(99, 125, 151), Color32::from_rgb(133, 99, 155),
+        Color32::from_rgb(92, 144, 112), Color32::from_rgb(155, 112, 88)
+    ];
+    let hash = id.bytes().fold(0usize, |a, b| a.wrapping_add(b as usize));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(31.0, 31.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 15.0, colors[hash % colors.len()]);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER,
+        initials(name), egui::FontId::proportional(11.0), WHITE);
+}
+
 impl LiteApp {
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
 
@@ -458,10 +470,9 @@ impl LiteApp {
         egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
             for post in posts.iter().filter(|p| p.delete_at == 0) {
                 let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
-                let short = initials(user);
                 let is_mine = post.user_id == self.my_id;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(if short.is_empty() { "●" } else { &short }).color(BLUE).strong().size(17.0));
+                    draw_avatar(ui, user, &post.user_id);
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.strong(user);
@@ -519,93 +530,110 @@ impl LiteApp {
     fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
         let pending = if thread { self.sending_thread } else { self.sending };
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-        let mut should_send = false;
+        let mut send = false;
         let mut attach = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.add_enabled(!pending, egui::TextEdit::multiline(draft).desired_rows(3)
-                .desired_width(f32::INFINITY).hint_text(if thread { "Ответ в треде…" } else { "Написать сообщение…" }));
-            ui.horizontal(|ui| {
-                ui.small("**B**  _I_  @  #");
-                if ui.small_button("📎 Файл").on_hover_text("Прикрепить файл").clicked() {
-                    attach = true;
-                }
-                if ui.add_enabled(!pending && !draft.trim().is_empty(),
-                    egui::Button::new(if pending { "Отправка…" } else { "Отправить ➤" }))
-                    .clicked() { should_send = true; }
+        egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .inner_margin(egui::Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                ui.add_enabled(!pending, egui::TextEdit::multiline(draft)
+                    .desired_rows(2).frame(false).desired_width(f32::INFINITY)
+                    .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" }));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("B    𝘐    S    H    ⦿").color(MUTED));
+                    if ui.small_button("📎").on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                            egui::Button::new("➤").fill(ACTIVE))
+                            .on_hover_text("Отправить").clicked() { send = true; }
+                    });
+                });
             });
-        });
-        if should_send { self.send(thread); }
+        if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
-                self.command(Command::UploadFile {
-                    channel_id: self.channel_id.clone(), path
-                });
+                self.command(Command::UploadFile { channel_id: self.channel_id.clone(), path });
                 self.notice = "Загрузка файла…".into();
             }
         }
     }
 
     fn center(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.channel_id.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(110.0);
-                    ui.heading("Выбери канал или личный диалог");
-                    ui.label("Нативное приложение, без Electron и Chromium");
-                });
-                return;
-            }
-            let ch = self.channels.iter().find(|ch| ch.id == self.channel_id);
-            let name = ch.map(|ch| ch.label(&self.users, &self.my_id)).unwrap_or_else(|| "Канал".into());
-            let header = ch.map(|ch| ch.header.clone()).unwrap_or_default();
-            let mut toggle_fav = false;
-            ui.horizontal(|ui| {
-                if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
-                    .on_hover_text("Избранное в рамках текущего сеанса").clicked() { toggle_fav = true; }
-                ui.heading(name);
-                ui.separator();
-                if ui.small_button("↻").clicked() { self.command(Command::SelectChannel(self.channel_id.clone())); }
-            });
-            if toggle_fav {
-                if !self.favorites.insert(self.channel_id.clone()) {
-                    self.favorites.remove(&self.channel_id);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(12, 8)))
+            .show(ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(WHITE);
+                if self.channel_id.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(100.0);
+                        ui.heading("Выбери канал или обсуждение");
+                        ui.label("Mattermost Lite — нативный Rust-клиент");
+                    });
+                    return;
                 }
-            }
-            if !header.is_empty() { ui.small(header); }
-            ui.separator();
-            let height = (ui.available_height() - 135.0).max(160.0);
-            let posts = std::mem::take(&mut self.posts);
-            let mut action = None;
-            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                action = self.posts_view(ui, &posts, false);
+                let ch = self.channels.iter().find(|ch| ch.id == self.channel_id);
+                let title = ch.map(|ch| ch.label(&self.users, &self.my_id)).unwrap_or_else(|| "Канал".into());
+                let header = ch.map(|ch| ch.header.clone()).unwrap_or_default();
+                let mut favorite = false;
+                ui.horizontal(|ui| {
+                    if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
+                        .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
+                    ui.label(RichText::new(&title).size(15.0).strong().color(WHITE));
+                    ui.add_space(10.0);
+                    if ui.small_button("⌕").on_hover_text("Поиск по этому каналу").clicked() {
+                        self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
+                        self.search();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("↻").on_hover_text("Обновить переписку").clicked() {
+                            self.command(Command::SelectChannel(self.channel_id.clone()));
+                        }
+                    });
+                });
+                if favorite {
+                    if !self.favorites.insert(self.channel_id.clone()) {
+                        self.favorites.remove(&self.channel_id);
+                    }
+                }
+                if !header.is_empty() { ui.label(RichText::new(header).color(MUTED).size(11.0)); }
+                ui.add_space(5.0);
+                ui.separator();
+                let posts = std::mem::take(&mut self.posts);
+                let mut action = None;
+                let height = (ui.available_height() - 126.0).max(160.0);
+                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                    action = self.posts_view(ui, &posts, false);
+                });
+                self.posts = posts;
+                if let Some(action) = action { self.act(action); }
+                ui.add_space(6.0);
+                self.composer(ui, false);
             });
-            self.posts = posts;
-            if let Some(action) = action { self.act(action); }
-            ui.add_space(5.0);
-            self.composer(ui, false);
-        });
     }
 
     fn right(&mut self, ctx: &egui::Context) {
         if !self.search_open && self.thread_id.is_empty() { return; }
-        egui::SidePanel::right("right_panel").resizable(true).default_width(355.0).min_width(275.0)
+        egui::SidePanel::right("thread_panel").resizable(true)
+            .default_width(310.0).min_width(230.0)
+            .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(10, 8)))
             .show(ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(WHITE);
                 if self.search_open {
                     ui.horizontal(|ui| {
-                        ui.heading("Поиск");
-                        if ui.small_button("✕").clicked() { self.search_open = false; }
+                        ui.label(RichText::new("Результаты поиска").color(WHITE).strong().size(14.0));
+                        if ui.small_button("×").clicked() { self.search_open = false; }
                     });
-                    ui.label(format!("Запрос: {}", self.search_text));
+                    ui.label(RichText::new(format!("Запрос: {}", self.search_text)).color(MUTED));
                     ui.separator();
                     if self.search_loading { ui.spinner(); }
                     let mut action = None;
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for post in &self.search_posts {
-                            let author = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
-                            ui.strong(format!("{} · {}", author, time_label(post.create_at)));
-                            ui.label(post.message.chars().take(500).collect::<String>());
+                        for p in &self.search_posts {
+                            let author = self.users.get(&p.user_id).map(String::as_str).unwrap_or("Участник");
+                            ui.strong(format!("{} · {}", author, time_label(p.create_at)));
+                            ui.label(p.message.chars().take(500).collect::<String>());
                             if ui.small_button("Открыть канал").clicked() {
-                                action = Some(Action::Channel(post.channel_id.clone()));
+                                action = Some(Action::Channel(p.channel_id.clone()));
                             }
                             ui.separator();
                         }
@@ -613,27 +641,27 @@ impl LiteApp {
                     if let Some(action) = action { self.act(action); }
                 } else {
                     ui.horizontal(|ui| {
-                        ui.heading("Тред");
-                        if ui.small_button("✕").clicked() {
-                            self.thread_id.clear(); self.thread_posts.clear();
+                        ui.label(RichText::new("‹  Обсуждение").color(WHITE).strong().size(14.0));
+                        if ui.small_button("×").on_hover_text("Закрыть обсуждение").clicked() {
+                            self.thread_id.clear();
+                            self.thread_posts.clear();
                             self.command(Command::CloseThread);
                         }
                     });
                     ui.separator();
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
-                    let height = (ui.available_height() - 135.0).max(160.0);
+                    let height = (ui.available_height() - 126.0).max(150.0);
                     ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                         action = self.posts_view(ui, &posts, true);
                     });
                     self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
-                    ui.add_space(5.0);
+                    ui.add_space(6.0);
                     self.composer(ui, true);
                 }
             });
     }
-}
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
