@@ -67,6 +67,11 @@ pub struct LiteApp {
     last_notification: Instant,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
+    emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
+    custom_gallery_open: bool, custom_emoji_page: usize,
+    custom_emojis: Vec<CustomEmoji>, emoji_creators: HashMap<String, String>,
+    emoji_images: HashMap<String, egui::TextureHandle>, emoji_image_requested: HashSet<String>,
+    emoji_upload_name: String, emoji_delete_confirm: Option<(String, String)>,
     branding_started: bool,
     branding_rx: Option<std::sync::mpsc::Receiver<(bool, Vec<u8>)>>,
     branding_robot: Option<egui::TextureHandle>,
@@ -128,6 +133,11 @@ impl Default for LiteApp {
             last_notification: Instant::now() - Duration::from_secs(30),
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
+            emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
+            custom_gallery_open: false, custom_emoji_page: 0,
+            custom_emojis: vec![], emoji_creators: HashMap::new(),
+            emoji_images: HashMap::new(), emoji_image_requested: HashSet::new(),
+            emoji_upload_name: String::new(), emoji_delete_confirm: None,
             branding_started: false, branding_rx: None,
             branding_robot: None, branding_logo: None,
         }
@@ -399,6 +409,34 @@ impl LiteApp {
                             let _ = notify_rust::Notification::new()
                                 .summary("Mattermost Lite").body(text).show();
                         });
+                    }
+                }
+                Event::CustomEmojis { page, emojis, creators } => {
+                    if self.connected && page == self.custom_emoji_page {
+                        self.custom_emojis = emojis;
+                        self.emoji_creators = creators;
+                        self.emoji_images.clear();
+                        self.emoji_image_requested.clear();
+                    }
+                }
+                Event::CustomEmojiUploaded(emoji) => {
+                    self.notice = format!("Эмодзи :{}: загружен", emoji.name);
+                    self.emoji_upload_name.clear();
+                    self.custom_emoji_page = 0;
+                    self.command(Command::LoadCustomEmojis(0));
+                }
+                Event::CustomEmojiDeleted(emoji_id) => {
+                    self.custom_emojis.retain(|emoji| emoji.id != emoji_id);
+                    self.emoji_images.remove(&emoji_id);
+                    self.emoji_delete_confirm = None;
+                    self.notice = "Корпоративный эмодзи удалён".into();
+                }
+                Event::EmojiImageBytes { emoji_id, bytes } => {
+                    if self.connected && self.emoji_images.len() < 64 {
+                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 96,
+                            &format!("custom-emoji-{emoji_id}")) {
+                            self.emoji_images.insert(emoji_id, texture);
+                        }
                     }
                 }
                 Event::EmojiResults { query, results } => {
@@ -681,6 +719,10 @@ impl LiteApp {
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.my_handle.clear(); self.emoji_picker_post = None;
                     self.emoji_results.clear(); self.search_filters_open = false;
+                    self.custom_gallery_open = false; self.custom_emojis.clear();
+                    self.emoji_images.clear(); self.emoji_image_requested.clear();
+                    self.emoji_creators.clear(); self.emoji_upload_name.clear();
+                    self.emoji_delete_confirm = None;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
                     self.search_posts.clear(); self.search_open = false;
                     self.saved_view = false; self.pinned_view = false;
@@ -793,6 +835,10 @@ impl LiteApp {
                 self.emoji_picker_post = Some(post_id);
                 self.emoji_query.clear();
                 self.emoji_results.clear();
+                self.emoji_tab = 0;
+                self.emoji_visible = 120;
+                self.custom_emoji_page = 0;
+                self.command(Command::LoadCustomEmojis(0));
             },
             Action::Quote(message, thread) => {
                 let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -1069,6 +1115,12 @@ impl LiteApp {
                     }
                     if ui.small_button(if self.dark { "☼" } else { "◐" }).on_hover_text("Переключить тему").clicked() {
                         self.dark = !self.dark;
+                    }
+                    if ui.small_button("😀")
+                        .on_hover_text("Каталог и загрузка эмодзи").clicked() {
+                        self.custom_gallery_open = true;
+                        self.custom_emoji_page = 0;
+                        self.command(Command::LoadCustomEmojis(0));
                     }
                     if ui.small_button(if self.notifications_enabled { "🔔" } else { "🔕" })
                         .on_hover_text("Уведомления Windows (без содержания сообщений)").clicked() {
