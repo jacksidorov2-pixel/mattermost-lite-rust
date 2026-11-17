@@ -10,6 +10,9 @@ pub enum Command {
     OpenDirect(Vec<String>),
     ExploreChannels { team_id: String, search: String },
     JoinChannel(String),
+    CreateChannel { team_id: String, name: String, display_name: String, private: bool },
+    InviteMember { channel_id: String, user_id: String },
+    SearchInvite(String),
     LeaveChannel(String),
     ChannelMembers(String),
     LoadUserProfile(String),
@@ -46,6 +49,9 @@ pub enum Event {
     DirectOpened(Channel),
     Directory { team_id: String, channels: Vec<Channel> },
     ChannelJoined(String),
+    ChannelCreated(String),
+    MemberInvited(String),
+    InviteMatches(Vec<User>),
     ChannelLeft(String),
     Members { channel_id: String, users: Vec<User> },
     UserProfile { user: User, status: String },
@@ -313,6 +319,44 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Присоединение: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::CreateChannel { team_id, name, display_name, private }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.create_channel(&team_id, &name, &display_name, private) {
+                        Ok(ch) => {
+                            let _ = events.send(Event::ChannelCreated(ch.id));
+                            if let Ok(channels) = api.channels() {
+                                let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Создание канала: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::InviteMember { channel_id, user_id }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.invite_to_channel(&channel_id, &user_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::MemberInvited(channel_id.clone()));
+                            if let Ok(users) = api.channel_users(&channel_id) {
+                                let _ = events.send(Event::Members { channel_id, users });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Добавление участника: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::SearchInvite(query)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.search_users(&query) {
+                        Ok(users) => { let _ = events.send(Event::InviteMatches(users)); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Поиск участников: {err}"))); }
                     }
                 }
             }
