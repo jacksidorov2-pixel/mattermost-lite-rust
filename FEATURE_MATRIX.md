@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.15 status |
+| Area | Current v0.16 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -59,3 +59,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - DMs show server avatars with live batched presence status dots. No organization-wide user enumeration; image and status caches remain bounded.
 - Separate light/dark themes for panels and editor, improved message wrapping and date separators, default UI zoom 115%.
 - Some popular reactions use colored vector art without Windows color-font support. Remaining thousands of Unicode emoji still depend on egui/system fonts or shortcode fallback.
+
+## v0.16: private drafts and keyboard navigation
+- Secure per-user Windows DPAPI encrypted drafts, scoped per Mattermost server+user.id, autosaved in a background Rust worker.
+- Channel and thread drafts survive restarts; local drafts browser with navigation and explicit removal.
+- Limits: max 48 saved drafts, 32 KiB each, up to 8 accounts; no plaintext fallback if encryption fails; no SSO or stored credentials.
+- Ctrl+Tab / Ctrl+Shift+Tab channel cycling, Ctrl+J drafts browser, F1 shortcut reference.
+- Still outstanding: true system tray/window minimize-to-tray, scheduled messages, integrated calls/screen share, plugin pages, Boards/Playbooks, comprehensive color emoji atlas and pixel-perfect formatting.
