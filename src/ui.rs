@@ -532,6 +532,9 @@ fn paint_reaction_chip(
         painter.image(id, image,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE);
+    } else if native_icons::paint_colored_reaction(painter, emoji,
+        rect.left_center() + egui::vec2(18.0, 0.0)) {
+        // Colored vector emoji fits the same fixed-size chip as a PNG/GIF.
     } else {
         let text = readable_reaction(emoji, ui.ctx());
         let label = if text.chars().count() > 5 {
@@ -2660,10 +2663,16 @@ impl LiteApp {
                                         shortcode.chars().take(4).collect::<String>().to_uppercase()
                                     };
                                     let size = if supported { 23.0 } else { 11.0 };
-                                    if ui.add_sized([41.0, 39.0],
-                                        egui::Button::new(RichText::new(caption).size(size)))
-                                        .on_hover_text(format!(":{}: — {}", shortcode, emoji.name()))
-                                        .clicked() {
+                                    let colored = native_icons::has_colored_reaction(shortcode);
+                                    let response = ui.add_sized([41.0, 39.0],
+                                        egui::Button::new(RichText::new(
+                                            if colored { String::new() } else { caption }).size(size)));
+                                    if colored {
+                                        native_icons::paint_colored_reaction(
+                                            ui.painter(), shortcode, response.rect.center());
+                                    }
+                                    if response.on_hover_text(format!(":{}: — {}",
+                                        shortcode, emoji.name())).clicked() {
                                         selected = Some(shortcode.to_owned());
                                     }
                                 }
