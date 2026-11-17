@@ -16,7 +16,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Unread counts | API-based where supported; periodically refreshed |
 | Realtime WebSocket | Planned; currently 8-second polling |
 | Channel discovery, group DMs, mentions autocomplete | Planned |
-| File upload/download and image previews | Planned |
+| File upload/download | Implemented via native OS dialogs, streaming HTTP | 
+| Image previews | Planned |
 | Search highlighting, message navigation/permalink | Planned |
 | Desktop notifications, sounds, tray icon | Planned |
 | Encrypted local account storage, keychain, auto-login | Planned; currently no credential persistence |

@@ -51,7 +51,7 @@ impl Default for LiteApp {
 enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
-    Channel(String),
+    Channel(String), File(String),
 }
 
 fn initials(text: &str) -> String {
@@ -129,6 +129,13 @@ impl LiteApp {
                     self.search_posts = posts;
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
+                }
+                Event::FileName { file_id, name } => {
+                    let suggested = std::path::Path::new(&name).file_name()
+                        .and_then(|n| n.to_str()).unwrap_or("attachment.bin");
+                    if let Some(path) = rfd::FileDialog::new().set_file_name(suggested).save_file() {
+                        self.command(Command::DownloadFile { file_id, path });
+                    }
                 }
                 Event::Viewed(id) => {
                     if let Some(m) = self.membership.get_mut(&id) {
@@ -214,6 +221,7 @@ impl LiteApp {
             Action::ConfirmDelete(id) => self.command(Command::DeletePost(id)),
             Action::CancelDelete => self.delete_id.clear(),
             Action::Channel(id) => self.open_channel(id),
+            Action::File(file_id) => self.command(Command::FileName(file_id)),
         }
     }
 
@@ -385,8 +393,10 @@ impl LiteApp {
                         } else {
                             markdown_light(ui, &post.message);
                         }
-                        if !post.file_ids.is_empty() {
-                            ui.small(format!("📎 Вложений: {} (просмотр в следующем этапе)", post.file_ids.len()));
+                        for id in &post.file_ids {
+                            if ui.small_button("📎 Скачать вложение").on_hover_text(id).clicked() {
+                                action = Some(Action::File(id.clone()));
+                            }
                         }
                         ui.horizontal(|ui| {
                             if !thread && ui.small_button("↳ Ответить").clicked() {
@@ -426,17 +436,29 @@ impl LiteApp {
         let pending = if thread { self.sending_thread } else { self.sending };
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let mut should_send = false;
+        let mut attach = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.add_enabled(!pending, egui::TextEdit::multiline(draft).desired_rows(3)
                 .desired_width(f32::INFINITY).hint_text(if thread { "Ответ в треде…" } else { "Написать сообщение…" }));
             ui.horizontal(|ui| {
                 ui.small("**B**  _I_  @  #");
+                if ui.small_button("📎 Файл").on_hover_text("Прикрепить файл").clicked() {
+                    attach = true;
+                }
                 if ui.add_enabled(!pending && !draft.trim().is_empty(),
                     egui::Button::new(if pending { "Отправка…" } else { "Отправить ➤" }))
                     .clicked() { should_send = true; }
             });
         });
         if should_send { self.send(thread); }
+        if attach && !self.channel_id.is_empty() {
+            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                self.command(Command::UploadFile {
+                    channel_id: self.channel_id.clone(), path
+                });
+                self.notice = "Загрузка файла…".into();
+            }
+        }
     }
 
     fn center(&mut self, ctx: &egui::Context) {

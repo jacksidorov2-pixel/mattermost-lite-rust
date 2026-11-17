@@ -1,7 +1,7 @@
-use std::{collections::{HashMap, HashSet}, time::Duration};
+use std::{collections::{HashMap, HashSet}, time::Duration, path::Path};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
 use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, User};
 
@@ -9,6 +9,23 @@ use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, User};
 pub enum Authentication {
     Token(String),
     Password { login: String, password: String, otp: String },
+}
+
+
+#[derive(Deserialize)]
+struct UploadResponse { file_infos: Vec<UploadedFile> }
+
+#[derive(Deserialize)]
+struct UploadedFile { id: String }
+
+#[derive(Deserialize)]
+struct FileDetails { name: String }
+
+fn safe_file_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("Некорректный идентификатор вложения");
+    }
+    Ok(())
 }
 
 pub struct Api {
@@ -196,6 +213,40 @@ impl Api {
             .bearer_auth(&self.token)
             .json(&json!({"post_id": post_id, "user_id": self.me.id, "emoji_name": emoji}))
             .send().context("Не удалось поставить реакцию")?)?;
+        Ok(())
+    }
+
+
+    pub fn upload_file(&self, channel_id: &str, source: &Path) -> Result<()> {
+        if !source.is_file() { bail!("Файл не найден"); }
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("channel_id", channel_id.to_owned())
+            .file("files", source).context("Не удалось открыть файл")?;
+        let upload: UploadResponse = response_ok(self.client.post(self.url("/files"))
+            .bearer_auth(&self.token).multipart(form)
+            .timeout(Duration::from_secs(240))
+            .send().context("Ошибка при загрузке вложения")?)?
+            .json().context("Не удалось прочитать ответ на загрузку")?;
+        let ids: Vec<String> = upload.file_infos.into_iter().map(|f| f.id).collect();
+        if ids.is_empty() { bail!("Сервер не вернул идентификатор файла"); }
+        let _: Post = self.post_json("/posts",
+            &json!({"channel_id": channel_id, "message": "", "file_ids": ids}))?;
+        Ok(())
+    }
+
+    pub fn file_name(&self, file_id: &str) -> Result<String> {
+        safe_file_id(file_id)?;
+        let info: FileDetails = self.get(&format!("/files/{file_id}/info"))?;
+        Ok(info.name)
+    }
+
+    pub fn download_file(&self, file_id: &str, destination: &Path) -> Result<()> {
+        safe_file_id(file_id)?;
+        let mut response = response_ok(self.client.get(self.url(&format!("/files/{file_id}")))
+            .bearer_auth(&self.token).timeout(Duration::from_secs(240))
+            .send().context("Ошибка скачивания")?)?;
+        let mut file = std::fs::File::create(destination).context("Не удалось создать файл")?;
+        std::io::copy(&mut response, &mut file).context("Ошибка записи скачанного файла")?;
         Ok(())
     }
 

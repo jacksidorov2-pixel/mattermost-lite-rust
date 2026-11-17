@@ -8,6 +8,7 @@ An experimental, lightweight, Mattermost-inspired native desktop application. Al
 - Team switching, session-local favorite channels, dark/light UI
 - Channel & direct-message listing, read/send/reply in threads
 - Global post search, edit/delete own posts, basic thumbs-up reactions
+- Native file picker for upload and save, streaming file transfer
 - MFA-capable password login or API-token login
 - Limited Markdown rendering; bounded 60-post view per channel
 - Background polling at 8s, unread refresh at 45s

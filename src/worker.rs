@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team}};
 
 pub enum Command {
@@ -12,6 +12,9 @@ pub enum Command {
     EditPost { post_id: String, message: String },
     DeletePost(String),
     React { post_id: String, emoji: String },
+    UploadFile { channel_id: String, path: PathBuf },
+    FileName(String),
+    DownloadFile { file_id: String, path: PathBuf },
     Disconnect,
 }
 
@@ -23,6 +26,7 @@ pub enum Event {
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
     Viewed(String),
     OperationDone(String),
+    FileName { file_id: String, name: String },
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Sent { in_thread: bool },
@@ -208,6 +212,37 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             if !channel.is_empty() { let _ = emit_posts(api, &channel, &events, &mut last_posts); }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Реакция: {err}"))); }
+                    }
+                }
+            }
+
+            Ok(Command::UploadFile { channel_id, path }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.upload_file(&channel_id, &path) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone("Вложение отправлено".into()));
+                            last_posts.clear();
+                            if channel == channel_id {
+                                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Загрузка файла: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::FileName(file_id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.file_name(&file_id) {
+                        Ok(name) => { let _ = events.send(Event::FileName { file_id, name }); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Информация о файле: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::DownloadFile { file_id, path }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.download_file(&file_id, &path) {
+                        Ok(()) => { let _ = events.send(Event::OperationDone("Файл скачан".into())); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Скачивание файла: {err}"))); }
                     }
                 }
             }
