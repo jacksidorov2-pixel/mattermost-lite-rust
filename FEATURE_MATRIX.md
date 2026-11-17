@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.12 status |
+| Area | Current v0.13 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -40,3 +40,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 **Memory**: No performance numbers are claimed. Measure idle and loaded process memory (private bytes / working set) on the target Windows machine, alongside the official client, and record them before optimization claims.
 
 **Testing**: CI runs Rust tests and builds an unsigned Windows x64 binary; it does not prove connectivity to a production Mattermost instance.
+
+## v0.13 inline emoji and GIF
+- Custom emoji shortcodes in plain and simple Markdown text are resolved asynchronously and displayed as native thumbnail textures.
+- Gallery and reactions use animated GIF previews with bounded decoding (24 frames, 48px thumbnails, at most 10 animated caches).
+- Standard Unicode emoji continue rendering with Windows font coverage. Complex Markdown spans containing inline custom emoji, emoji search across all server pages and long GIF playback are not yet pixel-identical to desktop Mattermost.

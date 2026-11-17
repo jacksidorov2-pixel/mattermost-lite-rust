@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -14,6 +14,23 @@ const SURFACE: Color32 = Color32::from_rgb(28, 51, 63);
 const BORDER: Color32 = Color32::from_rgb(59, 82, 94);
 const MUTED: Color32 = Color32::from_rgb(144, 166, 175);
 const WHITE: Color32 = Color32::from_rgb(223, 232, 235);
+
+struct EmojiAnimation {
+    frames: Vec<(egui::TextureHandle, u64)>,
+    start: Instant,
+}
+impl EmojiAnimation {
+    fn current(&self) -> Option<(&egui::TextureHandle, Duration)> {
+        let period: u64 = self.frames.iter().map(|(_, ms)| ms).sum();
+        if period == 0 { return None; }
+        let mut t = (self.start.elapsed().as_millis() as u64) % period;
+        for (texture, delay) in &self.frames {
+            if t < *delay { return Some((texture, Duration::from_millis(delay - t))); }
+            t -= *delay;
+        }
+        self.frames.last().map(|(texture, _)| (texture, Duration::from_millis(100)))
+    }
+}
 
 pub struct LiteApp {
     worker: Worker,
@@ -71,6 +88,8 @@ pub struct LiteApp {
     custom_gallery_open: bool, custom_emoji_page: usize,
     custom_emojis: Vec<CustomEmoji>, emoji_creators: HashMap<String, String>,
     emoji_images: HashMap<String, egui::TextureHandle>, emoji_image_requested: HashSet<String>,
+    emoji_animations: HashMap<String, EmojiAnimation>,
+    inline_emoji: HashMap<String, String>, inline_emoji_requested: HashSet<String>,
     emoji_upload_name: String, emoji_delete_confirm: Option<(String, String)>,
     branding_started: bool,
     branding_rx: Option<std::sync::mpsc::Receiver<(bool, Vec<u8>)>>,
@@ -137,6 +156,8 @@ impl Default for LiteApp {
             custom_gallery_open: false, custom_emoji_page: 0,
             custom_emojis: vec![], emoji_creators: HashMap::new(),
             emoji_images: HashMap::new(), emoji_image_requested: HashSet::new(),
+            emoji_animations: HashMap::new(),
+            inline_emoji: HashMap::new(), inline_emoji_requested: HashSet::new(),
             emoji_upload_name: String::new(), emoji_delete_confirm: None,
             branding_started: false, branding_rx: None,
             branding_robot: None, branding_logo: None,
@@ -451,8 +472,12 @@ impl LiteApp {
                     if self.connected && page == self.custom_emoji_page {
                         self.custom_emojis = emojis;
                         self.emoji_creators = creators;
-                        self.emoji_images.clear();
-                        self.emoji_image_requested.clear();
+                        for emoji in &self.custom_emojis {
+                            if self.inline_emoji.len() < 120 {
+                                self.inline_emoji.insert(emoji.name.clone(), emoji.id.clone());
+                            }
+                        }
+                        // Keep decoded images across gallery pages to avoid reload churn.
                     }
                 }
                 Event::CustomEmojiUploaded(emoji) => {
@@ -464,11 +489,49 @@ impl LiteApp {
                 Event::CustomEmojiDeleted(emoji_id) => {
                     self.custom_emojis.retain(|emoji| emoji.id != emoji_id);
                     self.emoji_images.remove(&emoji_id);
+                    self.emoji_animations.remove(&emoji_id);
+                    self.inline_emoji.retain(|_, id| id != &emoji_id);
                     self.emoji_delete_confirm = None;
                     self.notice = "Корпоративный эмодзи удалён".into();
                 }
+                Event::InlineEmojiResolved { name, emoji } => {
+                    if self.connected {
+                        if let Some(emoji) = emoji {
+                            self.inline_emoji.insert(name, emoji.id.clone());
+                            if self.emoji_image_requested.len() < 96
+                                && self.emoji_image_requested.insert(emoji.id.clone()) {
+                                self.command(Command::LoadEmojiImage(emoji.id));
+                            }
+                        }
+                    }
+                }
+                Event::EmojiGifFrames { emoji_id, frames } => {
+                    if self.connected && self.emoji_animations.len() < 10
+                        && !self.emoji_animations.contains_key(&emoji_id)
+                        && frames.len() <= 24 {
+                        let textures = frames.into_iter().enumerate()
+                            .filter_map(|(index, frame)| {
+                                if frame.width == 0 || frame.height == 0
+                                    || frame.width > 48 || frame.height > 48
+                                    || frame.rgba.len() != frame.width * frame.height * 4 {
+                                    return None;
+                                }
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [frame.width, frame.height], &frame.rgba);
+                                let texture = ctx.load_texture(
+                                    format!("gif-{emoji_id}-{index}"), image,
+                                    egui::TextureOptions::LINEAR);
+                                Some((texture, frame.delay_ms))
+                            }).collect::<Vec<_>>();
+                        if textures.len() >= 2 {
+                            self.emoji_animations.insert(emoji_id, EmojiAnimation {
+                                frames: textures, start: Instant::now()
+                            });
+                        }
+                    }
+                }
                 Event::EmojiImageBytes { emoji_id, bytes } => {
-                    if self.connected && self.emoji_images.len() < 64 {
+                    if self.connected && self.emoji_images.len() + self.emoji_animations.len() < 64 {
                         let size_ok = image::ImageReader::new(std::io::Cursor::new(&bytes))
                             .with_guessed_format().ok()
                             .and_then(|reader| reader.into_dimensions().ok())
@@ -762,7 +825,9 @@ impl LiteApp {
                     self.my_handle.clear(); self.emoji_picker_post = None;
                     self.emoji_results.clear(); self.search_filters_open = false;
                     self.custom_gallery_open = false; self.custom_emojis.clear();
-                    self.emoji_images.clear(); self.emoji_image_requested.clear();
+                    self.emoji_images.clear();
+                    self.emoji_animations.clear(); self.inline_emoji.clear();
+                    self.inline_emoji_requested.clear(); self.emoji_image_requested.clear();
                     self.emoji_creators.clear(); self.emoji_upload_name.clear();
                     self.emoji_delete_confirm = None;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
@@ -793,6 +858,26 @@ impl LiteApp {
     }
 
     fn schedule_images(&mut self, posts: &[Post]) {
+        let mut names = Vec::new();
+        let mut image_ids = Vec::new();
+        // Prefer the newest visible messages, not the oldest loaded history.
+        for post in posts.iter().rev().take(90) {
+            for name in shortcode_candidates(&post.message) {
+                if let Some(id) = self.inline_emoji.get(&name) {
+                    if self.emoji_image_requested.len() < 96
+                        && self.emoji_image_requested.insert(id.clone()) {
+                        image_ids.push(id.clone());
+                    }
+                } else if self.inline_emoji_requested.len() < 96
+                    && self.inline_emoji_requested.insert(name.clone()) {
+                    names.push(name);
+                }
+            }
+        }
+        for chunk in names.chunks(8) {
+            self.command(Command::ResolveInlineEmojis(chunk.to_vec()));
+        }
+        for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
         for post in posts {
             if self.avatar_requests.len() < 48
                 && self.avatar_requests.insert(post.user_id.clone()) {
@@ -805,6 +890,17 @@ impl LiteApp {
                 }
             }
         }
+    }
+
+    fn emoji_texture<'a>(&'a self, emoji_id: &str, ctx: &egui::Context)
+        -> Option<&'a egui::TextureHandle> {
+        if let Some(animation) = self.emoji_animations.get(emoji_id) {
+            if let Some((texture, delay)) = animation.current() {
+                ctx.request_repaint_after(delay);
+                return Some(texture);
+            }
+        }
+        self.emoji_images.get(emoji_id)
     }
 
     fn connect(&mut self) {
@@ -1429,22 +1525,73 @@ impl LiteApp {
             });
     }
 
+    /// Render standard Markdown normally. For lines with resolved custom emoji,
+    /// compose the surrounding Markdown fragments and small native image widgets.
+    /// Fenced code is left untouched rather than treated as emoji markup.
+    fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
+        let message = render_standard_emoji_shortcodes(source);
+        if message.contains("`") || message.contains("~~~") {
+            // Avoid interpreting code spans or fenced code as custom emojis.
+            // Single-line inline-code outside a shortcode does not affect normal rendering.
+            let resolved = message.lines().any(|line| {
+                inline_segments(line, &self.inline_emoji).iter()
+                    .any(|s| matches!(s, Segment::Emoji { .. }))
+            });
+            if !resolved || message.contains("```") || message.contains("~~~") {
+                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
+                return;
+            }
+        }
+        if !message.lines().any(|line| {
+            inline_segments(line, &self.inline_emoji).iter()
+                .any(|s| matches!(s, Segment::Emoji { .. }))
+        }) {
+            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
+            return;
+        }
+        for line in message.lines() {
+            let segments = inline_segments(line, &self.inline_emoji);
+            if segments.iter().any(|s| matches!(s, Segment::Emoji { .. })) {
+                ui.horizontal_wrapped(|ui| {
+                    for segment in segments {
+                        match segment {
+                            Segment::Text(text) if !text.is_empty() => {
+                                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &text);
+                            }
+                            Segment::Emoji { name, id } => {
+                                if let Some(texture) = self.emoji_texture(&id, ui.ctx()) {
+                                    ui.image((texture.id(), egui::vec2(20.0, 20.0)))
+                                        .on_hover_text(format!(":{name}:"));
+                                } else {
+                                    ui.label(format!(":{name}:"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            } else {
+                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, line);
+            }
+        }
+    }
+
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
         egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
-                let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
+                let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "Участник".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
                     if let Some(avatar) = self.avatars.get(&post.user_id) {
                         ui.image((avatar.id(), egui::vec2(31.0, 31.0)));
                     } else {
-                        draw_avatar(ui, user, &post.user_id);
+                        draw_avatar(ui, &user, &post.user_id);
                     }
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.link(user).on_hover_text("Открыть профиль пользователя").clicked() {
+                            if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                 action = Some(Action::Profile(post.user_id.clone()));
                             }
                             ui.weak(time_label(post.create_at));
@@ -1459,8 +1606,7 @@ impl LiteApp {
                         } else {
                             // Render Markdown with clickable links, lists, bold/italic and code blocks.
                             // Remote image fetching is disabled at compile time.
-                            let message = render_standard_emoji_shortcodes(&post.message);
-                            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
+                            self.show_post_markdown(ui, &post.message);
                         }
                         for id in &post.file_ids {
                             if let Some(texture) = self.previews.get(id) {
@@ -1479,7 +1625,7 @@ impl LiteApp {
                                 for (emoji, count) in counts {
                                     if let Some(custom) = self.custom_emojis.iter()
                                         .find(|custom| custom.name == emoji) {
-                                        if let Some(texture) = self.emoji_images.get(&custom.id) {
+                                        if let Some(texture) = self.emoji_texture(&custom.id, ui.ctx()) {
                                             ui.image((texture.id(), egui::vec2(21.0, 21.0)));
                                         }
                                     }
@@ -1959,7 +2105,7 @@ impl LiteApp {
                 egui::ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
                     for emoji in self.custom_emojis.iter() {
                         ui.horizontal_wrapped(|ui| {
-                            if let Some(texture) = self.emoji_images.get(&emoji.id) {
+                            if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
                                 ui.image((texture.id(), egui::vec2(34.0, 34.0)));
                             } else if self.emoji_image_requested.len() + load_ids.len() < 48
                                 && !self.emoji_image_requested.contains(&emoji.id) {

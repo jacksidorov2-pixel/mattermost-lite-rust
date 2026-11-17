@@ -1,5 +1,5 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, realtime::{self, Signal}};
+use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -13,6 +13,7 @@ pub enum Command {
     UploadCustomEmoji { name: String, path: PathBuf },
     DeleteCustomEmoji(String),
     LoadEmojiImage(String),
+    ResolveInlineEmojis(Vec<String>),
     OpenDirect(Vec<String>),
     ExploreChannels { team_id: String, search: String },
     JoinChannel(String),
@@ -73,6 +74,8 @@ pub enum Event {
     CustomEmojiUploaded(CustomEmoji),
     CustomEmojiDeleted(String),
     EmojiImageBytes { emoji_id: String, bytes: Vec<u8> },
+    EmojiGifFrames { emoji_id: String, frames: Vec<GifPreviewFrame> },
+    InlineEmojiResolved { name: String, emoji: Option<CustomEmoji> },
     DirectOpened(Channel),
     Directory { team_id: String, channels: Vec<Channel> },
     ChannelJoined(String),
@@ -246,7 +249,19 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                 let _ = asset_events.send(Event::AvatarBytes { user_id: id, bytes });
                                             },
                                             2 => if let Ok(bytes) = asset_client.custom_emoji_image(&id) {
-                                                let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                                if let Some(frames) = gif_preview(&bytes) {
+                                                    let _ = asset_events.send(Event::EmojiGifFrames { emoji_id: id, frames });
+                                                } else {
+                                                    let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                                }
+                                            },
+                                            3 => {
+                                                let found = asset_client.search_emoji(&id).ok()
+                                                    .and_then(|items| items.into_iter()
+                                                        .find(|emoji| emoji.name.eq_ignore_ascii_case(&id)));
+                                                let _ = asset_events.send(Event::InlineEmojiResolved {
+                                                    name: id, emoji: found
+                                                });
                                             },
                                             _ => if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
                                                 let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
@@ -400,6 +415,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             }
             Ok(Command::LoadEmojiImage(id)) => {
                 if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((2, id)); }
+            }
+            Ok(Command::ResolveInlineEmojis(names)) => {
+                if let Some(tx) = asset_tx.as_ref() {
+                    for name in names.into_iter().take(8) {
+                        if name.len() <= 64 && !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'-' | b'+')) {
+                            let _ = tx.send((3, name));
+                        }
+                    }
+                }
             }
             Ok(Command::SearchEmoji(query)) => {
                 if let Some(api) = api.as_mut() {
