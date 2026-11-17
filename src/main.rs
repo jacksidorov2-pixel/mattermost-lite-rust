@@ -7,5 +7,6 @@ mod ui;
 mod emoji_media;
 mod font_support;
 mod native_icons;
+mod draft_store;
 
 fn main() -> eframe::Result<()> { ui::launch() }
