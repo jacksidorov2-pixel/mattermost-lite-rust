@@ -882,7 +882,7 @@ impl LiteApp {
                         }
                     });
                 });
-                if self.jump_target.as_deref() == Some(&post.id) {
+                if self.jump_target.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
@@ -995,12 +995,14 @@ impl LiteApp {
                     if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
                         open_pinned = true;
                     }
-                    ui.menu_button("⋯", |ui| {
-                        if ui.button("Выйти из канала…").clicked() {
-                            self.leave_confirm = true;
-                            ui.close_menu();
-                        }
-                    });
+                    if ch.is_some_and(|ch| ch.kind == "O" || ch.kind == "P") {
+                        ui.menu_button("⋯", |ui| {
+                            if ui.button("Выйти из канала…").clicked() {
+                                self.leave_confirm = true;
+                                ui.close_menu();
+                            }
+                        });
+                    }
                     if ui.small_button("⌕").on_hover_text("Поиск по этому каналу").clicked() {
                         self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
                         self.search();

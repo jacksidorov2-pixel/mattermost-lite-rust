@@ -364,6 +364,12 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(api) = api.as_mut() {
                     match api.leave_channel(&id) {
                         Ok(()) => {
+                            if channel == id {
+                                channel.clear();
+                                thread_root.clear();
+                                last_posts.clear();
+                                last_thread.clear();
+                            }
                             let _ = events.send(Event::ChannelLeft(id));
                             if let Ok(channels) = api.channels() {
                                 let _ = events.send(Event::Channels { channels, users: api.user_labels() });
