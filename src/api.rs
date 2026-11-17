@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -381,6 +381,13 @@ impl Api {
         let posts = page.chronological();
         self.resolve_post_authors(&posts)?;
         Ok(posts)
+    }
+
+    pub fn sidebar_categories(&self, team_id: &str) -> Result<Vec<SidebarCategory>> {
+        safe_file_id(team_id)?;
+        let categories: OrderedSidebarCategories = self.get(&format!(
+            "/users/{}/teams/{team_id}/channels/categories", self.me.id))?;
+        Ok(categories.in_display_order())
     }
 
     pub fn teams(&self) -> Result<Vec<Team>> {

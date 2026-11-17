@@ -2,11 +2,11 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.5 status |
+| Area | Current v0.6 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Implemented |
 | Team selection / user status menu | Implemented; status set via API |
-| Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites now server preferences |
+| Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites and server-defined categories fetched per team, fallback grouping for unsupported servers |
 | Chat posts and compose | Implemented; session-local per-channel drafts, bounded history paging |
 | Thread replies in right panel | Implemented |
 | Search across channels | Implemented through REST API |

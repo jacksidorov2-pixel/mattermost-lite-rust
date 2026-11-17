@@ -56,6 +56,35 @@ pub struct UserStatus {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct SidebarCategory {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct OrderedSidebarCategories {
+    #[serde(default)]
+    pub categories: Vec<SidebarCategory>,
+    #[serde(default)]
+    pub order: Vec<String>,
+}
+
+impl OrderedSidebarCategories {
+    pub fn in_display_order(mut self) -> Vec<SidebarCategory> {
+        let order = self.order;
+        self.categories.sort_by_key(|cat| order.iter().position(|id| id == &cat.id).unwrap_or(usize::MAX));
+        self.categories
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ChannelMember {
     pub channel_id: String,
     #[serde(default)]
@@ -155,6 +184,23 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn categories_keep_server_order() {
+        let one = SidebarCategory {
+            id: "a".into(), display_name: "A".into(),
+            kind: "custom".into(), channel_ids: vec![], collapsed: false
+        };
+        let two = SidebarCategory {
+            id: "b".into(), display_name: "B".into(),
+            kind: "custom".into(), channel_ids: vec![], collapsed: true
+        };
+        let result = OrderedSidebarCategories {
+            categories: vec![one, two], order: vec!["b".into(), "a".into()]
+        }.in_display_order();
+        assert_eq!(result[0].id, "b");
+        assert!(result[0].collapsed);
+    }
 
     #[test]
     fn user_display_name() {

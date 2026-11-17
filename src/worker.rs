@@ -1,5 +1,5 @@
 use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User}, realtime::{self, Signal}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -27,6 +27,7 @@ pub enum Command {
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
     RefreshChannels,
+    LoadSidebarCategories(String),
     Search(String),
     EditPost { post_id: String, message: String },
     DeletePost(String),
@@ -43,6 +44,7 @@ pub enum Event {
     Connected { username: String, user_id: String },
     Channels { channels: Vec<Channel>, users: HashMap<String, String> },
     Teams(Vec<Team>),
+    SidebarCategories { team_id: String, categories: Vec<SidebarCategory> },
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
@@ -165,6 +167,13 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             Err(err) => { let _ = events.send(Event::Error(format!("Каналы: {err}"))); }
                         }
                         if let Ok(teams) = connected.teams() {
+                            if let Some(team) = teams.first() {
+                                if let Ok(categories) = connected.sidebar_categories(&team.id) {
+                                    let _ = events.send(Event::SidebarCategories {
+                                        team_id: team.id.clone(), categories
+                                    });
+                                }
+                            }
                             let _ = events.send(Event::Teams(teams));
                         }
                         if let Ok(status) = connected.user_status(&connected.me.id) {
@@ -524,6 +533,15 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                     if let Ok(members) = api.memberships() {
                         let _ = events.send(Event::Memberships(members));
+                    }
+                }
+            }
+            Ok(Command::LoadSidebarCategories(team_id)) => {
+                if let Some(api) = api.as_mut() {
+                    // Older or restricted servers may not expose categories.
+                    // The UI retains its built-in fallback grouping.
+                    if let Ok(categories) = api.sidebar_categories(&team_id) {
+                        let _ = events.send(Event::SidebarCategories { team_id, categories });
                     }
                 }
             }
