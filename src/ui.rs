@@ -1,6 +1,7 @@
 use std::{collections::{HashMap, HashSet}, time::Duration};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
@@ -37,6 +38,7 @@ pub struct LiteApp {
     previews: HashMap<String, egui::TextureHandle>,
     avatar_requests: HashSet<String>,
     preview_requests: HashSet<String>,
+    markdown_cache: CommonMarkCache,
 }
 
 impl Default for LiteApp {
@@ -61,6 +63,7 @@ impl Default for LiteApp {
             notice: String::new(), dark: true,
             avatars: HashMap::new(), previews: HashMap::new(),
             avatar_requests: HashSet::new(), preview_requests: HashSet::new(),
+            markdown_cache: CommonMarkCache::default(),
         }
     }
 }
@@ -89,43 +92,6 @@ fn is_visible(ch: &Channel, team: &str, search: &str, unread_only: bool,
     (team.is_empty() || ch.team_id == team || ch.kind == "D" || ch.kind == "G")
         && (search.is_empty() || ch.label(users, me).to_lowercase().contains(search))
         && (!unread_only || unread)
-}
-
-fn markdown_light(ui: &mut egui::Ui, text: &str) {
-    let mut code = false;
-    for line in text.lines().take(160) {
-        if line.starts_with("~~~") || line.starts_with("\x60\x60\x60") {
-            code = !code;
-        } else if code {
-            ui.monospace(line);
-        } else if let Some(t) = line.strip_prefix("### ") {
-            ui.strong(t);
-        } else if let Some(t) = line.strip_prefix("## ") {
-            ui.label(RichText::new(t).size(16.0).strong());
-        } else if let Some(t) = line.strip_prefix("# ") {
-            ui.label(RichText::new(t).size(19.0).strong());
-        } else if let Some(t) = line.strip_prefix("- ") {
-            ui.label(format!("• {t}"));
-        } else if let Some(t) = line.strip_prefix("> ") {
-            ui.label(RichText::new(format!("│ {t}")).italics().color(Color32::GRAY));
-        } else {
-            ui.label(line);
-        }
-    }
-    if text.lines().count() > 160 { ui.small("… длинное сообщение сокращено"); }
-}
-
-fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str)
-    -> Option<egui::TextureHandle> {
-    // Prevent unusually large image dimensions from causing high allocations.
-    let dimensions = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format().ok()?.into_dimensions().ok()?;
-    if dimensions.0 > 4096 || dimensions.1 > 4096 { return None; }
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let scaled = decoded.thumbnail(max_px, max_px).to_rgba8();
-    let size = [scaled.width() as usize, scaled.height() as usize];
-    let color = egui::ColorImage::from_rgba_unmultiplied(size, scaled.as_raw());
-    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
 }
 
 fn emoji_symbol(name: &str) -> &str {
@@ -645,7 +611,9 @@ impl LiteApp {
                                 if ui.small_button("Отмена").clicked() { action = Some(Action::CancelEdit); }
                             });
                         } else {
-                            markdown_light(ui, &post.message);
+                            // Render Markdown with clickable links, lists, bold/italic and code blocks.
+                            // Remote image fetching is disabled at compile time.
+                            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &post.message);
                         }
                         for id in &post.file_ids {
                             if let Some(texture) = self.previews.get(id) {
