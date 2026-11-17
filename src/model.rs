@@ -21,12 +21,40 @@ impl User {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Team {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+impl Team {
+    pub fn label(&self) -> &str {
+        if self.display_name.is_empty() { &self.name } else { &self.display_name }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ChannelMember {
+    pub channel_id: String,
+    #[serde(default)]
+    pub msg_count: i64,
+    #[serde(default)]
+    pub mention_count: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Channel {
     pub id: String,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default)]
+    pub team_id: String,
+    #[serde(default)]
+    pub header: String,
     #[serde(default, rename = "type")]
     pub kind: String,
 }
@@ -50,6 +78,8 @@ pub struct Post {
     pub id: String,
     pub user_id: String,
     #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
     pub message: String,
     #[serde(default)]
     pub root_id: String,
@@ -57,6 +87,8 @@ pub struct Post {
     pub create_at: i64,
     #[serde(default)]
     pub update_at: i64,
+    #[serde(default)]
+    pub edit_at: i64,
     #[serde(default)]
     pub delete_at: i64,
     #[serde(default)]
@@ -90,8 +122,8 @@ mod tests {
 
     #[test]
     fn post_order_is_chronological() {
-        let p1 = Post { id: "1".into(), user_id: "u".into(), message: "old".into(), root_id: String::new(), create_at: 1, update_at: 1, delete_at: 0, file_ids: vec![] };
-        let p2 = Post { id: "2".into(), user_id: "u".into(), message: "new".into(), root_id: String::new(), create_at: 2, update_at: 2, delete_at: 0, file_ids: vec![] };
+        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), root_id: String::new(), create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![] };
+        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), root_id: String::new(), create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![] };
         let page = PostsPage { order: vec!["2".into(), "1".into()], posts: HashMap::from([("1".into(), p1), ("2".into(), p2)]) };
         assert_eq!(page.chronological()[0].id, "1");
     }
