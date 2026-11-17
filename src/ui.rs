@@ -1261,7 +1261,7 @@ mod tests {
     fn channel_team_filter() {
         let ch = Channel { id: "c".into(), name: "general".into(),
             display_name: "General".into(), team_id: "a".into(), total_msg_count: 0,
-            header: String::new(), kind: "O".into() };
+            header: String::new(), purpose: String::new(), kind: "O".into() };
         assert!(!is_visible(&ch, "b", "", false, false, &HashMap::new(), "me"));
         assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));
     }
