@@ -295,6 +295,35 @@ impl Api {
         Ok(channels)
     }
 
+    pub fn create_channel(&self, team_id: &str, name: &str,
+        display_name: &str, is_private: bool) -> Result<Channel> {
+        safe_file_id(team_id)?;
+        let name = name.trim().to_lowercase();
+        let display_name = display_name.trim();
+        if name.len() < 2 || name.len() > 64 ||
+            !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') ||
+            name.starts_with('-') || name.ends_with('-') {
+            bail!("Укажите корректное имя канала: латиница, цифры и дефисы");
+        }
+        if display_name.is_empty() || display_name.chars().count() > 64 {
+            bail!("Отображаемое имя должно содержать до 64 символов");
+        }
+        self.post_json("/channels", &json!({
+            "team_id": team_id,
+            "name": name,
+            "display_name": display_name,
+            "type": if is_private { "P" } else { "O" }
+        }))
+    }
+
+    pub fn invite_to_channel(&self, channel_id: &str, user_id: &str) -> Result<()> {
+        safe_file_id(channel_id)?;
+        safe_file_id(user_id)?;
+        let _: ChannelMember = self.post_json(&format!("/channels/{channel_id}/members"),
+            &json!({"user_id": user_id}))?;
+        Ok(())
+    }
+
     pub fn join_channel(&self, channel_id: &str) -> Result<()> {
         safe_file_id(channel_id)?;
         let _: ChannelMember = self.post_json(
