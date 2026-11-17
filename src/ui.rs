@@ -67,6 +67,10 @@ pub struct LiteApp {
     last_notification: Instant,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
+    branding_started: bool,
+    branding_rx: Option<std::sync::mpsc::Receiver<(bool, Vec<u8>)>>,
+    branding_robot: Option<egui::TextureHandle>,
+    branding_logo: Option<egui::TextureHandle>,
 }
 
 impl Default for LiteApp {
@@ -124,6 +128,8 @@ impl Default for LiteApp {
             last_notification: Instant::now() - Duration::from_secs(30),
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
+            branding_started: false, branding_rx: None,
+            branding_robot: None, branding_logo: None,
         }
     }
 }
@@ -314,6 +320,43 @@ fn emoji_symbol(name: &str) -> &str {
         "smile" => "😄",
         _ => "☺",
     }
+}
+
+fn branding_hero(ui: &mut egui::Ui, robot: Option<&egui::TextureHandle>) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(6.0);
+        egui::Frame::default()
+            .fill(Color32::from_rgb(24, 37, 61))
+            .rounding(egui::Rounding::same(18.0))
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_min_width(290.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    if let Some(texture) = robot {
+                        ui.image((texture.id(), egui::vec2(250.0, 250.0)));
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(230.0, 250.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.circle_filled(rect.center(), 96.0, Color32::from_rgb(145, 90, 216));
+                        p.rect_filled(rect.shrink2(egui::vec2(36.0, 63.0)), 30.0,
+                            Color32::from_rgb(22, 26, 38));
+                        for dx in [-38.0, 38.0] {
+                            p.circle_filled(rect.center() + egui::vec2(dx, -8.0), 14.0,
+                                Color32::from_rgb(223, 232, 240));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.heading(RichText::new("На связи с командой")
+                        .color(Color32::WHITE).size(20.0));
+                    ui.label(RichText::new(
+                        "Все важные сообщения и обсуждения — в одном лёгком приложении")
+                        .color(MUTED).size(12.0));
+                    ui.add_space(16.0);
+                });
+            });
+    });
 }
 
 fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
@@ -787,43 +830,140 @@ impl LiteApp {
     }
 
     fn login_screen(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(45.0);
-                ui.heading(RichText::new("Mattermost Lite").size(28.0).color(BLUE));
-                ui.label("Нативный Rust-клиент, без Electron");
-                ui.add_space(24.0);
-            });
-            ui.vertical_centered(|ui| {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_width(420.0);
-                    ui.label("Адрес Mattermost (HTTPS)");
-                    ui.add(egui::TextEdit::singleline(&mut self.server).hint_text("https://chat.example.com").desired_width(400.0));
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.token_mode, false, "Логин / пароль");
-                        ui.radio_value(&mut self.token_mode, true, "API-токен");
-                    });
-                    if self.token_mode {
-                        ui.label("Токен");
-                        ui.add(egui::TextEdit::singleline(&mut self.token).password(true).desired_width(400.0));
-                    } else {
-                        ui.label("Логин или email");
-                        ui.add(egui::TextEdit::singleline(&mut self.login).desired_width(400.0));
-                        ui.label("Пароль");
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true).desired_width(400.0));
-                        ui.label("Код MFA (опционально)");
-                        ui.add(egui::TextEdit::singleline(&mut self.otp).desired_width(400.0));
+        // Public branding is downloaded once from the official FinTechRobot asset host.
+        // No access token, server URL or login data is sent with these requests.
+        if !self.branding_started {
+            self.branding_started = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.branding_rx = Some(rx);
+            std::thread::spawn(move || {
+                use std::io::Read;
+                const ASSETS: [(bool, &str); 2] = [
+                    (true, "https://static.tildacdn.com/tild3233-3061-4638-a334-383663636531/Robot.png"),
+                    (false, "https://static.tildacdn.com/tild3962-6137-4662-b033-363434656138/FTR_logo_4.png"),
+                ];
+                let Ok(client) = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(7)).build() else { return };
+                for (is_robot, url) in ASSETS {
+                    let Ok(res) = client.get(url).send() else { continue };
+                    if !res.status().is_success()
+                        || res.content_length().is_some_and(|n| n > 1_000_000) { continue; }
+                    let mut data = Vec::new();
+                    if res.take(1_000_001).read_to_end(&mut data).is_ok()
+                        && data.len() <= 1_000_000 {
+                        let _ = tx.send((is_robot, data));
                     }
-                    ui.add_space(12.0);
-                    if ui.add_enabled(!self.connecting,
-                        egui::Button::new(if self.connecting { "Подключение…" } else { "Войти" }))
-                        .clicked() { self.connect(); }
+                }
+            });
+        }
+        if let Some(rx) = self.branding_rx.as_ref() {
+            while let Ok((robot, data)) = rx.try_recv() {
+                if let Some(img) = texture_from_bytes(ctx, &data, 640,
+                    if robot { "fintech-robot-mascot" } else { "fintech-robot-logo" }) {
+                    if robot { self.branding_robot = Some(img); }
+                    else { self.branding_logo = Some(img); }
+                }
+            }
+        }
+        if self.branding_robot.is_none() || self.branding_logo.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::default().fill(Color32::from_rgb(12, 24, 36))
+                .inner_margin(egui::Margin::same(22)))
+            .show(ctx, |ui| {
+                let max = ui.available_width();
+                ui.vertical_centered(|ui| {
+                    ui.add_space(10.0);
+                    if let Some(logo) = &self.branding_logo {
+                        ui.image((logo.id(), egui::vec2(336.0, 46.0)));
+                    } else {
+                        ui.heading(RichText::new("◢  ФинТехРобот")
+                            .size(30.0).color(Color32::WHITE).strong());
+                    }
                     ui.add_space(8.0);
-                    ui.small("Корпоративный SSO пока не поддерживается; пароли на диск не сохраняются.");
+                    ui.label(RichText::new("FINTECHROBOT  /  CHAT")
+                        .size(12.0).color(Color32::from_rgb(105, 214, 203)).strong());
+                    ui.add_space(16.0);
+                });
+                let wide = max >= 760.0;
+                if wide {
+                    ui.columns(2, |columns| {
+                        branding_hero(&mut columns[0], self.branding_robot.as_ref());
+                        self.login_form(&mut columns[1]);
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        if let Some(robot) = &self.branding_robot {
+                            ui.image((robot.id(), egui::vec2(100.0, 100.0)));
+                        } else {
+                            ui.label(RichText::new("🤖").size(45.0));
+                        }
+                        self.login_form(ui);
+                    });
+                }
+                ui.add_space(14.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(
+                        "Нативный клиент на Rust  ·  Быстрый вход  ·  Минимум RAM")
+                        .color(MUTED).size(11.0));
                 });
             });
-        });
+    }
+
+    fn login_form(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::default().fill(Color32::from_rgb(28, 46, 63))
+            .stroke(egui::Stroke::new(1.0, Color32::from_rgb(77, 95, 128)))
+            .rounding(egui::Rounding::same(16.0))
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
+                ui.set_min_width(320.0);
+                ui.set_max_width(465.0);
+                ui.heading(RichText::new("Добро пожаловать").color(Color32::WHITE).size(24.0));
+                ui.label(RichText::new("Войдите в корпоративный Mattermost")
+                    .color(MUTED).size(12.0));
+                ui.add_space(14.0);
+                ui.label("Адрес сервера");
+                ui.add(egui::TextEdit::singleline(&mut self.server)
+                    .hint_text("https://chat.example.com")
+                    .desired_width(f32::INFINITY));
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut self.token_mode, false, "Логин и пароль");
+                    ui.radio_value(&mut self.token_mode, true, "API-токен");
+                });
+                ui.add_space(5.0);
+                if self.token_mode {
+                    ui.label("Персональный токен");
+                    ui.add(egui::TextEdit::singleline(&mut self.token)
+                        .password(true).desired_width(f32::INFINITY));
+                } else {
+                    ui.label("Логин или email");
+                    ui.add(egui::TextEdit::singleline(&mut self.login)
+                        .desired_width(f32::INFINITY));
+                    ui.add_space(5.0);
+                    ui.label("Пароль");
+                    ui.add(egui::TextEdit::singleline(&mut self.password)
+                        .password(true).desired_width(f32::INFINITY));
+                    ui.add_space(5.0);
+                    ui.label("Код MFA (если требуется)");
+                    ui.add(egui::TextEdit::singleline(&mut self.otp)
+                        .desired_width(f32::INFINITY));
+                }
+                ui.add_space(16.0);
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let login = ui.add_enabled(!self.connecting,
+                    egui::Button::new(if self.connecting { "Подключение…" } else { "Войти  →" })
+                        .fill(Color32::from_rgb(75, 157, 145))
+                        .min_size(egui::vec2(ui.available_width().max(280.0), 38.0)));
+                if login.clicked() || (enter && !self.connecting) {
+                    self.connect();
+                }
+                ui.add_space(9.0);
+                ui.label(RichText::new(
+                    "HTTPS-соединение · Пароли и токены не сохраняются на диск · Без SSO")
+                    .color(MUTED).size(10.0));
+            });
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
