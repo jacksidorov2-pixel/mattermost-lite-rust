@@ -197,6 +197,11 @@ pub struct Post {
     pub metadata: PostMetadata,
 }
 
+impl Post {
+    /// A thread reply belongs only to the discussion panel, never the main timeline.
+    pub fn is_channel_root(&self) -> bool { self.root_id.is_empty() }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct FollowedThread {
     pub id: String,
@@ -240,6 +245,15 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_root_posts_from_thread_replies() {
+        let mut root: Post = serde_json::from_str(
+            r#"{"id":"r","user_id":"u","root_id":"","message":"root"}"#).unwrap();
+        assert!(root.is_channel_root());
+        root.root_id = "r".into();
+        assert!(!root.is_channel_root());
+    }
 
     #[test]
     fn categories_keep_server_order() {

@@ -135,6 +135,7 @@ enum Action {
     Quote(String, bool),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
+    JumpThread { channel_id: String, root_id: String, post_id: String },
 }
 
 fn initials(text: &str) -> String {
@@ -486,6 +487,22 @@ impl LiteApp {
                 Event::MentionsFound(users) => {
                     self.mention_users = users;
                 }
+                Event::JumpedThread { channel_id, root_id, target_id, roots, replies, users } => {
+                    if self.channel_id != channel_id {
+                        if !self.channel_id.is_empty() && !self.draft.trim().is_empty() {
+                            self.drafts.insert(self.channel_id.clone(), self.draft.clone());
+                        }
+                        self.channel_id = channel_id.clone();
+                        self.draft = self.drafts.get(&channel_id).cloned().unwrap_or_default();
+                    }
+                    self.posts = roots;
+                    self.thread_id = root_id;
+                    self.thread_posts = replies;
+                    self.users.extend(users);
+                    self.jump_target = Some(target_id);
+                    self.jump_mode = true;
+                    self.search_open = false;
+                }
                 Event::Jumped { channel_id, post_id, posts, users } => {
                     if self.channel_id != channel_id {
                         if !self.channel_id.is_empty() && !self.draft.is_empty() {
@@ -754,6 +771,9 @@ impl LiteApp {
             Action::Profile(id) => self.command(Command::LoadUserProfile(id)),
             Action::Jump(channel_id, post_id) => {
                 self.command(Command::JumpToPost { channel_id, post_id });
+            },
+            Action::JumpThread { channel_id, root_id, post_id } => {
+                self.command(Command::JumpToReply { channel_id, root_id, post_id });
             },
             Action::Saved(id, enabled) => {
                 self.command(Command::ToggleSaved { post_id: id, enabled });
@@ -1178,7 +1198,8 @@ impl LiteApp {
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
         egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
-            for post in posts.iter().filter(|p| p.delete_at == 0) {
+            for post in posts.iter().filter(|p| p.delete_at == 0
+                && (thread || p.is_channel_root())) {
                 let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
@@ -1603,7 +1624,15 @@ impl LiteApp {
                             } else { &self.search_text };
                             ui.label(highlighted_snippet(&p.message, query));
                             if ui.small_button("Перейти к сообщению").clicked() {
-                                action = Some(Action::Jump(p.channel_id.clone(), p.id.clone()));
+                                action = Some(if p.root_id.is_empty() {
+                                    Action::Jump(p.channel_id.clone(), p.id.clone())
+                                } else {
+                                    Action::JumpThread {
+                                        channel_id: p.channel_id.clone(),
+                                        root_id: p.root_id.clone(),
+                                        post_id: p.id.clone(),
+                                    }
+                                });
                             }
                             ui.separator();
                         }
@@ -2121,6 +2150,13 @@ impl LiteApp {
                 .open(&mut open).default_width(360.0).show(ctx, |ui| {
                     ui.heading(user.label());
                     ui.label(format!("@{}", user.username));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("User ID:").color(MUTED));
+                        ui.monospace(&user.id);
+                        if ui.small_button("⧉ Скопировать ID").clicked() {
+                            ui.ctx().copy_text(user.id.clone());
+                        }
+                    });
                     ui.small(format!("Статус: {}", status));
                     if !user.position.is_empty() {
                         ui.label(format!("Должность: {}", user.position));

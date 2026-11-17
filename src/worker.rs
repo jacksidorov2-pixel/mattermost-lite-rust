@@ -5,6 +5,7 @@ pub enum Command {
     Connect { server: String, auth: Authentication },
     SelectChannel(String),
     JumpToPost { channel_id: String, post_id: String },
+    JumpToReply { channel_id: String, root_id: String, post_id: String },
     LoadOlder,
     SearchUsers(String),
     SearchEmoji(String),
@@ -83,6 +84,8 @@ pub enum Event {
     BookmarkError { channel_id: String, message: String },
     BookmarkChanged(String),
     Jumped { channel_id: String, post_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    JumpedThread { channel_id: String, root_id: String, target_id: String,
+        roots: Vec<Post>, replies: Vec<Post>, users: HashMap<String, String> },
     MentionsFound(Vec<User>),
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
@@ -283,6 +286,35 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                         Err(err) => {
                             let _ = events.send(Event::Error(format!("Переход к сообщению: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::JumpToReply { channel_id, root_id, post_id }) => {
+                if let Some(api) = api.as_mut() {
+                    let context = api.posts_around(&channel_id, &root_id);
+                    let thread = api.thread(&root_id);
+                    match (context, thread) {
+                        (Ok(roots), Ok(replies)) => {
+                            if !replies.iter().any(|p| p.id == post_id
+                                && p.channel_id == channel_id && p.root_id == root_id) {
+                                let _ = events.send(Event::Error(
+                                    "Ответ отсутствует в загруженной части обсуждения".into()
+                                ));
+                            } else {
+                                channel = channel_id.clone();
+                                thread_root = root_id.clone();
+                                older_page = 0;
+                                last_posts = roots.clone();
+                                last_thread = replies.clone();
+                                let _ = events.send(Event::JumpedThread {
+                                    channel_id, root_id, target_id: post_id,
+                                    roots, replies, users: api.user_labels()
+                                });
+                            }
+                        }
+                        (Err(err), _) | (_, Err(err)) => {
+                            let _ = events.send(Event::Error(format!("Переход в тред: {err}")));
                         }
                     }
                 }

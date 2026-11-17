@@ -162,7 +162,8 @@ impl Api {
         let page: PostsPage = self.get(
             &format!("/channels/{channel_id}/posts?page={page_number}&per_page=60")
         )?;
-        let result = page.chronological();
+        let result: Vec<Post> = page.chronological().into_iter()
+            .filter(Post::is_channel_root).collect();
         self.resolve_post_authors(&result)?;
         Ok(result)
     }
@@ -177,8 +178,9 @@ impl Api {
         let center: Post = self.get(&format!("/posts/{post_id}"))?;
         if center.channel_id != channel_id { bail!("Сообщение находится в другом канале"); }
         let mut posts = before.chronological();
-        posts.push(center);
+        if center.is_channel_root() { posts.push(center); }
         posts.extend(after.chronological());
+        posts.retain(Post::is_channel_root);
         posts.sort_by(|a, b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
         posts.dedup_by(|a, b| a.id == b.id);
         self.resolve_post_authors(&posts)?;
