@@ -109,7 +109,7 @@ mod tests {
     }
     #[test]
     fn preserves_post_author() {
-        let sample = r#"{"event":"posted","data":{"post":"{\\"channel_id\\":\\"abc\\",\\"user_id\\":\\"u1\\"}"}}"#;
+        let sample = r#"{"event":"posted","data":{"post":"{\"channel_id\":\"abc\",\"user_id\":\"u1\"}"}}"#;
         assert_eq!(
             signal_from_message(sample),
             Some(Signal::NewPost { channel_id: "abc".into(), user_id: "u1".into() })
