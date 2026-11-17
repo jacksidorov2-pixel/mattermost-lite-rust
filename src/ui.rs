@@ -91,6 +91,9 @@ pub struct LiteApp {
     last_notification: Instant,
     user_statuses: HashMap<String, String>,
     last_presence_refresh: Instant,
+    typing_users: HashMap<String, (String, String, Instant)>,
+    last_typing_sent: Instant, last_typing_context: String,
+    send_typing_enabled: bool,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
     emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
@@ -167,6 +170,9 @@ impl Default for LiteApp {
             last_notification: Instant::now() - Duration::from_secs(30),
             user_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
+            typing_users: HashMap::new(),
+            last_typing_sent: Instant::now() - Duration::from_secs(30),
+            last_typing_context: String::new(), send_typing_enabled: true,
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
             emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
@@ -1015,6 +1021,16 @@ impl LiteApp {
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
                 }
+                Event::Typing { channel_id, user_id, root_id } => {
+                    if channel_id == self.channel_id && user_id != self.my_id {
+                        self.typing_users.retain(|_, (_, _, when)|
+                            when.elapsed() < Duration::from_secs(6));
+                        if self.typing_users.len() < 8 || self.typing_users.contains_key(&user_id) {
+                            self.typing_users.insert(user_id,
+                                (channel_id, root_id, Instant::now()));
+                        }
+                    }
+                }
                 Event::UserStatuses(statuses) => {
                     for status in statuses {
                         if self.user_statuses.len() < 64
@@ -1073,6 +1089,7 @@ impl LiteApp {
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.typing_users.clear(); self.last_typing_context.clear();
                     self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
@@ -1195,6 +1212,21 @@ impl LiteApp {
         };
         self.notice.clear(); self.connecting = true;
         self.command(Command::Connect { server: self.server.clone(), auth });
+    }
+
+    fn typing_label(&self, root_id: &str) -> Option<String> {
+        let mut names = Vec::new();
+        for (user, (channel_id, parent, at)) in &self.typing_users {
+            if channel_id == &self.channel_id && parent == root_id
+                && at.elapsed() < Duration::from_secs(5) {
+                names.push(self.users.get(user)
+                    .cloned().unwrap_or_else(|| "Участник".into()));
+            }
+        }
+        names.sort(); names.dedup(); names.truncate(3);
+        if names.is_empty() { None }
+        else if names.len() == 1 { Some(format!("{} печатает…", names[0])) }
+        else { Some(format!("{} печатают…", names.join(", "))) }
     }
 
     fn thread_draft_key(&self) -> String {
@@ -1605,6 +1637,8 @@ impl LiteApp {
                         } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
                         ui.colored_label(status_color, "●").on_hover_text(status_name);
                         ui.menu_button(format!("{display_name}"), |ui| {
+                            ui.checkbox(&mut self.send_typing_enabled,
+                                "Показывать другим, когда я печатаю");
                             for (status, title) in [
                                 ("online", "В сети"),
                                 ("away", "Отошёл"),
@@ -2215,6 +2249,7 @@ impl LiteApp {
         let mut send = false;
         let mut attach = false;
         let mut active = false;
+        let mut edited = false;
         let mut insert: Option<&'static str> = None;
         let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         egui::Frame::default().fill(
@@ -2227,7 +2262,9 @@ impl LiteApp {
                     .id(editor_id)
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
                     .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" });
-                active = ui.add_enabled(!pending, editor).has_focus();
+                let editor_response = ui.add_enabled(!pending, editor);
+                active = editor_response.has_focus();
+                edited = editor_response.changed();
                 if active && !pending {
                     for (key, snippet) in [
                         (egui::Key::B, "**жирный текст**"),
@@ -2312,6 +2349,22 @@ impl LiteApp {
                     self.mention_query.clear();
                     self.mention_users.clear();
                 }
+            }
+        }
+        if edited && !pending && self.send_typing_enabled {
+            let nonempty = if thread { !self.thread_draft.trim().is_empty() }
+                else { !self.draft.trim().is_empty() };
+            let context = format!("{}:{}", self.channel_id,
+                if thread { self.thread_id.as_str() } else { "" });
+            if nonempty && !self.channel_id.is_empty()
+                && (self.last_typing_context != context
+                    || self.last_typing_sent.elapsed() >= Duration::from_secs(4)) {
+                self.last_typing_sent = Instant::now();
+                self.last_typing_context = context;
+                self.command(Command::Typing {
+                    channel_id: self.channel_id.clone(),
+                    root_id: if thread { self.thread_id.clone() } else { String::new() }
+                });
             }
         }
         if active && !pending && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
@@ -2459,6 +2512,10 @@ impl LiteApp {
                 });
                 self.posts = posts;
                 if let Some(action) = action { self.act(action); }
+                if let Some(text) = self.typing_label("") {
+                    ui.label(RichText::new(text).size(11.0)
+                        .color(theme_color(self.dark, MUTED)));
+                }
                 ui.add_space(6.0);
                 self.composer(ui, false);
             });
@@ -2554,6 +2611,10 @@ impl LiteApp {
                     });
                     self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
+                    if let Some(text) = self.typing_label(&self.thread_id) {
+                        ui.label(RichText::new(text).size(11.0)
+                            .color(theme_color(self.dark, MUTED)));
+                    }
                     ui.add_space(6.0);
                     self.composer(ui, true);
                 }
@@ -3385,6 +3446,8 @@ impl Drop for LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        self.typing_users.retain(|_, (_, _, at)|
+            at.elapsed() < Duration::from_secs(6));
         self.handle_draft_events();
         self.persist_drafts(false);
         if self.connected { self.refresh_dm_identities(false); }
