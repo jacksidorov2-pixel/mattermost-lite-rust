@@ -1581,17 +1581,17 @@ impl LiteApp {
         egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
-                let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
+                let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "Участник".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
                     if let Some(avatar) = self.avatars.get(&post.user_id) {
                         ui.image((avatar.id(), egui::vec2(31.0, 31.0)));
                     } else {
-                        draw_avatar(ui, user, &post.user_id);
+                        draw_avatar(ui, &user, &post.user_id);
                     }
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.link(user).on_hover_text("Открыть профиль пользователя").clicked() {
+                            if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                 action = Some(Action::Profile(post.user_id.clone()));
                             }
                             ui.weak(time_label(post.create_at));
