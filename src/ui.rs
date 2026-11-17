@@ -469,9 +469,15 @@ impl LiteApp {
                 }
                 Event::EmojiImageBytes { emoji_id, bytes } => {
                     if self.connected && self.emoji_images.len() < 64 {
-                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 96,
-                            &format!("custom-emoji-{emoji_id}")) {
-                            self.emoji_images.insert(emoji_id, texture);
+                        let size_ok = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                            .with_guessed_format().ok()
+                            .and_then(|reader| reader.into_dimensions().ok())
+                            .is_some_and(|(w, h)| w <= 512 && h <= 512);
+                        if size_ok {
+                            if let Some(texture) = texture_from_bytes(ctx, &bytes, 96,
+                                &format!("custom-emoji-{emoji_id}")) {
+                                self.emoji_images.insert(emoji_id, texture);
+                            }
                         }
                     }
                 }
