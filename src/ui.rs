@@ -981,6 +981,7 @@ impl LiteApp {
                 let ch = self.channels.iter().find(|ch| ch.id == self.channel_id);
                 let title = ch.map(|ch| ch.label(&self.users, &self.my_id)).unwrap_or_else(|| "Канал".into());
                 let header = ch.map(|ch| ch.header.clone()).unwrap_or_default();
+                let regular_channel = ch.is_some_and(|ch| ch.kind == "O" || ch.kind == "P");
                 let mut favorite = false;
                 let mut open_members = false;
                 let mut open_pinned = false;
@@ -995,7 +996,7 @@ impl LiteApp {
                     if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
                         open_pinned = true;
                     }
-                    if ch.is_some_and(|ch| ch.kind == "O" || ch.kind == "P") {
+                    if regular_channel {
                         ui.menu_button("⋯", |ui| {
                             if ui.button("Выйти из канала…").clicked() {
                                 self.leave_confirm = true;
