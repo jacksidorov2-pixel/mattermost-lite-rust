@@ -10,6 +10,12 @@ pub struct User {
     pub first_name: String,
     #[serde(default)]
     pub last_name: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub position: String,
+    #[serde(default)]
+    pub email: String,
 }
 
 impl User {
@@ -43,8 +49,17 @@ impl Team {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct UserStatus {
+    pub user_id: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ChannelMember {
     pub channel_id: String,
+    #[serde(default)]
+    pub user_id: String,
     #[serde(default)]
     pub msg_count: i64,
     #[serde(default)]
@@ -64,6 +79,8 @@ pub struct Channel {
     pub total_msg_count: i64,
     #[serde(default)]
     pub header: String,
+    #[serde(default)]
+    pub purpose: String,
     #[serde(default, rename = "type")]
     pub kind: String,
 }
@@ -141,7 +158,7 @@ mod tests {
 
     #[test]
     fn user_display_name() {
-        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into() };
+        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into(), nickname: String::new(), position: String::new(), email: String::new() };
         assert_eq!(u.label(), "Alice A");
     }
 

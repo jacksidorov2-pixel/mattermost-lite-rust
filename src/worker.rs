@@ -4,9 +4,21 @@ use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Te
 pub enum Command {
     Connect { server: String, auth: Authentication },
     SelectChannel(String),
+    JumpToPost { channel_id: String, post_id: String },
     LoadOlder,
     SearchUsers(String),
     OpenDirect(Vec<String>),
+    ExploreChannels { team_id: String, search: String },
+    JoinChannel(String),
+    CreateChannel { team_id: String, name: String, display_name: String, private: bool },
+    InviteMember { channel_id: String, user_id: String },
+    SearchInvite(String),
+    LeaveChannel(String),
+    ChannelMembers(String),
+    LoadUserProfile(String),
+    SetMyStatus(String),
+    LoadPinned(String),
+    SearchMentions(String),
     ToggleFavorite { channel_id: String, enabled: bool },
     ToggleSaved { post_id: String, enabled: bool },
     LoadSaved,
@@ -35,6 +47,18 @@ pub enum Event {
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
     DirectOpened(Channel),
+    Directory { team_id: String, channels: Vec<Channel> },
+    ChannelJoined(String),
+    ChannelCreated(String),
+    MemberInvited(String),
+    InviteMatches(Vec<User>),
+    ChannelLeft(String),
+    Members { channel_id: String, users: Vec<User> },
+    UserProfile { user: User, status: String },
+    MyStatus(String),
+    PinnedPosts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    Jumped { channel_id: String, post_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    MentionsFound(Vec<User>),
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
@@ -143,6 +167,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         if let Ok(teams) = connected.teams() {
                             let _ = events.send(Event::Teams(teams));
                         }
+                        if let Ok(status) = connected.user_status(&connected.me.id) {
+                            let _ = events.send(Event::MyStatus(status.status));
+                        }
                         if let Ok(prefs) = connected.preferences("favorite_channel") {
                             let ids = prefs.into_iter().filter(|p| p.value == "true")
                                 .map(|p| p.name).collect();
@@ -207,6 +234,25 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
                 last_refresh = Instant::now();
             }
+            Ok(Command::JumpToPost { channel_id, post_id }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.posts_around(&channel_id, &post_id) {
+                        Ok(posts) => {
+                            channel = channel_id.clone();
+                            thread_root.clear();
+                            older_page = 0;
+                            last_posts = posts.clone();
+                            last_thread.clear();
+                            let _ = events.send(Event::Jumped {
+                                channel_id, post_id, posts, users: api.user_labels()
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Переход к сообщению: {err}")));
+                        }
+                    }
+                }
+            }
             Ok(Command::LoadOlder) => {
                 if let Some(api) = api.as_mut() {
                     if !channel.is_empty() && older_page < 20 {
@@ -247,6 +293,142 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Диалог: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::ExploreChannels { team_id, search }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.channel_directory(&team_id, &search) {
+                        Ok(channels) => {
+                            let _ = events.send(Event::Directory { team_id, channels });
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Каталог каналов: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::JoinChannel(id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.join_channel(&id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::ChannelJoined(id));
+                            if let Ok(channels) = api.channels() {
+                                let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                            }
+                            if let Ok(members) = api.memberships() {
+                                let _ = events.send(Event::Memberships(members));
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Присоединение: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::CreateChannel { team_id, name, display_name, private }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.create_channel(&team_id, &name, &display_name, private) {
+                        Ok(ch) => {
+                            let _ = events.send(Event::ChannelCreated(ch.id));
+                            if let Ok(channels) = api.channels() {
+                                let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Создание канала: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::InviteMember { channel_id, user_id }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.invite_to_channel(&channel_id, &user_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::MemberInvited(channel_id.clone()));
+                            if let Ok(users) = api.channel_users(&channel_id) {
+                                let _ = events.send(Event::Members { channel_id, users });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Добавление участника: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::SearchInvite(query)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.search_users(&query) {
+                        Ok(users) => { let _ = events.send(Event::InviteMatches(users)); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Поиск участников: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::LeaveChannel(id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.leave_channel(&id) {
+                        Ok(()) => {
+                            if channel == id {
+                                channel.clear();
+                                thread_root.clear();
+                                last_posts.clear();
+                                last_thread.clear();
+                            }
+                            let _ = events.send(Event::ChannelLeft(id));
+                            if let Ok(channels) = api.channels() {
+                                let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                            }
+                            if let Ok(members) = api.memberships() {
+                                let _ = events.send(Event::Memberships(members));
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Выход из канала: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::ChannelMembers(id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.channel_users(&id) {
+                        Ok(users) => {
+                            let _ = events.send(Event::Members { channel_id: id, users });
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Участники канала: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::LoadUserProfile(id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.user_profile(&id) {
+                        Ok(user) => {
+                            let status = api.user_status(&id)
+                                .map(|s| s.status).unwrap_or_else(|_| "unknown".into());
+                            let _ = events.send(Event::UserProfile { user, status });
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Профиль пользователя: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::SetMyStatus(status)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.update_my_status(&status) {
+                        Ok(()) => { let _ = events.send(Event::MyStatus(status)); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Статус: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::LoadPinned(id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.channel_pinned(&id) {
+                        Ok(posts) => {
+                            let _ = events.send(Event::PinnedPosts {
+                                channel_id: id, posts, users: api.user_labels()
+                            });
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Закреплённые: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::SearchMentions(term)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.search_users(&term) {
+                        Ok(users) => { let _ = events.send(Event::MentionsFound(users)); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Упоминания: {err}"))); }
                     }
                 }
             }
