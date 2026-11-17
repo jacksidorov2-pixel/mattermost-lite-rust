@@ -674,6 +674,11 @@ impl LiteApp {
                     self.connected = true; self.connecting = false;
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
+                    self.draft_scope = format!("{}|{}", self.server.trim_end_matches('/').to_lowercase(), self.my_id);
+                    self.draft_ready = false;
+                    self.draft_restoring = true;
+                    self.last_draft_snapshot.clear();
+                    self.draft_store.load(self.draft_scope.clone());
                 }
                 Event::Channels { channels, users } => {
                     self.channels = channels;
@@ -813,6 +818,7 @@ impl LiteApp {
                 }
                 Event::ChannelLeft(id) => {
                     if self.channel_id == id {
+                        self.stash_thread_draft();
                         self.channel_id.clear();
                         self.posts.clear();
                         self.thread_id.clear();
@@ -912,7 +918,7 @@ impl LiteApp {
                         self.draft = self.drafts.get(&channel_id).cloned().unwrap_or_default();
                     }
                     self.posts = roots;
-                    self.thread_id = root_id;
+                    self.switch_thread(root_id);
                     self.thread_posts = replies;
                     self.users.extend(users);
                     self.jump_target = Some(target_id);
@@ -931,7 +937,7 @@ impl LiteApp {
                     self.users.extend(users);
                     self.jump_target = Some(post_id);
                     self.jump_mode = true;
-                    self.thread_id.clear();
+                    self.switch_thread(String::new());
                     self.thread_posts.clear();
                     self.search_open = false;
                 }
@@ -1042,7 +1048,11 @@ impl LiteApp {
                     }
                 }
                 Event::Sent { in_thread } => {
-                    if in_thread { self.thread_draft.clear(); self.sending_thread = false; }
+                    if in_thread {
+                        self.thread_drafts.remove(&self.thread_draft_key());
+                        self.thread_draft.clear();
+                        self.sending_thread = false;
+                    }
                     else {
                         self.draft.clear();
                         self.drafts.remove(&self.channel_id);
@@ -1054,6 +1064,7 @@ impl LiteApp {
                     self.editing_id.clear(); self.delete_id.clear(); self.notice = message;
                 }
                 Event::Disconnected => {
+                    self.persist_drafts(true);
                     self.connected = false; self.connecting = false;
                     self.channel_id.clear(); self.thread_id.clear();
                     self.jump_target = None; self.jump_mode = false;
@@ -1064,6 +1075,9 @@ impl LiteApp {
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
+                    self.thread_drafts.clear(); self.draft_scope.clear();
+                    self.draft_restoring = false; self.draft_ready = false;
+                    self.draft_browser_open = false; self.last_draft_snapshot.clear();
                     self.my_handle.clear(); self.emoji_picker_post = None;
                     self.emoji_results.clear(); self.search_filters_open = false;
                     self.custom_gallery_open = false; self.custom_emojis.clear();
@@ -1315,6 +1329,7 @@ impl LiteApp {
     }
 
     fn open_channel(&mut self, id: String) {
+        self.stash_thread_draft();
         if !self.channel_id.is_empty() {
             if self.draft.trim().is_empty() { self.drafts.remove(&self.channel_id); }
             else { self.drafts.insert(self.channel_id.clone(), self.draft.clone()); }
@@ -1344,7 +1359,7 @@ impl LiteApp {
         if terms.is_empty() { return; }
         self.active_search_query = terms.clone();
         self.search_open = true; self.search_loading = true;
-        self.thread_id.clear();
+        self.switch_thread(String::new());
         self.command(Command::Search(terms));
     }
 
@@ -1362,7 +1377,7 @@ impl LiteApp {
     fn act(&mut self, action: Action) {
         match action {
             Action::Thread(id) => {
-                self.thread_id = id.clone(); self.thread_posts.clear();
+                self.switch_thread(id.clone()); self.thread_posts.clear();
                 self.search_open = false; self.command(Command::OpenThread(id));
             }
             Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
@@ -2494,7 +2509,7 @@ impl LiteApp {
                             follow_action = Some(!following);
                         }
                         if ui.small_button("×").on_hover_text("Закрыть обсуждение").clicked() {
-                            self.thread_id.clear();
+                            self.switch_thread(String::new());
                             self.thread_posts.clear();
                             self.command(Command::CloseThread);
                         }
@@ -2963,7 +2978,7 @@ impl LiteApp {
                     if let Some((channel_id, root_id)) = selected {
                         if !channel_id.is_empty() {
                             self.open_channel(channel_id);
-                            self.thread_id = root_id.clone();
+                            self.switch_thread(root_id.clone());
                             self.thread_posts.clear();
                             self.command(Command::OpenThread(root_id));
                             self.followed_open = false;
@@ -3226,6 +3241,8 @@ impl LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        self.handle_draft_events();
+        self.persist_drafts(false);
         if self.connected { self.refresh_dm_identities(false); }
         if self.connected && !self.channel_id.is_empty() {
             // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
@@ -3274,7 +3291,7 @@ impl eframe::App for LiteApp {
             if escape {
                 self.new_dm = false;
                 self.search_open = false;
-                self.thread_id.clear();
+                self.switch_thread(String::new());
                 self.thread_posts.clear();
                 self.command(Command::CloseThread);
             }
