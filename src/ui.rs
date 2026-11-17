@@ -1672,8 +1672,9 @@ impl LiteApp {
                     let mut edit = None;
                     let mut delete = None;
                     let mut download = None;
+                    let mut reorder = None;
                     egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
-                        for bookmark in &self.bookmarks {
+                        for (position, bookmark) in self.bookmarks.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
                                 let label = format!("{} {}", match bookmark.kind.as_str() {
                                     "file" => "📎", "board" => "▦", _ => "🔗"
@@ -1695,6 +1696,13 @@ impl LiteApp {
                                     && ui.small_button("×").on_hover_text("Удалить закладку").clicked() {
                                     delete = Some((bookmark.id.clone(), bookmark.display_name.clone()));
                                 }
+                                if position > 0 && ui.small_button("↑").on_hover_text("Переместить выше").clicked() {
+                                    reorder = Some((bookmark.id.clone(), (position - 1) as i64));
+                                }
+                                if position + 1 < self.bookmarks.len()
+                                    && ui.small_button("↓").on_hover_text("Переместить ниже").clicked() {
+                                    reorder = Some((bookmark.id.clone(), (position + 1) as i64));
+                                }
                             });
                             ui.separator();
                         }
@@ -1707,6 +1715,11 @@ impl LiteApp {
                     if let Some(item) = delete { self.bookmark_delete_confirm = Some(item); }
                     if let Some(file_id) = download {
                         self.command(Command::FileName(file_id));
+                    }
+                    if let Some((bookmark_id, order)) = reorder {
+                        self.command(Command::ReorderBookmark {
+                            channel_id: self.channel_id.clone(), bookmark_id, order
+                        });
                     }
                     ui.separator();
                     ui.label(RichText::new(if self.bookmark_edit_id.is_some() {
