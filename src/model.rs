@@ -27,6 +27,12 @@ impl User {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Preference {
     pub category: String,
     pub name: String,
@@ -236,6 +242,13 @@ mod tests {
         assert_eq!(parsed.threads.len(), 1);
         assert!(parsed.threads[0].post.is_none());
         assert_eq!(parsed.threads[0].unread_replies, 0);
+    }
+
+    #[test]
+    fn accepts_custom_emoji_from_server() {
+        let found: CustomEmoji = serde_json::from_str(
+            r#"{"id":"123","name":"release_ok","creator_id":"ignored"}"#).unwrap();
+        assert_eq!(found.name, "release_ok");
     }
 
     #[test]

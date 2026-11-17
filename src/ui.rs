@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread}, worker::{Command, Event, Worker}};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -19,7 +19,7 @@ pub struct LiteApp {
     worker: Worker,
     server: String, login: String, password: String, otp: String, token: String,
     token_mode: bool, connecting: bool, connected: bool,
-    me: String, my_id: String,
+    me: String, my_id: String, my_handle: String,
     teams: Vec<Team>, team_id: String,
     sidebar_team: String, sidebar_categories: Vec<SidebarCategory>,
     category_collapsed: HashMap<String, bool>,
@@ -47,6 +47,8 @@ pub struct LiteApp {
     jump_target: Option<String>, jump_mode: bool,
     channel_filter: String, search_text: String,
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
+    search_filters_open: bool, search_only_me: bool, search_only_channel: bool,
+    search_has_files: bool, active_search_query: String,
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     sending: bool, sending_thread: bool,
@@ -59,7 +61,8 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
-    reaction_input: String,
+    reaction_input: String, emoji_picker_post: Option<String>,
+    emoji_query: String, emoji_results: Vec<CustomEmoji>,
 }
 
 impl Default for LiteApp {
@@ -69,6 +72,7 @@ impl Default for LiteApp {
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
+            my_handle: String::new(),
             teams: vec![], team_id: String::new(),
             sidebar_team: String::new(), sidebar_categories: vec![],
             category_collapsed: HashMap::new(), channels: vec![],
@@ -98,6 +102,8 @@ impl Default for LiteApp {
             jump_target: None, jump_mode: false,
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
+            search_filters_open: false, search_only_me: false, search_only_channel: false,
+            search_has_files: false, active_search_query: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             sending: false, sending_thread: false,
@@ -108,7 +114,8 @@ impl Default for LiteApp {
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
-            reaction_input: String::new(),
+            reaction_input: String::new(), emoji_picker_post: None,
+            emoji_query: String::new(), emoji_results: vec![],
         }
     }
 }
@@ -116,7 +123,8 @@ impl Default for LiteApp {
 enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
-    Channel(String), File(String), ReactEmoji(String, String),
+    Channel(String), File(String), ReactEmoji(String, String), EmojiPicker(String),
+    Quote(String, bool),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
 }
@@ -162,6 +170,63 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     draft.push_str(snippet);
 }
 
+fn may_notify(mode: &str, mentioned: bool, direct: bool, dnd: bool) -> bool {
+    if dnd { return false; }
+    match mode {
+        "none" => false,
+        "mention" => mentioned || direct,
+        _ => true,
+    }
+}
+
+fn highlighted_snippet(message: &str, query: &str) -> egui::text::LayoutJob {
+    let snippet: String = message.chars().take(500).collect();
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat {
+        color: WHITE, ..Default::default()
+    };
+    let marked = egui::TextFormat {
+        color: WHITE,
+        background: Color32::from_rgb(104, 86, 39),
+        ..Default::default()
+    };
+    let term = query.split_whitespace()
+        .find(|part| part.chars().count() >= 2 && !part.contains(':'))
+        .unwrap_or("");
+    if term.is_empty() {
+        job.append(&snippet, 0.0, plain);
+        return job;
+    }
+    let mut rest = snippet.as_str();
+    while let Some(pos) = rest.find(term) {
+        job.append(&rest[..pos], 0.0, plain.clone());
+        job.append(term, 0.0, marked.clone());
+        rest = &rest[pos + term.len()..];
+    }
+    job.append(rest, 0.0, plain);
+    job
+}
+
+fn quote_message(input: &str) -> String {
+    input.lines().take(40).map(|line| {
+        format!("> {}", line.chars().take(240).collect::<String>())
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, files: bool) -> String {
+    let mut terms = vec![text.trim().to_owned()];
+    let is_safe = |name: &str| !name.is_empty() && name.len() <= 64 &&
+        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+    if let Some(name) = from.filter(|v| is_safe(v)) {
+        terms.push(format!("from:{name}"));
+    }
+    if let Some(name) = in_channel.filter(|v| is_safe(v)) {
+        terms.push(format!("in:{name}"));
+    }
+    if files { terms.push("has:files".into()); }
+    terms.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 fn active_mention(text: &str) -> Option<String> {
     if text.chars().last().is_some_and(char::is_whitespace) { return None; }
     let word = text.rsplit(char::is_whitespace).next()?;
@@ -204,29 +269,33 @@ impl LiteApp {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
-                Event::Connected { username, user_id } => {
+                Event::Connected { username, user_id, handle } => {
                     self.connected = true; self.connecting = false;
-                    self.me = username; self.my_id = user_id; self.notice.clear();
+                    self.me = username; self.my_id = user_id;
+                    self.my_handle = handle; self.notice.clear();
                 }
                 Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
-                Event::BackgroundPost(channel_id) => {
-                    let notification_mode = self.membership.get(&channel_id)
+                Event::BackgroundPost { channel_id, mentioned, direct } => {
+                    let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
                         .map(String::as_str).unwrap_or("default");
-                    // Generic toasts cannot discriminate mention-only events yet.
-                    // Do not notify in 'none' or 'mention' mode.
+                    let mention_worthy = mentioned || direct;
                     if self.notifications_enabled
-                        && notification_mode != "none"
-                        && notification_mode != "mention"
+                        && may_notify(mode, mentioned, direct, self.my_status == "dnd")
                         && self.last_notification.elapsed() >= Duration::from_secs(10) {
                         self.last_notification = Instant::now();
-                        // No message body or channel name in OS notifications.
-                        std::thread::spawn(|| {
+                        let text = if mention_worthy { "Новое упоминание или личное сообщение" }
+                            else { "Новое сообщение" };
+                        // Never send message body, channel title or sender identity to the OS.
+                        std::thread::spawn(move || {
                             let _ = notify_rust::Notification::new()
-                                .summary("Mattermost Lite")
-                                .body("Новое сообщение")
-                                .show();
+                                .summary("Mattermost Lite").body(text).show();
                         });
+                    }
+                }
+                Event::EmojiResults { query, results } => {
+                    if self.emoji_picker_post.is_some() && self.emoji_query == query {
+                        self.emoji_results = results;
                     }
                 }
                 Event::Directory { team_id, channels } => {
@@ -464,6 +533,8 @@ impl LiteApp {
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
+                    self.my_handle.clear(); self.emoji_picker_post = None;
+                    self.emoji_results.clear(); self.search_filters_open = false;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
                     self.search_posts.clear(); self.search_open = false;
                     self.saved_view = false; self.pinned_view = false;
@@ -531,10 +602,17 @@ impl LiteApp {
     }
 
     fn search(&mut self) {
-        if self.search_text.trim().is_empty() { return; }
+        let channel = if self.search_only_channel {
+            self.channels.iter().find(|c| c.id == self.channel_id)
+                .map(|ch| ch.name.as_str())
+        } else { None };
+        let me = if self.search_only_me { Some(self.my_handle.as_str()) } else { None };
+        let terms = build_search_query(&self.search_text, me, channel, self.search_has_files);
+        if terms.is_empty() { return; }
+        self.active_search_query = terms.clone();
         self.search_open = true; self.search_loading = true;
         self.thread_id.clear();
-        self.command(Command::Search(self.search_text.trim().to_owned()));
+        self.command(Command::Search(terms));
     }
 
     fn send(&mut self, thread: bool) {
@@ -556,6 +634,17 @@ impl LiteApp {
             }
             Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
             Action::ReactEmoji(id, emoji) => self.command(Command::React { post_id: id, emoji }),
+            Action::EmojiPicker(post_id) => {
+                self.emoji_picker_post = Some(post_id);
+                self.emoji_query.clear();
+                self.emoji_results.clear();
+            },
+            Action::Quote(message, thread) => {
+                let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+                if !draft.is_empty() && !draft.ends_with('\n') { draft.push('\n'); }
+                draft.push_str(&quote_message(&message));
+                draft.push_str("\n\n");
+            },
             Action::Edit(id, text) => { self.editing_id = id; self.editing_text = text; }
             Action::Save(id) => {
                 if !self.editing_text.trim().is_empty() {
@@ -716,6 +805,9 @@ impl LiteApp {
                             .hint_text("Найти сообщение или канал…"));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if ui.small_button("⌕").on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
+                    if ui.small_button("⚙").on_hover_text("Фильтры поиска").clicked() {
+                        self.search_filters_open = !self.search_filters_open;
+                    }
                     if ui.small_button("@").on_hover_text("Поиск упоминаний").clicked() {
                         self.search_text = "@" .to_owned() + &self.me;
                         self.search();
@@ -729,6 +821,23 @@ impl LiteApp {
                     }
                 });
             });
+        if self.search_filters_open {
+            egui::TopBottomPanel::top("search_facets")
+                .frame(egui::Frame::default().fill(TOP).inner_margin(egui::Margin::symmetric(10, 4)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.search_only_me, "От меня");
+                        ui.checkbox(&mut self.search_only_channel, "В текущем канале");
+                        ui.checkbox(&mut self.search_has_files, "С вложениями");
+                        if ui.small_button("Найти").clicked() { self.search(); }
+                        if ui.small_button("Сбросить").clicked() {
+                            self.search_only_me = false;
+                            self.search_only_channel = false;
+                            self.search_has_files = false;
+                        }
+                    });
+                });
+        }
     }
 
     fn teams_panel(&mut self, ctx: &egui::Context) {
@@ -1052,6 +1161,10 @@ impl LiteApp {
                                     self.reaction_input.clear();
                                     ui.close_menu();
                                 }
+                                if ui.button("Каталог эмодзи…").clicked() {
+                                    action = Some(Action::EmojiPicker(post.id.clone()));
+                                    ui.close_menu();
+                                }
                             });
                             ui.menu_button("⋯", |ui| {
                                 let currently_saved = self.saved_ids.contains(&post.id);
@@ -1070,6 +1183,14 @@ impl LiteApp {
                                 }
                                 if ui.button("Пометить как непрочитанное").clicked() {
                                     action = Some(Action::MarkUnread(post.id.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Цитировать в ответе").clicked() {
+                                    action = Some(Action::Quote(post.message.clone(), thread));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Копировать текст").clicked() {
+                                    ui.ctx().copy_text(post.message.clone());
                                     ui.close_menu();
                                 }
                             });
@@ -1178,6 +1299,9 @@ impl LiteApp {
                     self.mention_users.clear();
                 }
             }
+        }
+        if active && !pending && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
+            send = true;
         }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
@@ -1305,16 +1429,23 @@ impl LiteApp {
                         if ui.small_button("×").clicked() { self.search_open = false; }
                     });
                     if !self.saved_view && !self.pinned_view {
-                        ui.label(RichText::new(format!("Запрос: {}", self.search_text)).color(MUTED));
+                        ui.label(RichText::new(format!("Запрос: {}", self.active_search_query)).color(MUTED));
                     }
                     ui.separator();
                     if self.search_loading { ui.spinner(); }
                     let mut action = None;
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for p in &self.search_posts {
-                            let author = self.users.get(&p.user_id).map(String::as_str).unwrap_or("Участник");
-                            ui.strong(format!("{} · {}", author, time_label(p.create_at)));
-                            ui.label(p.message.chars().take(500).collect::<String>());
+                            let author = self.users.get(&p.user_id)
+                                .map(String::as_str).unwrap_or("Участник");
+                            let channel = self.channels.iter().find(|ch| ch.id == p.channel_id)
+                                .map(|ch| ch.display_name.as_str()).unwrap_or("Канал");
+                            ui.strong(author);
+                            ui.small(format!("#{} · {}", channel, time_label(p.create_at)));
+                            let query = if self.saved_view || self.pinned_view {
+                                "" 
+                            } else { &self.search_text };
+                            ui.label(highlighted_snippet(&p.message, query));
                             if ui.small_button("Перейти к сообщению").clicked() {
                                 action = Some(Action::Jump(p.channel_id.clone(), p.id.clone()));
                             }
@@ -1369,6 +1500,54 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if let Some(post_id) = self.emoji_picker_post.clone() {
+            let mut open = true;
+            egui::Window::new("Реакция на сообщение")
+                .open(&mut open).default_width(410.0).show(ctx, |ui| {
+                    ui.label("Популярные реакции");
+                    let mut chosen: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (icon, name) in [
+                            ("👍", "thumbsup"), ("👎", "thumbsdown"), ("✅", "white_check_mark"),
+                            ("👀", "eyes"), ("❤️", "heart"), ("🎉", "tada"),
+                            ("😄", "smile"), ("🚀", "rocket"), ("🔥", "fire"),
+                            ("👏", "clap"), ("💯", "100"), ("😕", "confused"),
+                            ("🤔", "thinking"), ("😂", "joy"), ("🙏", "pray"),
+                            ("💪", "muscle"), ("⭐", "star"), ("❗", "exclamation"),
+                            ("🚨", "rotating_light"), ("🐛", "bug"), ("🛠", "hammer_and_wrench")
+                        ] {
+                            if ui.small_button(icon).on_hover_text(name).clicked() {
+                                chosen = Some(name.to_owned());
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Поиск корпоративных эмодзи по имени");
+                    ui.horizontal(|ui| {
+                        let input = ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                            .hint_text("Начни вводить имя").desired_width(260.0));
+                        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (enter || ui.small_button("Найти").clicked())
+                            && self.emoji_query.trim().chars().count() >= 2 {
+                            self.emoji_results.clear();
+                            self.command(Command::SearchEmoji(self.emoji_query.clone()));
+                        }
+                    });
+                    let mut selected: Option<String> = None;
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for emoji in &self.emoji_results {
+                            if ui.button(format!(":{}:", emoji.name)).clicked() {
+                                selected = Some(emoji.name.clone());
+                            }
+                        }
+                    });
+                    if let Some(name) = selected.or(chosen) {
+                        self.command(Command::React { post_id: post_id.clone(), emoji: name });
+                        self.emoji_picker_post = None;
+                    }
+                });
+            if !open { self.emoji_picker_post = None; }
+        }
         if self.custom_open {
             let mut open = true;
             egui::Window::new("Пользовательский статус")
@@ -1801,6 +1980,38 @@ mod tests {
         assert_eq!(text, "Готово **важно**");
         super::append_markdown_snippet(&mut text, "\n- пункт");
         assert!(text.ends_with("\n- пункт"));
+    }
+
+    #[test]
+    fn notification_rules_respect_mentions_direct_channels_and_dnd() {
+        assert!(!super::may_notify("none", true, true, false));
+        assert!(!super::may_notify("mention", false, false, false));
+        assert!(super::may_notify("mention", true, false, false));
+        assert!(super::may_notify("mention", false, true, false));
+        assert!(super::may_notify("all", false, false, false));
+        assert!(!super::may_notify("all", true, true, true));
+    }
+
+    #[test]
+    fn highlights_search_terms_in_plain_message_snippet() {
+        let job = super::highlighted_snippet("тест события тест", "тест from:alice");
+        assert!(job.sections.len() > 2);
+        let safe = super::highlighted_snippet("ok", "from:alice");
+        assert_eq!(safe.sections.len(), 1);
+    }
+
+    #[test]
+    fn quote_limits_length_and_formats_multiline() {
+        assert_eq!(super::quote_message("один\nдва"), "> один\n> два");
+        assert!(super::quote_message(&"a".repeat(300)).len() <= 242);
+    }
+
+    #[test]
+    fn search_filters_accept_only_valid_channel_and_user_tokens() {
+        assert_eq!(super::build_search_query("report", Some("alice"), Some("sec-alerts"), true),
+            "report from:alice in:sec-alerts has:files");
+        assert_eq!(super::build_search_query("a", Some("bad name"), Some("../etc"), false), "a");
+        assert_eq!(super::build_search_query("", None, None, false), "");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use tungstenite::stream::MaybeTlsStream;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     ChangedChannel(String),
-    NewPost { channel_id: String, user_id: String },
+    NewPost { channel_id: String, user_id: String, mentions: Vec<String>, direct: bool },
     RefreshSidebar,
 }
 
@@ -31,7 +31,18 @@ fn signal_from_message(raw: &str) -> Option<Signal> {
             if channel_id.is_empty() { return None; }
             let user_id = post.as_ref().and_then(|p| p.get("user_id").and_then(Value::as_str))
                 .unwrap_or_default().to_owned();
-            Some(Signal::NewPost { channel_id, user_id })
+            // The posted event carries an optional JSON-encoded array of user IDs.
+            // Do not inspect message text to guess whether somebody is mentioned.
+            let mentions = v.pointer("/data/mentions")
+                .and_then(Value::as_str)
+                .filter(|raw| raw.len() <= 8192)
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .unwrap_or_default()
+                .into_iter().take(100).collect();
+            let direct = matches!(
+                v.pointer("/data/channel_type").and_then(Value::as_str), Some("D" | "G")
+            );
+            Some(Signal::NewPost { channel_id, user_id, mentions, direct })
         }
         "post_edited" | "post_deleted" | "reaction_added" |
         "reaction_removed" | "thread_updated" | "post_unread" => {
@@ -105,16 +116,33 @@ mod tests {
     #[test]
     fn processes_post_notifications() {
         let data = r#"{"event":"posted","broadcast":{"channel_id":"channelA"},"data":{}}"#;
-        assert_eq!(signal_from_message(data), Some(Signal::NewPost { channel_id: "channelA".into(), user_id: String::new() }));
+        assert_eq!(signal_from_message(data), Some(Signal::NewPost { channel_id: "channelA".into(), user_id: String::new(), mentions: vec![], direct: false }));
     }
     #[test]
     fn preserves_post_author() {
         let sample = r#"{"event":"posted","data":{"post":"{\"channel_id\":\"abc\",\"user_id\":\"u1\"}"}}"#;
         assert_eq!(
             signal_from_message(sample),
-            Some(Signal::NewPost { channel_id: "abc".into(), user_id: "u1".into() })
+            Some(Signal::NewPost { channel_id: "abc".into(), user_id: "u1".into(), mentions: vec![], direct: false })
         );
     }
+    #[test]
+    fn decodes_mention_ids_and_direct_channel_type() {
+        let sample = r#"{"event":"posted","broadcast":{"channel_id":"chan"},"data":{"post":"{\"user_id\":\"sender\"}","mentions":"[\"alice\",\"bob\"]","channel_type":"D"}}"#;
+        assert_eq!(signal_from_message(sample), Some(Signal::NewPost {
+            channel_id: "chan".into(), user_id: "sender".into(),
+            mentions: vec!["alice".into(), "bob".into()], direct: true
+        }));
+    }
+    #[test]
+    fn rejects_malformed_mention_payload_without_losing_post() {
+        let sample = r#"{"event":"posted","broadcast":{"channel_id":"chan"},"data":{"mentions":"not json"}}"#;
+        assert_eq!(signal_from_message(sample), Some(Signal::NewPost {
+            channel_id: "chan".into(), user_id: String::new(),
+            mentions: vec![], direct: false
+        }));
+    }
+
     #[test]
     fn rejects_invalid_json() {
         assert_eq!(signal_from_message("not a json object"), None);

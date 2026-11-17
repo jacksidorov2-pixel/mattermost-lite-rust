@@ -1,5 +1,5 @@
 use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread}, realtime::{self, Signal}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -7,6 +7,7 @@ pub enum Command {
     JumpToPost { channel_id: String, post_id: String },
     LoadOlder,
     SearchUsers(String),
+    SearchEmoji(String),
     OpenDirect(Vec<String>),
     ExploreChannels { team_id: String, search: String },
     JoinChannel(String),
@@ -50,13 +51,14 @@ pub enum Command {
 }
 
 pub enum Event {
-    Connected { username: String, user_id: String },
+    Connected { username: String, user_id: String, handle: String },
     Channels { channels: Vec<Channel>, users: HashMap<String, String> },
     Teams(Vec<Team>),
     SidebarCategories { team_id: String, categories: Vec<SidebarCategory> },
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
+    EmojiResults { query: String, results: Vec<CustomEmoji> },
     DirectOpened(Channel),
     Directory { team_id: String, channels: Vec<Channel> },
     ChannelJoined(String),
@@ -88,7 +90,7 @@ pub enum Event {
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
     Sent { in_thread: bool },
     Disconnected,
-    BackgroundPost(String),
+    BackgroundPost { channel_id: String, mentioned: bool, direct: bool },
     Error(String),
 }
 
@@ -176,7 +178,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 older_page = 0;
                 match Api::connect(&server, auth) {
                     Ok(mut connected) => {
-                        let _ = events.send(Event::Connected { username: connected.me.label(), user_id: connected.me.id.clone() });
+                        let _ = events.send(Event::Connected { username: connected.me.label(), user_id: connected.me.id.clone(), handle: connected.me.username.clone() });
                         match connected.channels() {
                             Ok(channels) => { let _ = events.send(Event::Channels { channels, users: connected.user_labels() }); }
                             Err(err) => { let _ = events.send(Event::Error(format!("Каналы: {err}"))); }
@@ -296,6 +298,14 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             }
                             Err(err) => { let _ = events.send(Event::Error(format!("История: {err}"))); }
                         }
+                    }
+                }
+            }
+            Ok(Command::SearchEmoji(query)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.search_emoji(&query) {
+                        Ok(results) => { let _ = events.send(Event::EmojiResults { query, results }); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Поиск эмодзи: {err}"))); }
                     }
                 }
             }
@@ -841,13 +851,18 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 Ok(Signal::ChangedChannel(ch)) => {
                     if ch == channel { refresh_posts = true; }
                 }
-                Ok(Signal::NewPost { channel_id, user_id }) => {
+                Ok(Signal::NewPost { channel_id, user_id, mentions, direct }) => {
                     if channel_id == channel {
                         refresh_posts = true;
                     } else {
                         refresh_sidebar = true;
-                        if api.as_ref().is_some_and(|current| current.me.id != user_id) {
-                            let _ = events.send(Event::BackgroundPost(channel_id));
+                        if let Some(current) = api.as_ref() {
+                            if current.me.id != user_id {
+                                let mentioned = mentions.iter().any(|id| id == &current.me.id);
+                                let _ = events.send(Event::BackgroundPost {
+                                    channel_id, mentioned, direct
+                                });
+                            }
                         }
                     }
                 }
