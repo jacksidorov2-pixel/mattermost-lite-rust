@@ -33,6 +33,7 @@ pub struct LiteApp {
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
     thread_id: String, thread_posts: Vec<Post>,
+    jump_target: Option<String>, jump_mode: bool,
     channel_filter: String, search_text: String,
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
     unread_only: bool, sections: [bool;3],
@@ -67,6 +68,7 @@ impl Default for LiteApp {
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![], thread_id: String::new(), thread_posts: vec![],
+            jump_target: None, jump_mode: false,
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
             unread_only: false, sections: [true, true, true],
@@ -88,6 +90,7 @@ enum Action {
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), ReactEmoji(String, String),
     Saved(String, bool), Pin(String, bool), Profile(String),
+    Jump(String, String),
 }
 
 fn initials(text: &str) -> String {
@@ -215,6 +218,22 @@ impl LiteApp {
                 Event::MentionsFound(users) => {
                     self.mention_users = users;
                 }
+                Event::Jumped { channel_id, post_id, posts, users } => {
+                    if self.channel_id != channel_id {
+                        if !self.channel_id.is_empty() && !self.draft.is_empty() {
+                            self.drafts.insert(self.channel_id.clone(), self.draft.clone());
+                        }
+                        self.channel_id = channel_id.clone();
+                        self.draft = self.drafts.get(&channel_id).cloned().unwrap_or_default();
+                    }
+                    self.posts = posts;
+                    self.users.extend(users);
+                    self.jump_target = Some(post_id);
+                    self.jump_mode = true;
+                    self.thread_id.clear();
+                    self.thread_posts.clear();
+                    self.search_open = false;
+                }
                 Event::PinnedPosts { channel_id, posts, users } => {
                     if channel_id == self.channel_id {
                         self.pinned_view = true;
@@ -318,6 +337,7 @@ impl LiteApp {
                 Event::Disconnected => {
                     self.connected = false; self.connecting = false;
                     self.channel_id.clear(); self.thread_id.clear();
+                    self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
@@ -377,6 +397,7 @@ impl LiteApp {
         self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
         self.search_open = false; self.saved_view = false; self.pinned_view = false;
         self.members_open = false; self.leave_confirm = false;
+        self.jump_target = None; self.jump_mode = false;
         self.draft = restore; self.thread_draft.clear();
         self.command(Command::SelectChannel(id));
     }
@@ -419,6 +440,9 @@ impl LiteApp {
             Action::CancelDelete => self.delete_id.clear(),
             Action::Channel(id) => self.open_channel(id),
             Action::Profile(id) => self.command(Command::LoadUserProfile(id)),
+            Action::Jump(channel_id, post_id) => {
+                self.command(Command::JumpToPost { channel_id, post_id });
+            },
             Action::Saved(id, enabled) => {
                 self.command(Command::ToggleSaved { post_id: id, enabled });
             }
@@ -731,11 +755,11 @@ impl LiteApp {
 
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
-        egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
             for post in posts.iter().filter(|p| p.delete_at == 0) {
                 let user = self.users.get(&post.user_id).map(String::as_str).unwrap_or("Участник");
                 let is_mine = post.user_id == self.my_id;
-                ui.horizontal(|ui| {
+                let row = ui.horizontal(|ui| {
                     if let Some(avatar) = self.avatars.get(&post.user_id) {
                         ui.image((avatar.id(), egui::vec2(31.0, 31.0)));
                     } else {
@@ -836,6 +860,10 @@ impl LiteApp {
                         }
                     });
                 });
+                if self.jump_target.as_deref() == Some(&post.id) {
+                    ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
+                    self.jump_target = None;
+                }
                 ui.add_space(8.0);
                 ui.separator();
             }
@@ -1020,8 +1048,8 @@ impl LiteApp {
                             let author = self.users.get(&p.user_id).map(String::as_str).unwrap_or("Участник");
                             ui.strong(format!("{} · {}", author, time_label(p.create_at)));
                             ui.label(p.message.chars().take(500).collect::<String>());
-                            if ui.small_button("Открыть канал").clicked() {
-                                action = Some(Action::Channel(p.channel_id.clone()));
+                            if ui.small_button("Перейти к сообщению").clicked() {
+                                action = Some(Action::Jump(p.channel_id.clone(), p.id.clone()));
                             }
                             ui.separator();
                         }
