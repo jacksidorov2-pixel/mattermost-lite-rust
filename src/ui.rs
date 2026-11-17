@@ -77,7 +77,8 @@ pub struct LiteApp {
     draft_store: DraftStore,
     draft_scope: String, draft_restoring: bool, draft_ready: bool,
     last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
-    draft_browser_open: bool,
+    draft_browser_open: bool, draft_delete_confirm: bool,
+    shortcuts_open: bool,
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
@@ -155,6 +156,7 @@ impl Default for LiteApp {
             draft_scope: String::new(), draft_restoring: false, draft_ready: false,
             last_draft_scan: Instant::now() - Duration::from_secs(5),
             last_draft_snapshot: HashMap::new(), draft_browser_open: false,
+            draft_delete_confirm: false, shortcuts_open: false,
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -1835,7 +1837,16 @@ impl LiteApp {
                     }
                     ui.separator();
                 }
-                ui.label(RichText::new("Черновики (в этом сеансе)").color(theme_color(self.dark, MUTED)).size(11.5));
+                let draft_count = self.drafts.values().filter(|text| !text.trim().is_empty()).count()
+                    + self.thread_drafts.values().filter(|text| !text.trim().is_empty()).count()
+                    + usize::from(!self.channel_id.is_empty() && !self.draft.trim().is_empty()
+                        && !self.drafts.contains_key(&self.channel_id))
+                    + usize::from(!self.thread_id.is_empty() && !self.thread_draft.trim().is_empty()
+                        && !self.thread_drafts.contains_key(&self.thread_draft_key()));
+                if ui.small_button(format!("Черновики · {draft_count}"))
+                    .on_hover_text("Открыть локальные защищённые черновики").clicked() {
+                    self.draft_browser_open = true;
+                }
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
@@ -2646,7 +2657,133 @@ impl LiteApp {
         }
     }
 
+    fn draft_browser(&mut self, ctx: &egui::Context) {
+        if !self.draft_browser_open { return; }
+        let mut open = true;
+        let entries = self.draft_snapshot();
+        let mut keys: Vec<_> = entries.keys().cloned().collect();
+        keys.sort();
+        let mut jump_channel = None;
+        let mut jump_thread = None;
+        let mut remove = None;
+        egui::Window::new("Черновики")
+            .open(&mut open).default_width(540.0).show(ctx, |ui| {
+                ui.label("Тексты сохраняются зашифрованно для текущего пользователя Windows.");
+                ui.small("Черновики не передаются на сервер до отправки сообщения.");
+                if !self.draft_ready {
+                    ui.colored_label(egui::Color32::YELLOW,
+                        "Защищённое хранилище недоступно — сохранение только в памяти.");
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    if keys.is_empty() {
+                        ui.weak("Черновиков пока нет");
+                    }
+                    for key in &keys {
+                        let Some(text) = entries.get(key) else { continue };
+                        let (label, channel_id, root_id) = if let Some(id) = key.strip_prefix("c:") {
+                            let label = self.channels.iter().find(|ch| ch.id == id)
+                                .map(|ch| ch.label(&self.users, &self.my_id))
+                                .unwrap_or_else(|| format!("Канал {id}"));
+                            (label, id.to_string(), None)
+                        } else if let Some(ids) = key.strip_prefix("t:") {
+                            let Some((channel_id, root_id)) = ids.split_once(':') else { continue };
+                            ("Обсуждение".into(), channel_id.to_owned(),
+                                Some(root_id.to_owned()))
+                        } else { continue };
+                        let snippet: String = text.chars().take(90).collect();
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                if ui.link(label).on_hover_text("Вернуться к черновику").clicked() {
+                                    if let Some(root) = root_id.clone() {
+                                        jump_thread = Some((channel_id.clone(), root));
+                                    } else {
+                                        jump_channel = Some(channel_id.clone());
+                                    }
+                                }
+                                ui.weak(snippet.replace('\n', " ").chars().take(90).collect::<String>());
+                            });
+                            if ui.small_button("×").on_hover_text("Удалить этот черновик").clicked() {
+                                remove = Some(key.clone());
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Удалить все сохранённые черновики").clicked() {
+                        self.draft_delete_confirm = true;
+                    }
+                    ui.weak(format!("Записей: {}", keys.len()));
+                });
+            });
+        self.draft_browser_open = open;
+        if let Some(id) = remove {
+            if let Some(channel) = id.strip_prefix("c:") {
+                self.drafts.remove(channel);
+                if channel == self.channel_id { self.draft.clear(); }
+            } else if let Some(root) = id.strip_prefix("t:") {
+                self.thread_drafts.remove(root);
+                if root == self.thread_draft_key() { self.thread_draft.clear(); }
+            }
+            self.persist_drafts(true);
+        }
+        if let Some(id) = jump_channel {
+            self.open_channel(id);
+            self.draft_browser_open = false;
+        }
+        if let Some((channel_id, root_id)) = jump_thread {
+            self.open_channel(channel_id);
+            self.switch_thread(root_id.clone());
+            self.command(Command::OpenThread(root_id));
+            self.draft_browser_open = false;
+        }
+        if self.draft_delete_confirm {
+            let mut confirm = true;
+            egui::Window::new("Удалить все черновики?")
+                .open(&mut confirm).collapsible(false).show(ctx, |ui| {
+                    ui.label("Все локально сохранённые тексты этой учётной записи будут удалены.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            self.clear_saved_drafts();
+                            self.draft_delete_confirm = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.draft_delete_confirm = false;
+                        }
+                    });
+                });
+            if !confirm { self.draft_delete_confirm = false; }
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.draft_browser(ctx);
+        if self.shortcuts_open {
+            let mut open = true;
+            egui::Window::new("Горячие клавиши")
+                .open(&mut open).default_width(390.0).show(ctx, |ui| {
+                    for (keys, action) in [
+                        ("Ctrl+K", "Поиск канала"),
+                        ("Ctrl+F", "Поиск сообщений"),
+                        ("Ctrl+Tab", "Следующий канал"),
+                        ("Ctrl+Shift+Tab", "Предыдущий канал"),
+                        ("Ctrl+J", "Открыть черновики"),
+                        ("Ctrl+Shift+D", "Новое личное сообщение"),
+                        ("Ctrl+Enter", "Отправить сообщение"),
+                        ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
+                        ("Ctrl+R", "Обновить сообщения"),
+                        ("F1", "Показать горячие клавиши"),
+                        ("Esc", "Закрыть текущую панель")
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.monospace(keys);
+                            ui.label(action);
+                        });
+                    }
+                });
+            self.shortcuts_open = open;
+        }
         if self.bookmarks_open {
             let mut open = true;
             egui::Window::new("Закладки канала")
@@ -3238,6 +3375,13 @@ impl LiteApp {
     }
 }
 
+impl Drop for LiteApp {
+    fn drop(&mut self) {
+        self.persist_drafts(true);
+        self.draft_store.flush();
+    }
+}
+
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
@@ -3262,7 +3406,7 @@ impl eframe::App for LiteApp {
             }
         }
         if self.connected {
-            let (channels, search, dm, reload, escape) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, next, prev, drafts, help) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -3270,8 +3414,16 @@ impl eframe::App for LiteApp {
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
                     ctrl && i.key_pressed(egui::Key::R),
                     i.key_pressed(egui::Key::Escape),
+                    ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab),
+                    ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab),
+                    ctrl && i.key_pressed(egui::Key::J),
+                    i.key_pressed(egui::Key::F1),
                 )
             });
+            if next { self.cycle_channel(false); }
+            if prev { self.cycle_channel(true); }
+            if drafts { self.draft_browser_open = true; }
+            if help { self.shortcuts_open = !self.shortcuts_open; }
             if channels {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("channel_filter")));
             }
