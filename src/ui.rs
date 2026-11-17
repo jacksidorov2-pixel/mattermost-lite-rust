@@ -760,7 +760,10 @@ impl LiteApp {
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
-                self.command(Command::UploadFile { channel_id: self.channel_id.clone(), path });
+                self.command(Command::UploadFile {
+                    channel_id: self.channel_id.clone(), path,
+                    root_id: if thread { Some(self.thread_id.clone()) } else { None }
+                });
                 self.notice = "Загрузка файла…".into();
             }
         }
@@ -882,6 +885,23 @@ impl LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if self.connected && !self.channel_id.is_empty() {
+            // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
+            let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
+                input.raw.dropped_files.iter()
+                    .filter_map(|file| file.path.clone()).take(10).collect()
+            });
+            if !dropped.is_empty() {
+                for path in dropped {
+                    self.command(Command::UploadFile {
+                        channel_id: self.channel_id.clone(),
+                        path,
+                        root_id: None,
+                    });
+                }
+                self.notice = "Загрузка вложений…".into();
+            }
+        }
         if self.connected {
             let (channels, search, dm, reload, escape) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;

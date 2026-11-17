@@ -21,7 +21,7 @@ pub enum Command {
     React { post_id: String, emoji: String },
     LoadAvatar(String),
     LoadThumbnail(String),
-    UploadFile { channel_id: String, path: PathBuf },
+    UploadFile { channel_id: String, path: PathBuf, root_id: Option<String> },
     FileName(String),
     DownloadFile { file_id: String, path: PathBuf },
     Disconnect,
@@ -401,9 +401,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
             }
 
-            Ok(Command::UploadFile { channel_id, path }) => {
+            Ok(Command::UploadFile { channel_id, path, root_id }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.upload_file(&channel_id, &path) {
+                    match api.upload_file(&channel_id, &path, root_id.as_deref()) {
                         Ok(()) => {
                             let _ = events.send(Event::OperationDone("Вложение отправлено".into()));
                             last_posts.clear();
