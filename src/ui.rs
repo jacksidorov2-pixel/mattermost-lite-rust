@@ -3,11 +3,16 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team}, worker::{Command, Event, Worker}};
 
-const BLUE: Color32 = Color32::from_rgb(28, 72, 130);
-const NAV: Color32 = Color32::from_rgb(31, 58, 96);
-const RAIL: Color32 = Color32::from_rgb(19, 43, 77);
-const ACTIVE: Color32 = Color32::from_rgb(50, 93, 143);
-const WHITE: Color32 = Color32::WHITE;
+// Palette derived from an end-user screenshot of the original dark desktop client.
+const TOP: Color32 = Color32::from_rgb(41, 62, 73);
+const BLUE: Color32 = Color32::from_rgb(26, 45, 57);
+const NAV: Color32 = Color32::from_rgb(31, 53, 65);
+const RAIL: Color32 = Color32::from_rgb(26, 47, 57);
+const ACTIVE: Color32 = Color32::from_rgb(174, 79, 39);
+const SURFACE: Color32 = Color32::from_rgb(28, 51, 63);
+const BORDER: Color32 = Color32::from_rgb(59, 82, 94);
+const MUTED: Color32 = Color32::from_rgb(144, 166, 175);
+const WHITE: Color32 = Color32::from_rgb(223, 232, 235);
 
 pub struct LiteApp {
     worker: Worker,
@@ -43,7 +48,7 @@ impl Default for LiteApp {
             draft: String::new(), thread_draft: String::new(),
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
-            notice: String::new(), dark: false,
+            notice: String::new(), dark: true,
         }
     }
 }
@@ -139,7 +144,7 @@ impl LiteApp {
                 }
                 Event::Viewed(id) => {
                     if let Some(m) = self.membership.get_mut(&id) {
-                        m.msg_count = 0; m.mention_count = 0;
+                        m.msg_count = self.channels.iter().find(|c| c.id == id).map(|c| c.total_msg_count).unwrap_or(m.msg_count); m.mention_count = 0;
                     }
                 }
                 Event::Sent { in_thread } => {
@@ -347,7 +352,7 @@ impl LiteApp {
                             let fav = self.favorites.contains(&ch.id);
                             if (kind == 0 && !fav) || (kind == 1 && (dm || fav)) || (kind == 2 && (!dm || fav)) { continue; }
                             let (unread, mention) = self.membership.get(&ch.id)
-                                .map(|m| (m.msg_count, m.mention_count)).unwrap_or((0, 0));
+                                .map(|m| ((ch.total_msg_count - m.msg_count).max(0), m.mention_count)).unwrap_or((0, 0));
                             if !is_visible(ch, &self.team_id, &filter, self.unread_only,
                                 unread > 0 || mention > 0, &self.users, &self.my_id) { continue; }
                             let mut title = ch.label(&self.users, &self.my_id);
@@ -593,7 +598,7 @@ mod tests {
     #[test]
     fn channel_team_filter() {
         let ch = Channel { id: "c".into(), name: "general".into(),
-            display_name: "General".into(), team_id: "a".into(),
+            display_name: "General".into(), team_id: "a".into(), total_msg_count: 0,
             header: String::new(), kind: "O".into() };
         assert!(!is_visible(&ch, "b", "", false, false, &HashMap::new(), "me"));
         assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));

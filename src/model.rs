@@ -54,6 +54,8 @@ pub struct Channel {
     #[serde(default)]
     pub team_id: String,
     #[serde(default)]
+    pub total_msg_count: i64,
+    #[serde(default)]
     pub header: String,
     #[serde(default, rename = "type")]
     pub kind: String,
