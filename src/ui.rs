@@ -631,7 +631,7 @@ impl LiteApp {
         let mut send = false;
         let mut attach = false;
         egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 ui.add_enabled(!pending, egui::TextEdit::multiline(draft)
