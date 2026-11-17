@@ -1190,7 +1190,7 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("⋮").color(MUTED).size(20.0));
                     ui.separator();
-                    ui.label(RichText::new("▤").color(MUTED).size(16.0));
+                    ui.label(RichText::new("MM").color(MUTED).size(12.0));
                     ui.menu_button(RichText::new(format!("{}  ▾", current_team)).color(WHITE), |ui| {
                         if ui.button("Все команды").clicked() {
                             switch_team = Some(String::new());
@@ -1206,7 +1206,7 @@ impl LiteApp {
                     ui.separator();
                     ui.label(RichText::new("Mattermost Lite").color(WHITE).size(12.0));
                     ui.add_space(7.0);
-                    ui.label(RichText::new("＋").color(MUTED).size(16.0));
+                    ui.add_space(5.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let symbol = match self.my_status.as_str() {
                             "online" => "🟢", "away" => "🟡", "dnd" => "🔴", _ => "⚪",
@@ -1227,7 +1227,7 @@ impl LiteApp {
                                 }
                             }
                             ui.separator();
-                            if ui.button("✎ Установить пользовательский статус").clicked() {
+                            if ui.button("Установить пользовательский статус").clicked() {
                                 self.custom_open = true;
                                 ui.close_menu();
                             }
@@ -1248,11 +1248,11 @@ impl LiteApp {
                 }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    if ui.small_button("▦  Channels").clicked() {
+                    if ui.small_button("Каналы").clicked() {
                         self.search_open = false;
                     }
                     ui.add_space(8.0);
-                    if ui.small_button("⊕").on_hover_text("Каталог публичных каналов").clicked() {
+                    if native_icons::button(ui, UiIcon::Add).on_hover_text("Каталог публичных каналов").clicked() {
                         let team_id = if self.team_id.is_empty() {
                             self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
                         } else { self.team_id.clone() };
@@ -1262,7 +1262,7 @@ impl LiteApp {
                             self.command(Command::ExploreChannels { team_id, search: String::new() });
                         }
                     }
-                    if ui.small_button("↻").on_hover_text("Обновить список каналов").clicked() {
+                    if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить список каналов").clicked() {
                         self.command(Command::RefreshChannels);
                     }
                     ui.add_space(8.0);
@@ -1272,24 +1272,24 @@ impl LiteApp {
                             .id(egui::Id::new("global_search"))
                             .hint_text("Найти сообщение или канал…"));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if ui.small_button("⌕").on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
-                    if ui.small_button("⚙").on_hover_text("Фильтры поиска").clicked() {
+                    if native_icons::button(ui, UiIcon::Search).on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
+                    if native_icons::button(ui, UiIcon::Settings).on_hover_text("Фильтры поиска").clicked() {
                         self.search_filters_open = !self.search_filters_open;
                     }
                     if ui.small_button("@").on_hover_text("Поиск упоминаний").clicked() {
                         self.search_text = "@" .to_owned() + &self.me;
                         self.search();
                     }
-                    if ui.small_button(if self.dark { "☼" } else { "◐" }).on_hover_text("Переключить тему").clicked() {
+                    if ui.small_button(if self.dark { "Светлая" } else { "Тёмная" }).on_hover_text("Переключить тему").clicked() {
                         self.dark = !self.dark;
                     }
-                    if ui.small_button("😀")
+                    if native_icons::button(ui, UiIcon::Emoji)
                         .on_hover_text("Каталог и загрузка эмодзи").clicked() {
                         self.custom_gallery_open = true;
                         self.custom_emoji_page = 0;
                         self.command(Command::LoadCustomEmojis(0));
                     }
-                    if ui.small_button(if self.notifications_enabled { "🔔" } else { "🔕" })
+                    if native_icons::button(ui, if self.notifications_enabled { UiIcon::Bell } else { UiIcon::Muted })
                         .on_hover_text("Уведомления Windows (без содержания сообщений)").clicked() {
                         self.notifications_enabled = !self.notifications_enabled;
                     }
@@ -1352,7 +1352,7 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}  ▾", team_name)).strong().color(WHITE).size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("＋").on_hover_text("Открыть каталог каналов").clicked() {
+                        if native_icons::button(ui, UiIcon::Add).on_hover_text("Открыть каталог каналов").clicked() {
                             let team_id = if self.team_id.is_empty() {
                                 self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
                             } else { self.team_id.clone() };
@@ -1367,10 +1367,10 @@ impl LiteApp {
                 ui.add_space(6.0);
                 ui.add(egui::TextEdit::singleline(&mut self.channel_filter)
                     .id(egui::Id::new("channel_filter"))
-                    .hint_text("⌕ Найти канал").desired_width(f32::INFINITY));
+                    .hint_text("Найти канал").desired_width(f32::INFINITY));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.unread_only, RichText::new("▣ Обсуждения").strong())
+                    if ui.selectable_label(self.unread_only, RichText::new("Непрочитанные").strong())
                         .on_hover_text("Показать только непрочитанные").clicked() {
                         self.unread_only = !self.unread_only;
                     }
@@ -1380,7 +1380,7 @@ impl LiteApp {
                     }
                 });
                 ui.add_space(5.0);
-                if ui.small_button("↳ Отслеживаемые обсуждения").clicked() {
+                if ui.small_button("Отслеживаемые треды").clicked() {
                     let team_id = if self.team_id.is_empty() {
                         self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
                     } else { self.team_id.clone() };
@@ -1391,10 +1391,10 @@ impl LiteApp {
                     } else { self.notice = "Сначала выбери команду".into(); }
                 }
                 ui.horizontal(|ui| {
-                    if ui.small_button("＋ Новый диалог").clicked() {
+                    if ui.small_button("+ Новый диалог").clicked() {
                         self.new_dm = !self.new_dm;
                     }
-                    if ui.small_button("▣ Сохранённые").clicked() {
+                    if ui.small_button("Сохранённые").clicked() {
                         self.saved_view = true;
                         self.search_open = true;
                         self.search_loading = true;
@@ -1430,7 +1430,7 @@ impl LiteApp {
                     }
                     ui.separator();
                 }
-                ui.label(RichText::new("▸  Черновики (в этом сеансе)").color(MUTED).size(11.5));
+                ui.label(RichText::new("Черновики (в этом сеансе)").color(MUTED).size(11.5));
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
@@ -1642,7 +1642,7 @@ impl LiteApp {
                             if let Some(texture) = self.previews.get(id) {
                                 ui.image((texture.id(), texture.size_vec2()));
                             }
-                            if ui.small_button("📎 Скачать вложение").on_hover_text(id).clicked() {
+                            if ui.small_button("Скачать вложение").on_hover_text(id).clicked() {
                                 action = Some(Action::File(id.clone()));
                             }
                         }
@@ -1668,14 +1668,14 @@ impl LiteApp {
                         }
                         ui.horizontal(|ui| {
                             if post.is_pinned {
-                                ui.label(RichText::new("📌 Закреплено").color(MUTED).size(11.0));
+                                ui.label(RichText::new("Закреплено").color(MUTED).size(11.0));
                             }
-                            if !thread && ui.small_button("↳ Ответить").clicked() {
+                            if !thread && ui.small_button("Ответить").clicked() {
                                 action = Some(Action::Thread(if post.root_id.is_empty() {
                                     post.id.clone()
                                 } else { post.root_id.clone() }));
                             }
-                            ui.menu_button("☺", |ui| {
+                            ui.menu_button("Реакции", |ui| {
                                 for (symbol, id) in [
                                     ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
                                     ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
@@ -1702,7 +1702,7 @@ impl LiteApp {
                                     ui.close_menu();
                                 }
                             });
-                            ui.menu_button("⋯", |ui| {
+                            ui.menu_button("...", |ui| {
                                 let currently_saved = self.saved_ids.contains(&post.id);
                                 if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
                                     action = Some(Action::Saved(post.id.clone(), !currently_saved));
@@ -1793,18 +1793,18 @@ impl LiteApp {
                         ("I", "Вставить курсив", "*курсив*"),
                         ("S", "Вставить зачёркнутый текст", "~~текст~~"),
                         ("{}", "Вставить код", "`код`"),
-                        ("≡", "Вставить список", "\n- пункт списка"),
-                        ("❞", "Вставить цитату", "\n> цитата"),
-                        ("🔗", "Вставить ссылку", "[ссылка](https://)"),
+                        ("List", "Вставить список", "\n- пункт списка"),
+                        ("Quote", "Вставить цитату", "\n> цитата"),
+                        ("Link", "Вставить ссылку", "[ссылка](https://)"),
                     ] {
                         if ui.small_button(label).on_hover_text(tooltip).clicked() {
                             insert = Some(snippet);
                         }
                     }
-                    if ui.small_button("📎").on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!pending && !draft.trim().is_empty(),
-                            egui::Button::new("➤").fill(ACTIVE))
+                            egui::Button::new("Отправить").fill(ACTIVE))
                             .on_hover_text("Отправить").clicked() { send = true; }
                     });
                 });
@@ -1906,16 +1906,16 @@ impl LiteApp {
                         .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
                     ui.label(RichText::new(&title).size(15.0).strong().color(WHITE));
                     ui.add_space(10.0);
-                    if ui.small_button("♧").on_hover_text("Участники канала").clicked() {
+                    if native_icons::button(ui, UiIcon::Users).on_hover_text("Участники канала").clicked() {
                         open_members = true;
                     }
-                    if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
+                    if native_icons::button(ui, UiIcon::Pin).on_hover_text("Закреплённые сообщения").clicked() {
                         open_pinned = true;
                     }
-                    if ui.small_button("🔖").on_hover_text("Закладки канала").clicked() {
+                    if native_icons::button(ui, UiIcon::Bookmark).on_hover_text("Закладки канала").clicked() {
                         open_bookmarks = true;
                     }
-                    ui.menu_button("⋯", |ui| {
+                    ui.menu_button("...", |ui| {
                         if ui.button("Настройки канала…").clicked() {
                             open_settings = true;
                             ui.close_menu();
@@ -1925,12 +1925,12 @@ impl LiteApp {
                             ui.close_menu();
                         }
                     });
-                    if ui.small_button("⌕").on_hover_text("Поиск по этому каналу").clicked() {
+                    if native_icons::button(ui, UiIcon::Search).on_hover_text("Поиск по этому каналу").clicked() {
                         self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
                         self.search();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("↻").on_hover_text("Обновить переписку").clicked() {
+                        if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить переписку").clicked() {
                             self.command(Command::SelectChannel(self.channel_id.clone()));
                         }
                     });
@@ -2235,7 +2235,7 @@ impl LiteApp {
                                     ui.label(label);
                                 }
                                 if bookmark.kind == "link"
-                                    && ui.small_button("✎").on_hover_text("Изменить").clicked() {
+                                    && ui.small_button("Ред.").on_hover_text("Изменить").clicked() {
                                     edit = Some(bookmark.clone());
                                 }
                                 if bookmark.kind != "board"
@@ -2738,7 +2738,7 @@ impl LiteApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("User ID:").color(MUTED));
                         ui.monospace(&user.id);
-                        if ui.small_button("⧉ Скопировать ID").clicked() {
+                        if ui.small_button("Скопировать ID").clicked() {
                             ui.ctx().copy_text(user.id.clone());
                         }
                     });
