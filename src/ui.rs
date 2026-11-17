@@ -29,7 +29,8 @@ pub struct LiteApp {
     channel_filter: String, search_text: String,
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
     unread_only: bool, sections: [bool;3],
-    draft: String, thread_draft: String, sending: bool, sending_thread: bool,
+    draft: String, thread_draft: String, drafts: HashMap<String, String>,
+    sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -54,7 +55,7 @@ impl Default for LiteApp {
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
             unread_only: false, sections: [true, true, true],
-            draft: String::new(), thread_draft: String::new(),
+            draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -240,7 +241,11 @@ impl LiteApp {
                 }
                 Event::Sent { in_thread } => {
                     if in_thread { self.thread_draft.clear(); self.sending_thread = false; }
-                    else { self.draft.clear(); self.sending = false; }
+                    else {
+                        self.draft.clear();
+                        self.drafts.remove(&self.channel_id);
+                        self.sending = false;
+                    }
                     self.notice.clear();
                 }
                 Event::OperationDone(message) => {
@@ -251,7 +256,7 @@ impl LiteApp {
                     self.channel_id.clear(); self.thread_id.clear();
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
-                    self.favorites.clear(); self.saved_ids.clear();
+                    self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
                     self.search_posts.clear(); self.search_open = false; self.saved_view = false;
                     self.avatars.clear(); self.previews.clear();
@@ -294,10 +299,15 @@ impl LiteApp {
     }
 
     fn open_channel(&mut self, id: String) {
+        if !self.channel_id.is_empty() {
+            if self.draft.trim().is_empty() { self.drafts.remove(&self.channel_id); }
+            else { self.drafts.insert(self.channel_id.clone(), self.draft.clone()); }
+        }
+        let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
         self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
         self.search_open = false; self.saved_view = false;
-        self.draft.clear(); self.thread_draft.clear();
+        self.draft = restore; self.thread_draft.clear();
         self.command(Command::SelectChannel(id));
     }
 
@@ -784,9 +794,10 @@ impl LiteApp {
                     });
                 });
                 if favorite {
-                    if !self.favorites.insert(self.channel_id.clone()) {
-                        self.favorites.remove(&self.channel_id);
-                    }
+                    let enabled = !self.favorites.contains(&self.channel_id);
+                    self.command(Command::ToggleFavorite {
+                        channel_id: self.channel_id.clone(), enabled
+                    });
                 }
                 if !header.is_empty() { ui.label(RichText::new(header).color(MUTED).size(11.0)); }
                 ui.add_space(5.0);

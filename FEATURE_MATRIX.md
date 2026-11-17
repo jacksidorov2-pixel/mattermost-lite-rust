@@ -6,8 +6,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Implemented |
 | Multiple teams and team rail | Implemented; team list via API |
-| Sidebar: channels, DMs, favorites, unread filter | Implemented (favorites are session-local) |
-| Chat posts and compose | Implemented |
+| Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites now server preferences |
+| Chat posts and compose | Implemented; session-local per-channel drafts, bounded history paging |
 | Thread replies in right panel | Implemented |
 | Search across channels | Implemented through REST API |
 | Edit / delete own messages | Implemented; server permissions apply |
@@ -15,13 +15,15 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Limited Markdown display | Basic headings, bullets, quotes, code fences; rich formatting incomplete |
 | Unread counts | API-based where supported; periodically refreshed |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
-| Channel discovery, group DMs, mentions autocomplete | Planned |
+| Search people / 1:1 & group DMs | Implemented; server API | 
+| Channel discovery / mentions autocomplete | Planned |
 | File upload/download | Implemented via native OS dialogs, streaming HTTP | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
-| Search highlighting, message navigation/permalink | Planned |
+| Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
+| Search highlighting and precise jump to post | Planned |
 | Desktop notifications, sounds, tray icon | Planned |
 | Encrypted local account storage, keychain, auto-login | Planned; currently no credential persistence |
-| SSO/Keycloak/SAML, system-browser flows | Planned, requires server configuration and security review |
+| SSO/Keycloak/SAML | Explicitly out of scope by user request |
 | Calls, screen sharing, Boards, Playbooks | Not yet supported, would require dedicated native integrations |
 | Enterprise and plugin-specific features | Not supported |
 
