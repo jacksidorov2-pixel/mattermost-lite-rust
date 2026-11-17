@@ -106,9 +106,121 @@ pub fn button(ui: &mut egui::Ui, icon: Icon) -> Response {
     response
 }
 
+/// Small colored vector replacements for the most common Mattermost reactions.
+/// These remain colored even if egui cannot rasterize the Windows COLR emoji font.
+pub fn has_colored_reaction(name: &str) -> bool {
+    matches!(name,
+        "thumbsup" | "+1" | "thumbsdown" | "-1" | "white_check_mark" |
+        "heart" | "tada" | "eyes" | "smile" | "grinning" | "joy" |
+        "rocket" | "fire" | "100")
+}
+
+pub fn paint_colored_reaction(painter: &egui::Painter, name: &str, c: Pos2) -> bool {
+    if !has_colored_reaction(name) { return false; }
+    let pt = |x: f32, y: f32| p(c, x, y);
+    let yellow = egui::Color32::from_rgb(249, 196, 66);
+    let red = egui::Color32::from_rgb(229, 74, 84);
+    let green = egui::Color32::from_rgb(53, 177, 88);
+    let blue = egui::Color32::from_rgb(55, 116, 194);
+    let none = Stroke::NONE;
+    match name {
+        "thumbsup" | "+1" | "thumbsdown" | "-1" => {
+            let invert = if matches!(name, "thumbsdown" | "-1") { -1.0 } else { 1.0 };
+            let y = |n: f32| -n * invert;
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-4., y(-5.)), pt(2., y(-5.)), pt(5., y(-2.)),
+                pt(4., y(5.)), pt(-4., y(5.))
+            ], yellow, none));
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-4., y(-4.)), pt(-1., y(-7.5)), pt(1.5, y(-8.)),
+                pt(2.5, y(-4.)), pt(-1., y(1.))
+            ], yellow, none));
+            painter.rect_filled(egui::Rect::from_min_max(
+                pt(-8., y(-4.5).min(y(4.5))), pt(-4.5, y(-4.5).max(y(4.5)))
+            ), 1.0, blue);
+        }
+        "white_check_mark" => {
+            painter.rect_filled(egui::Rect::from_center_size(c, Vec2::splat(16.0)), 3.0, green);
+            painter.line_segment([pt(-5., 0.), pt(-1.5, 4.)],
+                Stroke::new(2.0, egui::Color32::WHITE));
+            painter.line_segment([pt(-1.5, 4.), pt(6., -5.)],
+                Stroke::new(2.0, egui::Color32::WHITE));
+        }
+        "heart" => {
+            painter.circle_filled(pt(-3.5, -2.), 4.4, red);
+            painter.circle_filled(pt(3.5, -2.), 4.4, red);
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-8., 0.), pt(8., 0.), pt(0., 8.)
+            ], red, none));
+        }
+        "eyes" => {
+            for x in [-4.3, 4.3] {
+                painter.circle_filled(pt(x, 0.), 5.1, egui::Color32::WHITE);
+                painter.circle_stroke(pt(x, 0.), 5.1,
+                    Stroke::new(0.8, egui::Color32::from_rgb(80, 105, 120)));
+                painter.circle_filled(pt(x + 1., 0.), 2.3, blue);
+                painter.circle_filled(pt(x + 1.5, -1.), 0.8, egui::Color32::WHITE);
+            }
+        }
+        "tada" => {
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-7., 7.), pt(-3., -5.), pt(6., 3.)
+            ], yellow, none));
+            for (x,y,color) in [
+                (-5.,-7.,red), (4.,-6.,blue), (8.,-3.,green),
+                (0.,-9.,green), (7.,6.,red)
+            ] { painter.circle_filled(pt(x,y), 1.35, color); }
+        }
+        "rocket" => {
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-6.,4.),pt(-2.,-5.),pt(5.,-9.),pt(7.,-3.),pt(2.,5.)
+            ], egui::Color32::from_rgb(214,224,236), none));
+            painter.circle_filled(pt(2.,-2.),2.4,blue);
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-6.,4.),pt(-8.,9.),pt(-1.,6.)
+            ], yellow, none));
+        }
+        "fire" => {
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(0.,-9.),pt(4.,-3.),pt(6.,1.),pt(3.,8.),
+                pt(-3.,8.),pt(-6.,2.),pt(-3.,-3.)
+            ], red, none));
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(0.,-3.),pt(2.,3.),pt(1.,8.),pt(-2.,7.),pt(-3.,4.)
+            ], yellow, none));
+        }
+        "smile" | "grinning" | "joy" => {
+            painter.circle_filled(c, 8.4, yellow);
+            for x in [-3.1,3.1] { painter.circle_filled(pt(x,-2.), 1.1,
+                egui::Color32::from_rgb(61,56,41)); }
+            painter.line_segment([pt(-4.,2.),pt(0.,5.)],
+                Stroke::new(1.6, egui::Color32::from_rgb(61,56,41)));
+            painter.line_segment([pt(0.,5.),pt(4.,2.)],
+                Stroke::new(1.6, egui::Color32::from_rgb(61,56,41)));
+            if name == "joy" {
+                painter.circle_filled(pt(7., 3.5), 2.1, blue);
+            }
+        }
+        "100" => {
+            painter.text(c, egui::Align2::CENTER_CENTER, "100",
+                egui::FontId::proportional(11.0), red);
+        }
+        _ => return false
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::Icon;
+    #[test]
+    fn common_reactions_have_colored_vector_fallback() {
+        assert!(super::has_colored_reaction("thumbsup"));
+        assert!(super::has_colored_reaction("white_check_mark"));
+        assert!(super::has_colored_reaction("heart"));
+        assert!(!super::has_colored_reaction("nonexistent_emoji"));
+    }
+
     #[test]
     fn native_icon_variants_are_font_independent() {
         assert_ne!(Icon::Settings, Icon::Search);

@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -83,6 +83,8 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
+    user_statuses: HashMap<String, String>,
+    last_presence_refresh: Instant,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
     emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
@@ -152,6 +154,8 @@ impl Default for LiteApp {
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
+            user_statuses: HashMap::new(),
+            last_presence_refresh: Instant::now() - Duration::from_secs(120),
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
             emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
@@ -492,6 +496,153 @@ fn branding_hero(ui: &mut egui::Ui, robot: Option<&egui::TextureHandle>) {
     });
 }
 
+/// Mattermost reactions arrive as an unsorted list. Aggregate and sort once
+/// before painting so hash-map iteration cannot reshuffle icons each redraw.
+fn grouped_reactions(reactions: &[PostReaction], my_id: &str) -> Vec<(String, usize, bool)> {
+    let mut counts = std::collections::BTreeMap::<String, (usize, bool)>::new();
+    for reaction in reactions {
+        let entry = counts.entry(reaction.emoji_name.clone()).or_default();
+        entry.0 += 1;
+        entry.1 |= reaction.user_id == my_id;
+    }
+    counts.into_iter().map(|(name, (count, mine))| (name, count, mine)).collect()
+}
+
+/// Each reaction is one fixed-size hit target. GIF texture changes never alter
+/// its layout, so 2+ reactions cannot jump or wrap in a different order.
+fn paint_reaction_chip(
+    ui: &mut egui::Ui, emoji: &str, count: usize, mine: bool,
+    texture: Option<egui::TextureId>, dark: bool
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(69.0, 27.0), egui::Sense::click());
+    let bg = if mine {
+        if dark { Color32::from_rgb(61, 96, 116) } else { Color32::from_rgb(219, 237, 251) }
+    } else if dark {
+        Color32::from_rgb(47, 72, 85)
+    } else {
+        Color32::from_rgb(236, 242, 246)
+    };
+    let fg = if dark { WHITE } else { Color32::from_rgb(30, 53, 68) };
+    let painter = ui.painter();
+    painter.rect_filled(rect.shrink(1.0), 6.0, bg);
+    if let Some(id) = texture {
+        let image = egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(8.0, 5.0), egui::vec2(18.0, 18.0));
+        painter.image(id, image,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE);
+    } else if native_icons::paint_colored_reaction(painter, emoji,
+        rect.left_center() + egui::vec2(18.0, 0.0)) {
+        // Colored vector emoji fits the same fixed-size chip as a PNG/GIF.
+    } else {
+        let text = readable_reaction(emoji, ui.ctx());
+        let label = if text.chars().count() > 5 {
+            format!(":{}:", emoji.chars().take(2).collect::<String>())
+        } else { text };
+        painter.text(rect.left_center() + egui::vec2(9.0, 0.0),
+            egui::Align2::LEFT_CENTER, label,
+            egui::FontId::proportional(14.0), fg);
+    }
+    painter.text(rect.right_center() - egui::vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER, count.to_string(),
+        egui::FontId::proportional(12.0), fg);
+    response.on_hover_text(format!(":{emoji}: — {count}"))
+}
+
+/// Map every element of the dark palette into an independent, readable
+/// light palette. Merely toggling egui Visuals is insufficient because the
+/// Mattermost clone uses explicit panel/background/text colors.
+fn theme_color(dark: bool, color: Color32) -> Color32 {
+    if dark { return color; }
+    if color == TOP { Color32::from_rgb(237, 243, 247) }
+    else if color == BLUE { Color32::from_rgb(245, 249, 251) }
+    else if color == NAV { Color32::from_rgb(246, 249, 252) }
+    else if color == RAIL { Color32::from_rgb(228, 237, 243) }
+    else if color == ACTIVE { Color32::from_rgb(203, 227, 246) }
+    else if color == SURFACE { Color32::from_rgb(255, 255, 255) }
+    else if color == BORDER { Color32::from_rgb(209, 219, 226) }
+    else if color == MUTED { Color32::from_rgb(98, 117, 128) }
+    else if color == WHITE { Color32::from_rgb(33, 52, 65) }
+    else { color }
+}
+
+fn reply_count_label(count: i64) -> String {
+    let n = count.max(0);
+    let mod10 = n % 10;
+    let mod100 = n % 100;
+    let suffix = if (11..=14).contains(&mod100) { "ответов" }
+        else if mod10 == 1 { "ответ" }
+        else if (2..=4).contains(&mod10) { "ответа" }
+        else { "ответов" };
+    format!("{n} {suffix}")
+}
+
+fn direct_peer_id<'a>(channel: &'a Channel, my_id: &str) -> Option<&'a str> {
+    if channel.kind != "D" { return None; }
+    channel.name.split("__").find(|id| !id.is_empty() && *id != my_id)
+}
+
+fn direct_peer_ids(channels: &[Channel], my_id: &str, cap: usize) -> Vec<String> {
+    let mut ids: Vec<String> = channels.iter().filter_map(|ch|
+        direct_peer_id(ch, my_id).map(str::to_owned)).collect();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(cap);
+    ids
+}
+
+fn presence_color(status: &str) -> Color32 {
+    match status {
+        "online" => Color32::from_rgb(49, 178, 105),
+        "away" => Color32::from_rgb(228, 182, 57),
+        "dnd" => Color32::from_rgb(226, 83, 82),
+        _ => Color32::from_rgb(137, 155, 163),
+    }
+}
+
+/// Render identities without Unicode symbols or extra images. DM photos reuse
+/// the existing 48-user avatar cache and show server-backed presence.
+fn paint_sidebar_identity(
+    ui: &mut egui::Ui, ch: &Channel, my_id: &str,
+    avatars: &HashMap<String, egui::TextureHandle>,
+    statuses: &HashMap<String, String>, dark: bool
+) {
+    let (rect, _response) = ui.allocate_exact_size(
+        egui::vec2(21.0, 21.0), egui::Sense::hover());
+    let p = ui.painter();
+    let foreground = if dark { WHITE } else { Color32::from_rgb(35, 55, 68) };
+    if let Some(peer) = direct_peer_id(ch, my_id) {
+        let avatar_rect = egui::Rect::from_min_size(rect.min + egui::vec2(1.0, 1.0),
+            egui::vec2(17.0, 17.0));
+        if let Some(texture) = avatars.get(peer) {
+            p.image(texture.id(), avatar_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE);
+        } else {
+            let hash = peer.bytes().fold(0usize, |v, x| v.wrapping_add(x as usize));
+            let palette = [
+                Color32::from_rgb(83, 131, 168),
+                Color32::from_rgb(136, 104, 158),
+                Color32::from_rgb(91, 154, 118)
+            ];
+            p.circle_filled(avatar_rect.center(), 8.2, palette[hash % palette.len()]);
+            p.text(avatar_rect.center(), egui::Align2::CENTER_CENTER,
+                peer.chars().next().unwrap_or('U').to_ascii_uppercase().to_string(),
+                egui::FontId::proportional(9.0), Color32::WHITE);
+        }
+        let status = statuses.get(peer).map(String::as_str).unwrap_or("offline");
+        p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 4.0,
+            if dark { NAV } else { Color32::WHITE });
+        p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 2.8,
+            presence_color(status));
+    } else {
+        let marker = match ch.kind.as_str() { "P" => "L", "G" => "G", _ => "#" };
+        p.text(rect.center(), egui::Align2::CENTER_CENTER,
+            marker, egui::FontId::proportional(15.0), foreground);
+    }
+}
+
 fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
     let colors = [
         Color32::from_rgb(99, 125, 151), Color32::from_rgb(133, 99, 155),
@@ -515,7 +666,11 @@ impl LiteApp {
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
                 }
-                Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
+                Event::Channels { channels, users } => {
+                    self.channels = channels;
+                    self.users.extend(users);
+                    self.refresh_dm_identities(true);
+                }
                 Event::BackgroundPost { channel_id, mentioned, direct } => {
                     let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
@@ -824,6 +979,8 @@ impl LiteApp {
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
+                        // Honor the 75-second presence rate limit during busy chats.
+                        self.refresh_dm_identities(false);
                     }
                     self.users.extend(users);
                 }
@@ -840,6 +997,14 @@ impl LiteApp {
                     self.search_posts = posts;
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
+                }
+                Event::UserStatuses(statuses) => {
+                    for status in statuses {
+                        if self.user_statuses.len() < 64
+                            || self.user_statuses.contains_key(&status.user_id) {
+                            self.user_statuses.insert(status.user_id, status.status);
+                        }
+                    }
                 }
                 Event::AvatarBytes { user_id, bytes } => {
                     if self.avatars.len() < 50 {
@@ -885,6 +1050,8 @@ impl LiteApp {
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
+                    self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
@@ -920,6 +1087,29 @@ impl LiteApp {
                     self.sending = false; self.sending_thread = false; self.search_loading = false;
                 }
             }
+        }
+    }
+
+    fn refresh_dm_identities(&mut self, force: bool) {
+        if !self.connected { return; }
+        if !force && self.last_presence_refresh.elapsed() < Duration::from_secs(75) {
+            return;
+        }
+        self.last_presence_refresh = Instant::now();
+        let mut ids = direct_peer_ids(&self.channels, &self.my_id, 30);
+        for post in self.posts.iter().rev().take(14)
+            .chain(self.thread_posts.iter().rev().take(6)) {
+            if !post.user_id.is_empty() { ids.push(post.user_id.clone()); }
+        }
+        ids.sort(); ids.dedup(); ids.truncate(48);
+        for id in &ids {
+            if self.avatar_requests.len() < 48 &&
+                self.avatar_requests.insert(id.clone()) {
+                self.command(Command::LoadAvatar(id.clone()));
+            }
+        }
+        if !ids.is_empty() {
+            self.command(Command::LoadStatuses(ids));
         }
     }
 
@@ -1218,17 +1408,17 @@ impl LiteApp {
 
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("app_header")
-            .frame(egui::Frame::default().fill(TOP).inner_margin(egui::Margin::symmetric(8, 5)))
+            .frame(egui::Frame::default().fill(theme_color(self.dark, TOP)).inner_margin(egui::Margin::symmetric(8, 5)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.visuals_mut().override_text_color = Some(theme_color(self.dark, WHITE));
                 let current_team = self.teams.iter().find(|t| t.id == self.team_id)
                     .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".to_owned());
                 let mut switch_team = None;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("⋮").color(MUTED).size(20.0));
+                    ui.label(RichText::new("⋮").color(theme_color(self.dark, MUTED)).size(20.0));
                     ui.separator();
-                    ui.label(RichText::new("MM").color(MUTED).size(12.0));
-                    ui.menu_button(RichText::new(format!("{}  ▾", current_team)).color(WHITE), |ui| {
+                    ui.label(RichText::new("MM").color(theme_color(self.dark, MUTED)).size(12.0));
+                    ui.menu_button(RichText::new(format!("{}  ▾", current_team)).color(theme_color(self.dark, WHITE)), |ui| {
                         if ui.button("Все команды").clicked() {
                             switch_team = Some(String::new());
                             ui.close_menu();
@@ -1241,7 +1431,7 @@ impl LiteApp {
                         }
                     });
                     ui.separator();
-                    ui.label(RichText::new("Mattermost Lite").color(WHITE).size(12.0));
+                    ui.label(RichText::new("Mattermost Lite").color(theme_color(self.dark, WHITE)).size(12.0));
                     ui.add_space(7.0);
                     ui.add_space(5.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1355,7 +1545,7 @@ impl LiteApp {
             });
         if self.search_filters_open {
             egui::TopBottomPanel::top("search_facets")
-                .frame(egui::Frame::default().fill(TOP).inner_margin(egui::Margin::symmetric(10, 4)))
+                .frame(egui::Frame::default().fill(theme_color(self.dark, TOP)).inner_margin(egui::Margin::symmetric(10, 4)))
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.search_only_me, "От меня");
@@ -1374,21 +1564,21 @@ impl LiteApp {
 
     fn teams_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("team_rail").resizable(false).exact_width(66.0)
-            .frame(egui::Frame::default().fill(RAIL).inner_margin(egui::Margin::symmetric(6, 10)))
+            .frame(egui::Frame::default().fill(theme_color(self.dark, RAIL)).inner_margin(egui::Margin::symmetric(6, 10)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.visuals_mut().override_text_color = Some(theme_color(self.dark, WHITE));
                 ui.vertical_centered(|ui| {
                     ui.small("КОМ.");
                     ui.add_space(12.0);
                     if ui.add_sized([46.0, 42.0], egui::Button::new("◎")
-                        .fill(if self.team_id.is_empty() { ACTIVE } else { RAIL }))
+                        .fill(if self.team_id.is_empty() { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, RAIL) }))
                         .on_hover_text("Все команды").clicked() { self.team_id.clear(); }
                     ui.add_space(8.0);
                     for team in &self.teams {
                         let short = initials(team.label());
-                        let fill = if team.id == self.team_id { ACTIVE } else { RAIL };
+                        let fill = if team.id == self.team_id { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, RAIL) };
                         if ui.add_sized([46.0, 45.0],
-                            egui::Button::new(RichText::new(if short.is_empty() { "?" } else { &short }).strong().color(WHITE))
+                            egui::Button::new(RichText::new(if short.is_empty() { "?" } else { &short }).strong().color(theme_color(self.dark, WHITE)))
                                 .fill(fill))
                             .on_hover_text(team.label()).clicked() {
                             self.team_id = team.id.clone();
@@ -1402,13 +1592,13 @@ impl LiteApp {
     fn sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("channel_sidebar")
             .resizable(true).default_width(218.0).min_width(175.0).max_width(350.0)
-            .frame(egui::Frame::default().fill(NAV).inner_margin(egui::Margin::symmetric(8, 8)))
+            .frame(egui::Frame::default().fill(theme_color(self.dark, NAV)).inner_margin(egui::Margin::symmetric(8, 8)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.visuals_mut().override_text_color = Some(theme_color(self.dark, WHITE));
                 let team_name = self.teams.iter().find(|t| t.id == self.team_id)
                     .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".into());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{}  ▾", team_name)).strong().color(WHITE).size(14.0));
+                    ui.label(RichText::new(format!("{}  ▾", team_name)).strong().color(theme_color(self.dark, WHITE)).size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if native_icons::button(ui, UiIcon::Add).on_hover_text("Открыть каталог каналов").clicked() {
                             let team_id = if self.team_id.is_empty() {
@@ -1461,7 +1651,7 @@ impl LiteApp {
                 });
                 if self.new_dm {
                     ui.separator();
-                    ui.label(RichText::new("Поиск пользователей").strong().color(WHITE));
+                    ui.label(RichText::new("Поиск пользователей").strong().color(theme_color(self.dark, WHITE)));
                     let input = ui.add(egui::TextEdit::singleline(&mut self.dm_query)
                         .id(egui::Id::new("dm_search"))
                         .hint_text("Имя или логин").desired_width(f32::INFINITY));
@@ -1488,7 +1678,7 @@ impl LiteApp {
                     }
                     ui.separator();
                 }
-                ui.label(RichText::new("Черновики (в этом сеансе)").color(MUTED).size(11.5));
+                ui.label(RichText::new("Черновики (в этом сеансе)").color(theme_color(self.dark, MUTED)).size(11.5));
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
@@ -1508,7 +1698,7 @@ impl LiteApp {
                             ui.add_space(6.0);
                             if ui.selectable_label(false,
                                 RichText::new(format!("{}  {}", if collapsed { "▸" } else { "▾" }, title))
-                                    .color(MUTED).strong().size(11.0)).clicked() {
+                                    .color(theme_color(self.dark, MUTED)).strong().size(11.0)).clicked() {
                                 toggle_category = Some((category.id.clone(), !collapsed));
                             }
                             if collapsed { continue; }
@@ -1521,30 +1711,31 @@ impl LiteApp {
                                     unread > 0 || mention > 0, &self.users, &self.my_id) {
                                     continue;
                                 }
-                                let icon = match ch.kind.as_str() {
-                                    "P" => "♙", "D" => "●", "G" => "◉", _ => "#"
-                                };
+                                /* status and channel icon rendered separately */
                                 let mut label = ch.label(&self.users, &self.my_id);
                                 if let Some(rest) = label.strip_prefix("# ") { label = rest.to_string(); }
+                                if ch.kind == "D" { label = label.trim_start_matches('@').to_owned(); }
                                 if label.chars().count() > 25 {
                                     label = format!("{}…", label.chars().take(24).collect::<String>());
                                 }
                                 let selected = ch.id == self.channel_id;
                                 ui.horizontal(|ui| {
-                                    let fg = if selected || mention > 0 || unread > 0 { WHITE } else { MUTED };
-                                    let text = RichText::new(format!("{}  {}", icon, label))
-                                        .color(fg).size(12.5);
+                                    let fg = if selected || mention > 0 || unread > 0 { theme_color(self.dark, WHITE) } else { theme_color(self.dark, MUTED) };
+                                    paint_sidebar_identity(ui, ch, &self.my_id,
+                                        &self.avatars, &self.user_statuses, self.dark);
+                                    let text = RichText::new(label.clone())
+                                        .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
-                                        .fill(if selected { ACTIVE } else { NAV }).frame(selected);
-                                    let width = (ui.available_width() - 33.0).max(70.0);
+                                        .fill(if selected { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, NAV) }).frame(selected);
+                                    let width = (ui.available_width() - 23.0).max(64.0);
                                     if ui.add_sized([width, 23.0], btn).clicked() {
                                         open_channel = Some(ch.id.clone());
                                     }
                                     if mention > 0 {
                                         ui.label(RichText::new(mention.to_string())
-                                            .color(WHITE).background_color(Color32::from_rgb(179, 65, 63)));
+                                            .color(theme_color(self.dark, WHITE)).background_color(Color32::from_rgb(179, 65, 63)));
                                     } else if unread > 0 {
-                                        ui.label(RichText::new("●").color(WHITE).size(9.0));
+                                        ui.label(RichText::new("●").color(theme_color(self.dark, WHITE)).size(9.0));
                                     }
                                 });
                             }
@@ -1556,7 +1747,7 @@ impl LiteApp {
                         ui.add_space(6.0);
                         if ui.selectable_label(false,
                             RichText::new(format!("{}  {}", if sections[kind] { "▾" } else { "▸" }, title))
-                                .color(MUTED).strong().size(11.0)).clicked() {
+                                .color(theme_color(self.dark, MUTED)).strong().size(11.0)).clicked() {
                             sections[kind] = !sections[kind];
                         }
                         if !sections[kind] { continue; }
@@ -1571,31 +1762,32 @@ impl LiteApp {
                                 .unwrap_or((0, 0));
                             if !is_visible(ch, &self.team_id, &filter, self.unread_only,
                                 unread > 0 || mention > 0, &self.users, &self.my_id) { continue; }
-                            let icon = match ch.kind.as_str() {
-                                "P" => "♙", "D" => "●", "G" => "◉", _ => "#"
-                            };
+                            /* status and channel icon rendered separately */
                             let mut text = ch.label(&self.users, &self.my_id);
                             if let Some(s) = text.strip_prefix("# ") { text = s.to_string(); }
+                            if ch.kind == "D" { text = text.trim_start_matches('@').to_owned(); }
                             if text.chars().count() > 25 {
                                 text = format!("{}…", text.chars().take(24).collect::<String>());
                             }
                             let selected = ch.id == self.channel_id;
                             ui.horizontal(|ui| {
-                                let fg = if selected || mention > 0 || unread > 0 { WHITE } else { MUTED };
-                                let label = RichText::new(format!("{}  {}", icon, text))
-                                    .color(fg).size(12.5);
+                                let fg = if selected || mention > 0 || unread > 0 { theme_color(self.dark, WHITE) } else { theme_color(self.dark, MUTED) };
+                                paint_sidebar_identity(ui, ch, &self.my_id,
+                                    &self.avatars, &self.user_statuses, self.dark);
+                                let label = RichText::new(text.clone())
+                                    .color(fg).size(13.0);
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
-                                    .fill(if selected { ACTIVE } else { NAV })
+                                    .fill(if selected { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, NAV) })
                                     .frame(selected);
-                                let width = (ui.available_width() - 33.0).max(70.0);
+                                let width = (ui.available_width() - 23.0).max(64.0);
                                 if ui.add_sized([width, 23.0], button).clicked() {
                                     open_channel = Some(ch.id.clone());
                                 }
                                 if mention > 0 {
                                     ui.label(RichText::new(mention.to_string())
-                                        .color(WHITE).background_color(Color32::from_rgb(179, 65, 63)));
+                                        .color(theme_color(self.dark, WHITE)).background_color(Color32::from_rgb(179, 65, 63)));
                                 } else if unread > 0 {
-                                    ui.label(RichText::new("●").color(WHITE).size(9.0));
+                                    ui.label(RichText::new("●").color(theme_color(self.dark, WHITE)).size(9.0));
                                 }
                             });
                         }
@@ -1669,8 +1861,21 @@ impl LiteApp {
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
         egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
+            let mut previous_date = String::new();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
+                if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
+                    let date = date.with_timezone(&Local).format("%d.%m.%Y").to_string();
+                    if previous_date != date {
+                        previous_date = date.clone();
+                        ui.add_space(7.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(date).size(11.5)
+                                .color(theme_color(self.dark, MUTED)));
+                        });
+                        ui.add_space(7.0);
+                    }
+                }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "Участник".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
@@ -1680,7 +1885,15 @@ impl LiteApp {
                         draw_avatar(ui, &user, &post.user_id);
                     }
                     ui.vertical(|ui| {
+                        let body_width = ui.available_width().max(140.0);
+                        ui.set_max_width(body_width);
                         ui.horizontal_wrapped(|ui| {
+                            if let Some(status) = self.user_statuses.get(&post.user_id) {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(9.0, 12.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 3.6,
+                                    presence_color(status));
+                            }
                             if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                 action = Some(Action::Profile(post.user_id.clone()));
                             }
@@ -1707,28 +1920,37 @@ impl LiteApp {
                             }
                         }
                         if !post.metadata.reactions.is_empty() {
-                            let mut counts = HashMap::<&str, usize>::new();
-                            for reaction in &post.metadata.reactions {
-                                *counts.entry(reaction.emoji_name.as_str()).or_default() += 1;
-                            }
+                            let reactions = grouped_reactions(&post.metadata.reactions, &self.my_id);
                             ui.horizontal_wrapped(|ui| {
-                                for (emoji, count) in counts {
-                                    if let Some(custom) = self.custom_emojis.iter()
-                                        .find(|custom| custom.name == emoji) {
-                                        if let Some(texture) = self.emoji_texture(&custom.id, ui.ctx()) {
-                                            ui.image((texture.id(), egui::vec2(21.0, 21.0)));
-                                        }
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (emoji, count, mine) in reactions.iter().take(24) {
+                                    let image_id = self.inline_emoji.get(emoji)
+                                        .or_else(|| self.custom_emojis.iter()
+                                            .find(|custom| custom.name == *emoji).map(|c| &c.id))
+                                        .and_then(|id| self.emoji_texture(id, ui.ctx()))
+                                        .map(|texture| texture.id());
+                                    if paint_reaction_chip(ui, emoji, *count, *mine,
+                                        image_id, self.dark).clicked() {
+                                        action = Some(Action::ReactEmoji(post.id.clone(), emoji.clone()));
                                     }
-                                    let title = format!("{} {}", readable_reaction(emoji, ui.ctx()), count);
-                                    if ui.small_button(title).on_hover_text(emoji).clicked() {
-                                        action = Some(Action::ReactEmoji(post.id.clone(), emoji.to_owned()));
-                                    }
+                                }
+                            });
+                        }
+                        if !thread && post.reply_count > 0 {
+                            ui.horizontal(|ui| {
+                                let title = reply_count_label(post.reply_count);
+                                if ui.link(format!("Обсуждение · {title}"))
+                                    .on_hover_text("Открыть ответы в треде").clicked() {
+                                    action = Some(Action::Thread(post.id.clone()));
+                                }
+                                if post.last_reply_at > 0 {
+                                    ui.weak(format!("Последний ответ: {}", time_label(post.last_reply_at)));
                                 }
                             });
                         }
                         ui.horizontal(|ui| {
                             if post.is_pinned {
-                                ui.label(RichText::new("Закреплено").color(MUTED).size(11.0));
+                                ui.label(RichText::new("Закреплено").color(theme_color(self.dark, MUTED)).size(11.0));
                             }
                             if !thread && ui.small_button("Ответить").clicked() {
                                 action = Some(Action::Thread(if post.root_id.is_empty() {
@@ -1827,8 +2049,10 @@ impl LiteApp {
         let mut active = false;
         let mut insert: Option<&'static str> = None;
         let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
-        egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
-            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        egui::Frame::default().fill(
+            if self.dark { Color32::from_rgb(34, 57, 69) }
+            else { Color32::from_rgb(249, 252, 254) })
+            .stroke(egui::Stroke::new(1.0_f32, theme_color(self.dark, BORDER)))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 let editor = egui::TextEdit::multiline(draft)
@@ -1864,7 +2088,7 @@ impl LiteApp {
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!pending && !draft.trim().is_empty(),
-                            egui::Button::new("Отправить").fill(ACTIVE))
+                            egui::Button::new("Отправить").fill(theme_color(self.dark, ACTIVE)))
                             .on_hover_text("Отправить").clicked() { send = true; }
                     });
                 });
@@ -1939,9 +2163,9 @@ impl LiteApp {
 
     fn center(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(12, 8)))
+            .frame(egui::Frame::default().fill(theme_color(self.dark, SURFACE)).inner_margin(egui::Margin::symmetric(12, 8)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.visuals_mut().override_text_color = Some(theme_color(self.dark, WHITE));
                 if self.channel_id.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(100.0);
@@ -1964,7 +2188,7 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
                         .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
-                    ui.label(RichText::new(&title).size(15.0).strong().color(WHITE));
+                    ui.label(RichText::new(&title).size(15.0).strong().color(theme_color(self.dark, WHITE)));
                     ui.add_space(10.0);
                     if native_icons::button(ui, UiIcon::Users).on_hover_text("Участники канала").clicked() {
                         open_members = true;
@@ -2027,11 +2251,11 @@ impl LiteApp {
                         channel_id: self.channel_id.clone(), enabled
                     });
                 }
-                if !header.is_empty() { ui.label(RichText::new(header).color(MUTED).size(11.0)); }
+                if !header.is_empty() { ui.label(RichText::new(header).color(theme_color(self.dark, MUTED)).size(11.0)); }
                 if self.bookmarks_channel == self.channel_id && !self.bookmarks.is_empty() {
                     let mut download = None;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("🔖 Закладки").color(MUTED).size(11.0));
+                        ui.label(RichText::new("🔖 Закладки").color(theme_color(self.dark, MUTED)).size(11.0));
                         for bookmark in self.bookmarks.iter().take(12) {
                             let label: String = bookmark.display_name.chars().take(36).collect();
                             match bookmark.kind.as_str() {
@@ -2044,7 +2268,7 @@ impl LiteApp {
                                     if let Some(target) = safe_bookmark_target(bookmark, &self.server) {
                                         ui.hyperlink_to(label, target);
                                     } else {
-                                        ui.label(RichText::new(label).color(MUTED));
+                                        ui.label(RichText::new(label).color(theme_color(self.dark, MUTED)));
                                     }
                                 }
                             }
@@ -2076,17 +2300,17 @@ impl LiteApp {
         if !self.search_open && self.thread_id.is_empty() { return; }
         egui::SidePanel::right("thread_panel").resizable(true)
             .default_width(310.0).min_width(230.0)
-            .frame(egui::Frame::default().fill(SURFACE).inner_margin(egui::Margin::symmetric(10, 8)))
+            .frame(egui::Frame::default().fill(theme_color(self.dark, SURFACE)).inner_margin(egui::Margin::symmetric(10, 8)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(WHITE);
+                ui.visuals_mut().override_text_color = Some(theme_color(self.dark, WHITE));
                 if self.search_open {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(if self.saved_view { "Сохранённые сообщения" } else if self.pinned_view { "Закреплённые сообщения" } else { "Результаты поиска" })
-                            .color(WHITE).strong().size(14.0));
+                            .color(theme_color(self.dark, WHITE)).strong().size(14.0));
                         if ui.small_button("×").clicked() { self.search_open = false; }
                     });
                     if !self.saved_view && !self.pinned_view {
-                        ui.label(RichText::new(format!("Запрос: {}", self.active_search_query)).color(MUTED));
+                        ui.label(RichText::new(format!("Запрос: {}", self.active_search_query)).color(theme_color(self.dark, MUTED)));
                     }
                     ui.separator();
                     if self.search_loading { ui.spinner(); }
@@ -2121,7 +2345,7 @@ impl LiteApp {
                 } else {
                     let mut follow_action = None;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("‹  Обсуждение").color(WHITE).strong().size(14.0));
+                        ui.label(RichText::new("‹  Обсуждение").color(theme_color(self.dark, WHITE)).strong().size(14.0));
                         let following = self.followed_roots.contains(&self.thread_id);
                         if ui.small_button(if following { "✓ Отслеживается" } else { "☆ Отслеживать" })
                             .on_hover_text("Отслеживание обсуждения на сервере Mattermost").clicked() {
@@ -2150,6 +2374,10 @@ impl LiteApp {
                         }
                     }
                     ui.separator();
+                    let replies = self.thread_posts.iter().filter(|p|
+                        p.delete_at == 0 && !p.root_id.is_empty()).count() as i64;
+                    ui.label(RichText::new(reply_count_label(replies))
+                        .color(theme_color(self.dark, MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
                     let height = (ui.available_height() - 126.0).max(150.0);
@@ -2441,10 +2669,16 @@ impl LiteApp {
                                         shortcode.chars().take(4).collect::<String>().to_uppercase()
                                     };
                                     let size = if supported { 23.0 } else { 11.0 };
-                                    if ui.add_sized([41.0, 39.0],
-                                        egui::Button::new(RichText::new(caption).size(size)))
-                                        .on_hover_text(format!(":{}: — {}", shortcode, emoji.name()))
-                                        .clicked() {
+                                    let colored = native_icons::has_colored_reaction(shortcode);
+                                    let response = ui.add_sized([41.0, 39.0],
+                                        egui::Button::new(RichText::new(
+                                            if colored { String::new() } else { caption }).size(size)));
+                                    if colored {
+                                        native_icons::paint_colored_reaction(
+                                            ui.painter(), shortcode, response.rect.center());
+                                    }
+                                    if response.on_hover_text(format!(":{}: — {}",
+                                        shortcode, emoji.name())).clicked() {
                                         selected = Some(shortcode.to_owned());
                                     }
                                 }
@@ -2700,7 +2934,7 @@ impl LiteApp {
                                 });
                                 let is_member = self.channels.iter().any(|c| c.id == ch.id);
                                 if is_member {
-                                    ui.label(RichText::new("Вы состоите").color(MUTED));
+                                    ui.label(RichText::new("Вы состоите").color(theme_color(self.dark, MUTED)));
                                 } else if ui.button("Вступить").clicked() {
                                     join = Some(ch.id.clone());
                                 }
@@ -2803,7 +3037,7 @@ impl LiteApp {
                     ui.heading(user.label());
                     ui.label(format!("@{}", user.username));
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("User ID:").color(MUTED));
+                        ui.label(RichText::new("User ID:").color(theme_color(self.dark, MUTED)));
                         ui.monospace(&user.id);
                         if ui.small_button("Скопировать ID").clicked() {
                             ui.ctx().copy_text(user.id.clone());
@@ -2850,6 +3084,7 @@ impl LiteApp {
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if self.connected { self.refresh_dm_identities(false); }
         if self.connected && !self.channel_id.is_empty() {
             // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
             let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
@@ -2942,6 +3177,8 @@ pub fn launch() -> eframe::Result<()> {
             let report = font_support::install(&cc.egui_ctx);
             let mut app = LiteApp::default();
             app.font_status = report;
+            app.zoom_factor = 1.15;
+            cc.egui_ctx.set_zoom_factor(app.zoom_factor);
             Ok(Box::new(app))
         }))
 }
@@ -2974,6 +3211,51 @@ mod tests {
         let display = super::render_standard_emoji_shortcodes_with_fallback(
             original, |_| true);
         assert!(display.contains('🚀'));
+    }
+
+    #[test]
+    fn direct_peers_are_unique_and_bounded() {
+        let channel = |name: &str| crate::model::Channel {
+            id: name.to_owned(), name: name.to_owned(),
+            display_name: "".into(), team_id: "".into(), total_msg_count: 0,
+            header: "".into(), purpose: "".into(), kind: "D".into()
+        };
+        let list = vec![channel("me__alice"), channel("alice__me"), channel("me__bob")];
+        let ids = super::direct_peer_ids(&list, "me", 1);
+        assert_eq!(ids, vec!["alice"]);
+        assert!(super::direct_peer_id(&list[0], "me").is_some());
+    }
+
+    #[test]
+    fn reactions_keep_stable_order_and_selection() {
+        let items = vec![
+            crate::model::PostReaction { emoji_name: "rocket".into(), user_id: "other".into() },
+            crate::model::PostReaction { emoji_name: "heart".into(), user_id: "me".into() },
+            crate::model::PostReaction { emoji_name: "rocket".into(), user_id: "me".into() },
+        ];
+        assert_eq!(super::grouped_reactions(&items, "me"), vec![
+            ("heart".into(), 1, true), ("rocket".into(), 2, true)
+        ]);
+    }
+    #[test]
+    fn light_and_dark_palettes_have_distinct_backgrounds_and_text_contrast() {
+        let dark_bg = super::theme_color(true, super::SURFACE);
+        let light_bg = super::theme_color(false, super::SURFACE);
+        let light_text = super::theme_color(false, super::WHITE);
+        assert_ne!(dark_bg, light_bg);
+        assert_eq!(light_bg, eframe::egui::Color32::WHITE);
+        assert!(light_text.r() < 100);
+        let light_nav = super::theme_color(false, super::NAV);
+        assert!(light_nav.r() > 225);
+    }
+
+    #[test]
+    fn counts_replies_with_russian_pluralization() {
+        assert_eq!(super::reply_count_label(1), "1 ответ");
+        assert_eq!(super::reply_count_label(2), "2 ответа");
+        assert_eq!(super::reply_count_label(5), "5 ответов");
+        assert_eq!(super::reply_count_label(21), "21 ответ");
+        assert_eq!(super::reply_count_label(12), "12 ответов");
     }
 
     #[test]

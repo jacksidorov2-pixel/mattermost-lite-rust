@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.14 status |
+| Area | Current v0.15 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -52,3 +52,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Standard shortcode reactions and catalog emoji use font-coverage checks and readable fallbacks.
 - Client-wide UI zoom 80–160% (Ctrl++, Ctrl+-, Ctrl+0) and profile controls.
 - Remaining: full-color emoji shaping in all Windows font versions, color emoji sequences pasted directly into messages, system tray, calls/screenshare, fully editable Boards/Playbooks.
+
+## v0.15 visual and thread parity
+- Fixed-size sorted reaction chips prevent jitter of multiple animated/static emoji and mark own reactions.
+- Root post reply_count/last_reply_at drawn as clickable thread summary; discussion header also shows count of loaded replies.
+- DMs show server avatars with live batched presence status dots. No organization-wide user enumeration; image and status caches remain bounded.
+- Separate light/dark themes for panels and editor, improved message wrapping and date separators, default UI zoom 115%.
+- Some popular reactions use colored vector art without Windows color-font support. Remaining thousands of Unicode emoji still depend on egui/system fonts or shortcode fallback.
