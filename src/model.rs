@@ -53,6 +53,10 @@ pub struct ChannelBookmark {
 pub struct CustomEmoji {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub creator_id: String,
+    #[serde(default)]
+    pub create_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -197,6 +201,11 @@ pub struct Post {
     pub metadata: PostMetadata,
 }
 
+impl Post {
+    /// A thread reply belongs only to the discussion panel, never the main timeline.
+    pub fn is_channel_root(&self) -> bool { self.root_id.is_empty() }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct FollowedThread {
     pub id: String,
@@ -242,6 +251,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distinguishes_root_posts_from_thread_replies() {
+        let mut root: Post = serde_json::from_str(
+            r#"{"id":"r","user_id":"u","root_id":"","message":"root"}"#).unwrap();
+        assert!(root.is_channel_root());
+        root.root_id = "r".into();
+        assert!(!root.is_channel_root());
+    }
+
+    #[test]
     fn categories_keep_server_order() {
         let one = SidebarCategory {
             id: "a".into(), display_name: "A".into(),
@@ -277,6 +295,14 @@ mod tests {
         ).unwrap();
         assert_eq!(link.kind, "link");
         assert_eq!(file.file_id, "file1");
+    }
+
+    #[test]
+    fn custom_emoji_tracks_uploader() {
+        let found: CustomEmoji = serde_json::from_str(
+            r#"{"id":"abc","name":"my_cat","creator_id":"alice","create_at":123}"#).unwrap();
+        assert_eq!(found.creator_id, "alice");
+        assert_eq!(found.create_at, 123);
     }
 
     #[test]

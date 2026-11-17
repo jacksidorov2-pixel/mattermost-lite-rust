@@ -162,7 +162,8 @@ impl Api {
         let page: PostsPage = self.get(
             &format!("/channels/{channel_id}/posts?page={page_number}&per_page=60")
         )?;
-        let result = page.chronological();
+        let result: Vec<Post> = page.chronological().into_iter()
+            .filter(Post::is_channel_root).collect();
         self.resolve_post_authors(&result)?;
         Ok(result)
     }
@@ -177,8 +178,9 @@ impl Api {
         let center: Post = self.get(&format!("/posts/{post_id}"))?;
         if center.channel_id != channel_id { bail!("Сообщение находится в другом канале"); }
         let mut posts = before.chronological();
-        posts.push(center);
+        if center.is_channel_root() { posts.push(center); }
         posts.extend(after.chronological());
+        posts.retain(Post::is_channel_root);
         posts.sort_by(|a, b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
         posts.dedup_by(|a, b| a.id == b.id);
         self.resolve_post_authors(&posts)?;
@@ -216,6 +218,49 @@ impl Api {
         Ok(())
     }
 
+
+    pub fn list_custom_emojis(&self, page: usize) -> Result<Vec<CustomEmoji>> {
+        if page > 100 { bail!("Превышен допустимый номер страницы эмодзи"); }
+        let mut emojis: Vec<CustomEmoji> =
+            self.get(&format!("/emoji?page={page}&per_page=72&sort=name"))?;
+        emojis.truncate(72);
+        Ok(emojis)
+    }
+
+    pub fn upload_custom_emoji(&self, name: &str, path: &Path) -> Result<CustomEmoji> {
+        let name = emoji_name(name)?.to_ascii_lowercase();
+        if !path.is_file() { bail!("Выберите файл изображения"); }
+        let meta = std::fs::metadata(path).context("Не удалось прочитать файл")?;
+        if meta.len() == 0 || meta.len() > 512 * 1024 {
+            bail!("Размер изображения должен быть не более 512 КБ");
+        }
+        let allowed = path.extension().and_then(|s| s.to_str())
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif"));
+        if !allowed { bail!("Поддерживаются только PNG, JPG и GIF"); }
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("emoji", json!({"name":name, "creator_id":self.me.id}).to_string())
+            .file("image", path).context("Не удалось прочитать изображение")?;
+        let emoji: CustomEmoji = response_ok(self.client.post(self.url("/emoji"))
+            .bearer_auth(&self.token).multipart(form)
+            .timeout(Duration::from_secs(45))
+            .send().context("Не удалось загрузить эмодзи")?)?
+            .json().context("Сервер вернул неожиданный ответ на загрузку эмодзи")?;
+        Ok(emoji)
+    }
+
+    pub fn delete_custom_emoji(&self, emoji_id: &str) -> Result<()> {
+        safe_file_id(emoji_id)?;
+        response_ok(self.client.delete(self.url(&format!("/emoji/{emoji_id}")))
+            .bearer_auth(&self.token).send()
+            .context("Не удалось удалить эмодзи")?)?;
+        Ok(())
+    }
+
+    pub fn custom_emoji_image(&self, emoji_id: &str) -> Result<Vec<u8>> {
+        safe_file_id(emoji_id)?;
+        self.read_small_image(&format!("/emoji/{emoji_id}/image"))
+    }
 
     pub fn search_emoji(&self, term: &str) -> Result<Vec<CustomEmoji>> {
         let term = term.trim().trim_matches(':');
