@@ -1,7 +1,7 @@
 use std::{collections::{HashMap, HashSet}, time::Duration};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
-use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team}, worker::{Command, Event, Worker}};
+use crate::{api::Authentication, model::{Channel, ChannelMember, Post, Team, User}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -22,12 +22,15 @@ pub struct LiteApp {
     teams: Vec<Team>, team_id: String,
     channels: Vec<Channel>, users: HashMap<String, String>,
     membership: HashMap<String, ChannelMember>, favorites: HashSet<String>,
+    saved_ids: HashSet<String>, saved_view: bool,
+    new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
     thread_id: String, thread_posts: Vec<Post>,
     channel_filter: String, search_text: String,
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
     unread_only: bool, sections: [bool;3],
-    draft: String, thread_draft: String, sending: bool, sending_thread: bool,
+    draft: String, thread_draft: String, drafts: HashMap<String, String>,
+    sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -45,11 +48,14 @@ impl Default for LiteApp {
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
             teams: vec![], team_id: String::new(), channels: vec![],
             users: HashMap::new(), membership: HashMap::new(), favorites: HashSet::new(),
+            saved_ids: HashSet::new(), saved_view: false,
+            new_dm: false, dm_query: String::new(), dm_users: vec![],
+            dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![], thread_id: String::new(), thread_posts: vec![],
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
             unread_only: false, sections: [true, true, true],
-            draft: String::new(), thread_draft: String::new(),
+            draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -63,6 +69,7 @@ enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), ReactEmoji(String, String),
+    Saved(String, bool), Pin(String, bool),
 }
 
 fn initials(text: &str) -> String {
@@ -156,6 +163,27 @@ impl LiteApp {
                     self.me = username; self.my_id = user_id; self.notice.clear();
                 }
                 Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
+                Event::Favorites(ids) => {
+                    self.favorites = ids.into_iter().collect();
+                }
+                Event::SavedIds(ids) => {
+                    self.saved_ids = ids.into_iter().collect();
+                }
+                Event::UsersFound(users) => { self.dm_users = users; }
+                Event::DirectOpened(ch) => {
+                    self.new_dm = false;
+                    self.dm_users.clear();
+                    self.dm_selected.clear();
+                    self.dm_query.clear();
+                    self.open_channel(ch.id);
+                }
+                Event::SavedPosts { posts, users } => {
+                    self.search_posts = posts;
+                    self.users.extend(users);
+                    self.search_loading = false;
+                    self.saved_view = true;
+                    self.search_open = true;
+                }
                 Event::Teams(teams) => {
                     if self.team_id.is_empty() {
                         self.team_id = teams.first().map(|t| t.id.clone()).unwrap_or_default();
@@ -180,6 +208,7 @@ impl LiteApp {
                     self.users.extend(users);
                 }
                 Event::SearchResults { posts, users } => {
+                    self.saved_view = false;
                     self.search_posts = posts;
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
@@ -212,7 +241,11 @@ impl LiteApp {
                 }
                 Event::Sent { in_thread } => {
                     if in_thread { self.thread_draft.clear(); self.sending_thread = false; }
-                    else { self.draft.clear(); self.sending = false; }
+                    else {
+                        self.draft.clear();
+                        self.drafts.remove(&self.channel_id);
+                        self.sending = false;
+                    }
                     self.notice.clear();
                 }
                 Event::OperationDone(message) => {
@@ -223,7 +256,9 @@ impl LiteApp {
                     self.channel_id.clear(); self.thread_id.clear();
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
-                    self.favorites.clear(); self.search_posts.clear(); self.search_open = false;
+                    self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
+                    self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
+                    self.search_posts.clear(); self.search_open = false; self.saved_view = false;
                     self.avatars.clear(); self.previews.clear();
                     self.avatar_requests.clear(); self.preview_requests.clear();
                 }
@@ -264,9 +299,15 @@ impl LiteApp {
     }
 
     fn open_channel(&mut self, id: String) {
+        if !self.channel_id.is_empty() {
+            if self.draft.trim().is_empty() { self.drafts.remove(&self.channel_id); }
+            else { self.drafts.insert(self.channel_id.clone(), self.draft.clone()); }
+        }
+        let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
         self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
-        self.search_open = false; self.draft.clear(); self.thread_draft.clear();
+        self.search_open = false; self.saved_view = false;
+        self.draft = restore; self.thread_draft.clear();
         self.command(Command::SelectChannel(id));
     }
 
@@ -307,6 +348,12 @@ impl LiteApp {
             Action::ConfirmDelete(id) => self.command(Command::DeletePost(id)),
             Action::CancelDelete => self.delete_id.clear(),
             Action::Channel(id) => self.open_channel(id),
+            Action::Saved(id, enabled) => {
+                self.command(Command::ToggleSaved { post_id: id, enabled });
+            }
+            Action::Pin(post_id, pin) => {
+                self.command(Command::PinPost { post_id, pin });
+            }
             Action::File(file_id) => self.command(Command::FileName(file_id)),
         }
     }
@@ -470,7 +517,46 @@ impl LiteApp {
                     }
                 });
                 ui.add_space(5.0);
-                ui.label(RichText::new("▸  Черновики").color(MUTED).size(12.0));
+                ui.horizontal(|ui| {
+                    if ui.small_button("＋ Новый диалог").clicked() {
+                        self.new_dm = !self.new_dm;
+                    }
+                    if ui.small_button("▣ Сохранённые").clicked() {
+                        self.saved_view = true;
+                        self.search_open = true;
+                        self.search_loading = true;
+                        self.command(Command::LoadSaved);
+                    }
+                });
+                if self.new_dm {
+                    ui.separator();
+                    ui.label(RichText::new("Поиск пользователей").strong().color(WHITE));
+                    let input = ui.add(egui::TextEdit::singleline(&mut self.dm_query)
+                        .hint_text("Имя или логин").desired_width(f32::INFINITY));
+                    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (enter || ui.small_button("Найти").clicked())
+                        && self.dm_query.chars().count() >= 2 {
+                        self.command(Command::SearchUsers(self.dm_query.clone()));
+                    }
+                    let mut selected = self.dm_selected.clone();
+                    egui::ScrollArea::vertical().max_height(145.0).show(ui, |ui| {
+                        for user in &self.dm_users {
+                            let mut checked = selected.contains(&user.id);
+                            if ui.checkbox(&mut checked, format!("@{} ({})", user.username, user.label())).changed() {
+                                if checked { selected.insert(user.id.clone()); }
+                                else { selected.remove(&user.id); }
+                            }
+                        }
+                    });
+                    self.dm_selected = selected;
+                    if ui.add_enabled(!self.dm_selected.is_empty(),
+                        egui::Button::new(if self.dm_selected.len() > 1 { "Групповой диалог" } else { "Открыть диалог" }))
+                        .clicked() {
+                        self.command(Command::OpenDirect(self.dm_selected.iter().cloned().collect()));
+                    }
+                    ui.separator();
+                }
+                ui.label(RichText::new("▸  Черновики (в этом сеансе)").color(MUTED).size(11.5));
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
@@ -584,6 +670,9 @@ impl LiteApp {
                             });
                         }
                         ui.horizontal(|ui| {
+                            if post.is_pinned {
+                                ui.label(RichText::new("📌 Закреплено").color(MUTED).size(11.0));
+                            }
                             if !thread && ui.small_button("↳ Ответить").clicked() {
                                 action = Some(Action::Thread(if post.root_id.is_empty() {
                                     post.id.clone()
@@ -598,6 +687,22 @@ impl LiteApp {
                                         action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
                                         ui.close_menu();
                                     }
+                                }
+                            });
+                            ui.menu_button("⋯", |ui| {
+                                let currently_saved = self.saved_ids.contains(&post.id);
+                                if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
+                                    action = Some(Action::Saved(post.id.clone(), !currently_saved));
+                                    ui.close_menu();
+                                }
+                                if ui.button(if post.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
+                                    action = Some(Action::Pin(post.id.clone(), !post.is_pinned));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Скопировать ссылку").clicked() {
+                                    let link = format!("{}/_redirect/pl/{}", self.server.trim_end_matches('/'), post.id);
+                                    ui.ctx().copy_text(link);
+                                    ui.close_menu();
                                 }
                             });
                             if is_mine {
@@ -689,13 +794,17 @@ impl LiteApp {
                     });
                 });
                 if favorite {
-                    if !self.favorites.insert(self.channel_id.clone()) {
-                        self.favorites.remove(&self.channel_id);
-                    }
+                    let enabled = !self.favorites.contains(&self.channel_id);
+                    self.command(Command::ToggleFavorite {
+                        channel_id: self.channel_id.clone(), enabled
+                    });
                 }
                 if !header.is_empty() { ui.label(RichText::new(header).color(MUTED).size(11.0)); }
                 ui.add_space(5.0);
                 ui.separator();
+                if ui.small_button("↑ Показать предыдущие сообщения").clicked() {
+                    self.command(Command::LoadOlder);
+                }
                 let posts = std::mem::take(&mut self.posts);
                 let mut action = None;
                 let height = (ui.available_height() - 126.0).max(160.0);
@@ -718,10 +827,13 @@ impl LiteApp {
                 ui.visuals_mut().override_text_color = Some(WHITE);
                 if self.search_open {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Результаты поиска").color(WHITE).strong().size(14.0));
+                        ui.label(RichText::new(if self.saved_view { "Сохранённые сообщения" } else { "Результаты поиска" })
+                            .color(WHITE).strong().size(14.0));
                         if ui.small_button("×").clicked() { self.search_open = false; }
                     });
-                    ui.label(RichText::new(format!("Запрос: {}", self.search_text)).color(MUTED));
+                    if !self.saved_view {
+                        ui.label(RichText::new(format!("Запрос: {}", self.search_text)).color(MUTED));
+                    }
                     ui.separator();
                     if self.search_loading { ui.spinner(); }
                     let mut action = None;

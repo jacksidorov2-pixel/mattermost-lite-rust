@@ -1,9 +1,16 @@
 use std::{collections::HashMap, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team}, realtime::{self, Signal}};
+use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
     SelectChannel(String),
+    LoadOlder,
+    SearchUsers(String),
+    OpenDirect(Vec<String>),
+    ToggleFavorite { channel_id: String, enabled: bool },
+    ToggleSaved { post_id: String, enabled: bool },
+    LoadSaved,
+    PinPost { post_id: String, pin: bool },
     OpenThread(String),
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
@@ -24,6 +31,11 @@ pub enum Event {
     Connected { username: String, user_id: String },
     Channels { channels: Vec<Channel>, users: HashMap<String, String> },
     Teams(Vec<Team>),
+    Favorites(Vec<String>),
+    SavedIds(Vec<String>),
+    UsersFound(Vec<User>),
+    DirectOpened(Channel),
+    SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
     Viewed(String),
@@ -59,8 +71,20 @@ impl Drop for Worker {
     fn drop(&mut self) { self.shutdown.store(true, Ordering::Relaxed); }
 }
 
+fn merge_history(new_posts: Vec<Post>, previous: &[Post]) -> Vec<Post> {
+    let mut by_id: HashMap<String, Post> = previous.iter()
+        .cloned().map(|post| (post.id.clone(), post)).collect();
+    for post in new_posts { by_id.insert(post.id.clone(), post); }
+    let mut merged: Vec<Post> = by_id.into_values().collect();
+    merged.sort_by(|a, b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
+    if merged.len() > 360 {
+        merged.drain(..merged.len() - 360);
+    }
+    merged
+}
+
 fn emit_posts(api: &mut Api, channel: &str, events: &Sender<Event>, prev: &mut Vec<Post>) -> anyhow::Result<()> {
-    let posts = api.posts(channel)?;
+    let posts = merge_history(api.posts(channel)?, prev);
     if *prev != posts {
         *prev = posts.clone();
         let _ = events.send(Event::Posts { channel_id: channel.to_owned(), posts, users: api.user_labels() });
@@ -83,6 +107,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let mut thread_root = String::new();
     let mut last_posts: Vec<Post> = vec![];
     let mut last_thread: Vec<Post> = vec![];
+    let mut older_page: usize = 0;
     let mut last_refresh = Instant::now();
     let mut last_membership_refresh = Instant::now();
     let mut last_error = String::new();
@@ -106,6 +131,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 thread_root.clear();
                 last_posts.clear();
                 last_thread.clear();
+                older_page = 0;
                 match Api::connect(&server, auth) {
                     Ok(mut connected) => {
                         let _ = events.send(Event::Connected { username: connected.me.label(), user_id: connected.me.id.clone() });
@@ -115,6 +141,16 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                         if let Ok(teams) = connected.teams() {
                             let _ = events.send(Event::Teams(teams));
+                        }
+                        if let Ok(prefs) = connected.preferences("favorite_channel") {
+                            let ids = prefs.into_iter().filter(|p| p.value == "true")
+                                .map(|p| p.name).collect();
+                            let _ = events.send(Event::Favorites(ids));
+                        }
+                        if let Ok(prefs) = connected.preferences("flagged_post") {
+                            let ids = prefs.into_iter().filter(|p| p.value == "true")
+                                .map(|p| p.name).collect();
+                            let _ = events.send(Event::SavedIds(ids));
                         }
                         if let Ok(members) = connected.memberships() {
                             let _ = events.send(Event::Memberships(members));
@@ -159,6 +195,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 thread_root.clear();
                 last_posts.clear();
                 last_thread.clear();
+                older_page = 0;
                 if let Some(api) = api.as_mut() {
                     if api.mark_viewed(&channel, &previous).is_ok() {
                         let _ = events.send(Event::Viewed(channel.clone()));
@@ -168,6 +205,103 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
                 last_refresh = Instant::now();
+            }
+            Ok(Command::LoadOlder) => {
+                if let Some(api) = api.as_mut() {
+                    if !channel.is_empty() && older_page < 20 {
+                        match api.posts_page(&channel, older_page + 1) {
+                            Ok(batch) => {
+                                if !batch.is_empty() {
+                                    older_page += 1;
+                                    last_posts = merge_history(batch, &last_posts);
+                                    let _ = events.send(Event::Posts {
+                                        channel_id: channel.clone(),
+                                        posts: last_posts.clone(),
+                                        users: api.user_labels(),
+                                    });
+                                } else {
+                                    let _ = events.send(Event::OperationDone("Начало истории канала".into()));
+                                }
+                            }
+                            Err(err) => { let _ = events.send(Event::Error(format!("История: {err}"))); }
+                        }
+                    }
+                }
+            }
+            Ok(Command::SearchUsers(query)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.search_users(&query) {
+                        Ok(users) => { let _ = events.send(Event::UsersFound(users)); }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Поиск людей: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::OpenDirect(ids)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.create_direct(&ids) {
+                        Ok(opened) => {
+                            let _ = events.send(Event::DirectOpened(opened));
+                            if let Ok(channels) = api.channels() {
+                                let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Диалог: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::ToggleFavorite { channel_id, enabled }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.set_preference("favorite_channel", &channel_id, enabled) {
+                        Ok(()) => {
+                            if let Ok(prefs) = api.preferences("favorite_channel") {
+                                let ids = prefs.into_iter().filter(|p| p.value == "true")
+                                    .map(|p| p.name).collect();
+                                let _ = events.send(Event::Favorites(ids));
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Избранное: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::ToggleSaved { post_id, enabled }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.set_preference("flagged_post", &post_id, enabled) {
+                        Ok(()) => {
+                            if let Ok(prefs) = api.preferences("flagged_post") {
+                                let ids = prefs.into_iter().filter(|p| p.value == "true")
+                                    .map(|p| p.name).collect();
+                                let _ = events.send(Event::SavedIds(ids));
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Сохранённые: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::LoadSaved) => {
+                if let Some(api) = api.as_mut() {
+                    match api.flagged_posts() {
+                        Ok(posts) => {
+                            let _ = events.send(Event::SavedPosts { posts, users: api.user_labels() });
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Сохранённые сообщения: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::PinPost { post_id, pin }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.pin_post(&post_id, pin) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone(if pin {
+                                "Сообщение закреплено".into()
+                            } else { "Сообщение откреплено".into() }));
+                            last_posts.clear();
+                            if !channel.is_empty() {
+                                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                            }
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Закрепление: {err}"))); }
+                    }
+                }
             }
             Ok(Command::OpenThread(id)) => {
                 thread_root = id;
@@ -248,7 +382,14 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             }
             Ok(Command::React { post_id, emoji }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.react(&post_id, &emoji) {
+                    let current = last_posts.iter().chain(last_thread.iter())
+                        .find(|post| post.id == post_id);
+                    let outcome = if let Some(post) = current {
+                        api.toggle_reaction(post, &emoji)
+                    } else {
+                        api.react(&post_id, &emoji)
+                    };
+                    match outcome {
                         Ok(()) => {
                             let _ = events.send(Event::OperationDone(format!("Реакция :{emoji}: добавлена")));
                             last_posts.clear();
