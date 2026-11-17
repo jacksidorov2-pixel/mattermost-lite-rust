@@ -481,6 +481,21 @@ impl Api {
         Ok(())
     }
 
+    pub fn reorder_channel_bookmark(&self, channel_id: &str,
+        bookmark_id: &str, order: i64) -> Result<()> {
+        safe_file_id(channel_id)?;
+        safe_file_id(bookmark_id)?;
+        if !(0..50).contains(&order) {
+            bail!("Недопустимый порядок закладки");
+        }
+        response_ok(self.client.post(self.url(&format!(
+            "/channels/{channel_id}/bookmarks/{bookmark_id}/sort_order"
+        ))).bearer_auth(&self.token)
+            .json(&order)
+            .send().context("Не удалось переместить закладку")?)?;
+        Ok(())
+    }
+
     pub fn remove_channel_bookmark(&self, channel_id: &str,
         bookmark_id: &str) -> Result<()> {
         safe_file_id(channel_id)?;
