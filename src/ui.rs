@@ -23,7 +23,13 @@ pub struct LiteApp {
     teams: Vec<Team>, team_id: String,
     channels: Vec<Channel>, users: HashMap<String, String>,
     membership: HashMap<String, ChannelMember>, favorites: HashSet<String>,
-    saved_ids: HashSet<String>, saved_view: bool,
+    saved_ids: HashSet<String>, saved_view: bool, pinned_view: bool,
+    directory_open: bool, directory_query: String, directory: Vec<Channel>,
+    directory_team: String,
+    members_open: bool, member_users: Vec<User>,
+    profile: Option<(User, String)>,
+    my_status: String, leave_confirm: bool,
+    mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
     thread_id: String, thread_posts: Vec<Post>,
@@ -52,7 +58,12 @@ impl Default for LiteApp {
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
             teams: vec![], team_id: String::new(), channels: vec![],
             users: HashMap::new(), membership: HashMap::new(), favorites: HashSet::new(),
-            saved_ids: HashSet::new(), saved_view: false,
+            saved_ids: HashSet::new(), saved_view: false, pinned_view: false,
+            directory_open: false, directory_query: String::new(), directory: vec![],
+            directory_team: String::new(),
+            members_open: false, member_users: vec![], profile: None,
+            my_status: "online".into(), leave_confirm: false,
+            mention_users: vec![], mention_query: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![], thread_id: String::new(), thread_posts: vec![],
@@ -76,7 +87,7 @@ enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), ReactEmoji(String, String),
-    Saved(String, bool), Pin(String, bool),
+    Saved(String, bool), Pin(String, bool), Profile(String),
 }
 
 fn initials(text: &str) -> String {
@@ -159,6 +170,48 @@ impl LiteApp {
                         });
                     }
                 }
+                Event::Directory { team_id, channels } => {
+                    if self.directory_team == team_id {
+                        self.directory = channels;
+                    }
+                }
+                Event::ChannelJoined(id) => {
+                    self.directory_open = false;
+                    self.open_channel(id);
+                }
+                Event::ChannelLeft(id) => {
+                    if self.channel_id == id {
+                        self.channel_id.clear();
+                        self.posts.clear();
+                        self.thread_id.clear();
+                        self.thread_posts.clear();
+                    }
+                    self.leave_confirm = false;
+                    self.members_open = false;
+                }
+                Event::Members { channel_id, users } => {
+                    if channel_id == self.channel_id {
+                        self.member_users = users;
+                        self.members_open = true;
+                    }
+                }
+                Event::UserProfile { user, status } => {
+                    self.profile = Some((user, status));
+                }
+                Event::MyStatus(status) => { self.my_status = status; }
+                Event::MentionsFound(users) => {
+                    self.mention_users = users;
+                }
+                Event::PinnedPosts { channel_id, posts, users } => {
+                    if channel_id == self.channel_id {
+                        self.pinned_view = true;
+                        self.saved_view = false;
+                        self.search_posts = posts;
+                        self.users.extend(users);
+                        self.search_loading = false;
+                        self.search_open = true;
+                    }
+                }
                 Event::Favorites(ids) => {
                     self.favorites = ids.into_iter().collect();
                 }
@@ -178,6 +231,7 @@ impl LiteApp {
                     self.users.extend(users);
                     self.search_loading = false;
                     self.saved_view = true;
+                    self.pinned_view = false;
                     self.search_open = true;
                 }
                 Event::Teams(teams) => {
@@ -205,6 +259,7 @@ impl LiteApp {
                 }
                 Event::SearchResults { posts, users } => {
                     self.saved_view = false;
+                    self.pinned_view = false;
                     self.search_posts = posts;
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
@@ -254,7 +309,12 @@ impl LiteApp {
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
-                    self.search_posts.clear(); self.search_open = false; self.saved_view = false;
+                    self.search_posts.clear(); self.search_open = false;
+                    self.saved_view = false; self.pinned_view = false;
+                    self.directory_open = false; self.directory.clear();
+                    self.members_open = false; self.member_users.clear();
+                    self.profile = None; self.leave_confirm = false;
+                    self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
                     self.avatar_requests.clear(); self.preview_requests.clear();
                 }
@@ -302,7 +362,8 @@ impl LiteApp {
         let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
         self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
-        self.search_open = false; self.saved_view = false;
+        self.search_open = false; self.saved_view = false; self.pinned_view = false;
+        self.members_open = false; self.leave_confirm = false;
         self.draft = restore; self.thread_draft.clear();
         self.command(Command::SelectChannel(id));
     }
@@ -344,6 +405,7 @@ impl LiteApp {
             Action::ConfirmDelete(id) => self.command(Command::DeletePost(id)),
             Action::CancelDelete => self.delete_id.clear(),
             Action::Channel(id) => self.open_channel(id),
+            Action::Profile(id) => self.command(Command::LoadUserProfile(id)),
             Action::Saved(id, enabled) => {
                 self.command(Command::ToggleSaved { post_id: id, enabled });
             }
@@ -423,8 +485,22 @@ impl LiteApp {
                     ui.add_space(7.0);
                     ui.label(RichText::new("＋").color(MUTED).size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new("●").color(Color32::from_rgb(63, 180, 148)));
-                        ui.label(RichText::new(&self.me).color(WHITE));
+                        let symbol = match self.my_status.as_str() {
+                            "online" => "🟢", "away" => "🟡", "dnd" => "🔴", _ => "⚪",
+                        };
+                        ui.menu_button(format!("{symbol} {}", self.me), |ui| {
+                            for (status, title) in [
+                                ("online", "🟢 В сети"),
+                                ("away", "🟡 Отошёл"),
+                                ("dnd", "🔴 Не беспокоить"),
+                                ("offline", "⚪ Не в сети"),
+                            ] {
+                                if ui.button(title).clicked() {
+                                    self.command(Command::SetMyStatus(status.into()));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                     });
                 });
                 if let Some(team) = switch_team { self.team_id = team; }
@@ -434,6 +510,16 @@ impl LiteApp {
                         self.search_open = false;
                     }
                     ui.add_space(8.0);
+                    if ui.small_button("⊕").on_hover_text("Каталог публичных каналов").clicked() {
+                        let team_id = if self.team_id.is_empty() {
+                            self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+                        } else { self.team_id.clone() };
+                        if !team_id.is_empty() {
+                            self.directory_team = team_id.clone();
+                            self.directory_open = true;
+                            self.command(Command::ExploreChannels { team_id, search: String::new() });
+                        }
+                    }
                     if ui.small_button("↻").on_hover_text("Обновить список каналов").clicked() {
                         self.command(Command::RefreshChannels);
                     }
@@ -498,8 +584,15 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}  ▾", team_name)).strong().color(WHITE).size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("＋").on_hover_text("Обновить каналы").clicked() {
-                            self.command(Command::RefreshChannels);
+                        if ui.small_button("＋").on_hover_text("Открыть каталог каналов").clicked() {
+                            let team_id = if self.team_id.is_empty() {
+                                self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+                            } else { self.team_id.clone() };
+                            if !team_id.is_empty() {
+                                self.directory_team = team_id.clone();
+                                self.directory_open = true;
+                                self.command(Command::ExploreChannels { team_id, search: String::new() });
+                            }
                         }
                     });
                 });
@@ -637,7 +730,9 @@ impl LiteApp {
                     }
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong(user);
+                            if ui.link(user).on_hover_text("Открыть профиль пользователя").clicked() {
+                                action = Some(Action::Profile(post.user_id.clone()));
+                            }
                             ui.weak(time_label(post.create_at));
                             if post.edit_at > 0 { ui.weak("(изменено)"); }
                         });
@@ -786,11 +881,25 @@ impl LiteApp {
                 let title = ch.map(|ch| ch.label(&self.users, &self.my_id)).unwrap_or_else(|| "Канал".into());
                 let header = ch.map(|ch| ch.header.clone()).unwrap_or_default();
                 let mut favorite = false;
+                let mut open_members = false;
+                let mut open_pinned = false;
                 ui.horizontal(|ui| {
                     if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
                         .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
                     ui.label(RichText::new(&title).size(15.0).strong().color(WHITE));
                     ui.add_space(10.0);
+                    if ui.small_button("♧").on_hover_text("Участники канала").clicked() {
+                        open_members = true;
+                    }
+                    if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
+                        open_pinned = true;
+                    }
+                    ui.menu_button("⋯", |ui| {
+                        if ui.button("Выйти из канала…").clicked() {
+                            self.leave_confirm = true;
+                            ui.close_menu();
+                        }
+                    });
                     if ui.small_button("⌕").on_hover_text("Поиск по этому каналу").clicked() {
                         self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
                         self.search();
@@ -801,6 +910,16 @@ impl LiteApp {
                         }
                     });
                 });
+                if open_members {
+                    self.command(Command::ChannelMembers(self.channel_id.clone()));
+                }
+                if open_pinned {
+                    self.pinned_view = true;
+                    self.saved_view = false;
+                    self.search_loading = true;
+                    self.search_open = true;
+                    self.command(Command::LoadPinned(self.channel_id.clone()));
+                }
                 if favorite {
                     let enabled = !self.favorites.contains(&self.channel_id);
                     self.command(Command::ToggleFavorite {
@@ -835,11 +954,11 @@ impl LiteApp {
                 ui.visuals_mut().override_text_color = Some(WHITE);
                 if self.search_open {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if self.saved_view { "Сохранённые сообщения" } else { "Результаты поиска" })
+                        ui.label(RichText::new(if self.saved_view { "Сохранённые сообщения" } else if self.pinned_view { "Закреплённые сообщения" } else { "Результаты поиска" })
                             .color(WHITE).strong().size(14.0));
                         if ui.small_button("×").clicked() { self.search_open = false; }
                     });
-                    if !self.saved_view {
+                    if !self.saved_view && !self.pinned_view {
                         ui.label(RichText::new(format!("Запрос: {}", self.search_text)).color(MUTED));
                     }
                     ui.separator();
