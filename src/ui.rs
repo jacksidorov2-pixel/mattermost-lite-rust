@@ -122,6 +122,19 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
     Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
 }
 
+
+fn active_mention(text: &str) -> Option<String> {
+    if text.chars().last().is_some_and(char::is_whitespace) { return None; }
+    let word = text.rsplit(char::is_whitespace).next()?;
+    let name = word.strip_prefix('@')?;
+    if (2..=32).contains(&name.len()) &&
+        name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
 fn emoji_symbol(name: &str) -> &str {
     match name {
         "thumbsup" | "+1" => "👍",
@@ -835,13 +848,16 @@ impl LiteApp {
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let mut send = false;
         let mut attach = false;
+        let mut active = false;
         egui::Frame::default().fill(Color32::from_rgb(34, 57, 69))
             .stroke(egui::Stroke::new(1.0_f32, BORDER))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
-                ui.add_enabled(!pending, egui::TextEdit::multiline(draft)
+                let editor = egui::TextEdit::multiline(draft)
+                    .id(egui::Id::new(if thread { "thread_draft" } else { "channel_draft" }))
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
-                    .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" }));
+                    .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" });
+                active = ui.add_enabled(!pending, editor).has_focus();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("B    𝘐    S    H    ⦿").color(MUTED));
                     if ui.small_button("📎").on_hover_text("Прикрепить файл").clicked() { attach = true; }
@@ -852,6 +868,41 @@ impl LiteApp {
                     });
                 });
             });
+        if active {
+            let text = if thread { &self.thread_draft } else { &self.draft };
+            let current = active_mention(text).unwrap_or_default();
+            if current != self.mention_query {
+                self.mention_query = current.clone();
+                self.mention_users.clear();
+                if !current.is_empty() {
+                    self.command(Command::SearchMentions(current));
+                }
+            }
+            let fragment = self.mention_query.to_lowercase();
+            if !fragment.is_empty() {
+                let mut selected: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for user in self.mention_users.iter().take(8) {
+                        if user.username.to_lowercase().contains(&fragment) {
+                            if ui.small_button(format!("@{}", user.username)).clicked() {
+                                selected = Some(user.username.clone());
+                            }
+                        }
+                    }
+                });
+                if let Some(username) = selected {
+                    let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+                    if let Some(index) = draft.rfind('@') {
+                        draft.truncate(index);
+                        draft.push('@');
+                        draft.push_str(&username);
+                        draft.push(' ');
+                    }
+                    self.mention_query.clear();
+                    self.mention_users.clear();
+                }
+            }
+        }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
@@ -999,6 +1050,112 @@ impl LiteApp {
                 }
             });
     }
+
+    fn overlays(&mut self, ctx: &egui::Context) {
+        if self.directory_open {
+            let mut open = true;
+            egui::Window::new("Каталог каналов")
+                .open(&mut open).default_width(460.0).resizable(true).show(ctx, |ui| {
+                    ui.label("Публичные каналы выбранной команды");
+                    ui.horizontal(|ui| {
+                        let response = ui.add(egui::TextEdit::singleline(&mut self.directory_query)
+                            .hint_text("Поиск по названию канала").desired_width(310.0));
+                        let enter = response.lost_focus() &&
+                            ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button("Найти").clicked() || enter {
+                            self.command(Command::ExploreChannels {
+                                team_id: self.directory_team.clone(),
+                                search: self.directory_query.clone()
+                            });
+                        }
+                    });
+                    ui.separator();
+                    let mut join = None;
+                    egui::ScrollArea::vertical().max_height(390.0).show(ui, |ui| {
+                        for ch in &self.directory {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong(format!("# {}", ch.display_name));
+                                    if !ch.purpose.is_empty() {
+                                        ui.small(ch.purpose.chars().take(125).collect::<String>());
+                                    }
+                                });
+                                let is_member = self.channels.iter().any(|c| c.id == ch.id);
+                                if is_member {
+                                    ui.label(RichText::new("Вы состоите").color(MUTED));
+                                } else if ui.button("Вступить").clicked() {
+                                    join = Some(ch.id.clone());
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+                    if let Some(id) = join { self.command(Command::JoinChannel(id)); }
+                });
+            self.directory_open = open;
+        }
+        if self.members_open {
+            let mut open = true;
+            egui::Window::new("Участники канала")
+                .open(&mut open).default_width(370.0).show(ctx, |ui| {
+                    ui.label(format!("Показаны первые {} участников", self.member_users.len()));
+                    ui.separator();
+                    let mut selected = None;
+                    egui::ScrollArea::vertical().max_height(370.0).show(ui, |ui| {
+                        for user in &self.member_users {
+                            if ui.button(format!("{}  @{}", user.label(), user.username)).clicked() {
+                                selected = Some(user.id.clone());
+                            }
+                        }
+                    });
+                    if let Some(id) = selected {
+                        self.command(Command::LoadUserProfile(id));
+                    }
+                });
+            self.members_open = open;
+        }
+        if let Some((user, status)) = self.profile.clone() {
+            let mut open = true;
+            egui::Window::new("Профиль пользователя")
+                .open(&mut open).default_width(360.0).show(ctx, |ui| {
+                    ui.heading(user.label());
+                    ui.label(format!("@{}", user.username));
+                    ui.small(format!("Статус: {}", status));
+                    if !user.position.is_empty() {
+                        ui.label(format!("Должность: {}", user.position));
+                    }
+                    if !user.nickname.is_empty() {
+                        ui.label(format!("Ник: {}", user.nickname));
+                    }
+                    // Email may be hidden by the server's privacy policy.
+                    if !user.email.is_empty() {
+                        ui.label(&user.email);
+                    }
+                    if user.id != self.my_id && ui.button("Написать сообщение").clicked() {
+                        self.command(Command::OpenDirect(vec![user.id.clone()]));
+                        self.profile = None;
+                    }
+                });
+            if !open { self.profile = None; }
+        }
+        if self.leave_confirm {
+            let mut open = true;
+            egui::Window::new("Покинуть канал?")
+                .open(&mut open).collapsible(false).show(ctx, |ui| {
+                    ui.label("Вы больше не будете видеть канал в списке. Вернуться в публичный канал можно через каталог.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Да, выйти").clicked() {
+                            self.command(Command::LeaveChannel(self.channel_id.clone()));
+                            self.leave_confirm = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.leave_confirm = false;
+                        }
+                    });
+                });
+            self.leave_confirm &= open;
+        }
+    }
 }
 
 impl eframe::App for LiteApp {
@@ -1067,6 +1224,7 @@ impl eframe::App for LiteApp {
             self.sidebar(ctx);
             self.right(ctx);
             self.center(ctx);
+            self.overlays(ctx);
         } else { self.login_screen(ctx); }
         ctx.request_repaint_after(Duration::from_millis(750));
     }
@@ -1087,6 +1245,14 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn mention_parsing_respects_word_boundaries() {
+        assert_eq!(super::active_mention("Hi @alice"), Some("alice".into()));
+        assert_eq!(super::active_mention("Hi @alice "), None);
+        assert_eq!(super::active_mention("a@alice"), None);
+        assert_eq!(super::active_mention("test @"), None);
+    }
 
     #[test]
     fn unicode_initials() { assert_eq!(initials("Иван Сидоров"), "ИС"); }
