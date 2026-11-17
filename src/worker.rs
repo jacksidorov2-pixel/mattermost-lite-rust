@@ -4,6 +4,7 @@ use crate::{api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Te
 pub enum Command {
     Connect { server: String, auth: Authentication },
     SelectChannel(String),
+    JumpToPost { channel_id: String, post_id: String },
     LoadOlder,
     SearchUsers(String),
     OpenDirect(Vec<String>),
@@ -50,6 +51,7 @@ pub enum Event {
     UserProfile { user: User, status: String },
     MyStatus(String),
     PinnedPosts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    Jumped { channel_id: String, post_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     MentionsFound(Vec<User>),
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
@@ -225,6 +227,25 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
                 last_refresh = Instant::now();
+            }
+            Ok(Command::JumpToPost { channel_id, post_id }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.posts_around(&channel_id, &post_id) {
+                        Ok(posts) => {
+                            channel = channel_id.clone();
+                            thread_root.clear();
+                            older_page = 0;
+                            last_posts = posts.clone();
+                            last_thread.clear();
+                            let _ = events.send(Event::Jumped {
+                                channel_id, post_id, posts, users: api.user_labels()
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Переход к сообщению: {err}")));
+                        }
+                    }
+                }
             }
             Ok(Command::LoadOlder) => {
                 if let Some(api) = api.as_mut() {
