@@ -94,6 +94,19 @@ fn is_visible(ch: &Channel, team: &str, search: &str, unread_only: bool,
         && (!unread_only || unread)
 }
 
+fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str)
+    -> Option<egui::TextureHandle> {
+    // Prevent unusually large image dimensions from causing high allocations.
+    let dimensions = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if dimensions.0 > 4096 || dimensions.1 > 4096 { return None; }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let scaled = decoded.thumbnail(max_px, max_px).to_rgba8();
+    let size = [scaled.width() as usize, scaled.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, scaled.as_raw());
+    Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR))
+}
+
 fn emoji_symbol(name: &str) -> &str {
     match name {
         "thumbsup" | "+1" => "👍",
