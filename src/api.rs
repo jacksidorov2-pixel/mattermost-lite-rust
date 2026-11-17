@@ -141,6 +141,24 @@ impl Api {
         Ok(result)
     }
 
+    pub fn posts_around(&mut self, channel_id: &str, post_id: &str) -> Result<Vec<Post>> {
+        safe_file_id(channel_id)?;
+        safe_file_id(post_id)?;
+        let before: PostsPage = self.get(
+            &format!("/channels/{channel_id}/posts?before={post_id}&per_page=30"))?;
+        let after: PostsPage = self.get(
+            &format!("/channels/{channel_id}/posts?after={post_id}&per_page=30"))?;
+        let center: Post = self.get(&format!("/posts/{post_id}"))?;
+        if center.channel_id != channel_id { bail!("Сообщение находится в другом канале"); }
+        let mut posts = before.chronological();
+        posts.push(center);
+        posts.extend(after.chronological());
+        posts.sort_by(|a, b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
+        posts.dedup_by(|a, b| a.id == b.id);
+        self.resolve_post_authors(&posts)?;
+        Ok(posts)
+    }
+
     pub fn thread(&mut self, root_id: &str) -> Result<Vec<Post>> {
         let page: PostsPage = self.get(&format!("/posts/{root_id}/thread?per_page=60"))?;
         let result = page.chronological();
