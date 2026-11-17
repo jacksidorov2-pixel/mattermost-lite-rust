@@ -2,17 +2,17 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.9 status |
+| Area | Current v0.10 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Implemented |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites and server-defined categories fetched per team, fallback grouping for unsupported servers |
-| Chat posts and compose | Implemented; Markdown insertion toolbar, session-local per-channel drafts, bounded history paging |
+| Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Thread replies in right panel | Implemented; native mark-thread-unread for followed threads |
 | Followed threads and follow/unfollow | Server-backed first page (up to 60) with thread open and follow/unfollow; pagination pending |
-| Search across channels | Implemented through REST API |
+| Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
 | Edit / delete own messages | Implemented; server permissions apply |
-| Emoji reactions and counters | Six popular emoji plus custom emoji shortname input, server reaction toggling and counters |
+| Emoji reactions and counters | Native searchable popular/custom emoji picker, manual shortcode, reaction toggling and counters; custom images not rendered in picker |
 | Native Markdown rendering | CommonMark viewer with tables, links, code, lists and formatting; proprietary post types incomplete |
 | Unread counts | API-based where supported; periodically refreshed |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
@@ -27,7 +27,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search highlighting | Planned | 
 | Jump to a specific search/saved post | Implemented with bounded before/after context and scrolling |
 | Mark individual post unread | Implemented via server API |
-| Desktop notifications | Opt-in generic Windows toasts for incoming background posts; no message text or channel names in OS toast; native tray and sounds still planned |
+| Desktop notifications | Opt-in generic Windows toasts for background messages, exact server mention recipient IDs and direct/group channels; per-channel notification preferences and DND honoured, no body/channel in toast |
 | Encrypted local account storage, keychain, auto-login | Planned; currently no credential persistence |
 | SSO/Keycloak/SAML | Explicitly out of scope by user request |
 | Calls, screen sharing, Boards, Playbooks | Not yet supported, would require dedicated native integrations |

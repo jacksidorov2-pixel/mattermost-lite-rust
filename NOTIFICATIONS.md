@@ -11,3 +11,15 @@ The bell icon enables generic Windows toasts for events received from WebSocket 
 
 ## v0.7 per-channel server preferences
 The channel settings dialog now updates the channel header/purpose/title (where authorized) and the current user's desktop notification level using the official Mattermost REST endpoints. The Lite generic toast respects `desktop=none`, and suppresses generic toasts for `mention` until a mention-aware implementation is available (to avoid false mention alerts).
+
+## v0.10 mention-aware notifications
+The client now parses authenticated Mattermost websocket posted events, including the JSON-encoded recipient ID list in `data.mentions` and the `data.channel_type` field. The OS toast remains generic: no body, title, sender or internal address.
+
+- `desktop=none`: suppress.
+- `desktop=mention`: notify only when the current user is explicitly mentioned, or for a DM/group conversation.
+- `desktop=all` and fallback/default: generic notification.
+- Own messages and messages in the currently selected channel are not surfaced as background toasts.
+- Manual user DND suppresses local notifications.
+- Notifications remain opt-in and rate limited to one every 10 seconds.
+
+Unsupported/faulty websocket mention metadata is treated as no verified mention instead of guessing based on message contents. This is limited to desktop client alerts, not a replacement for server push notifications.
