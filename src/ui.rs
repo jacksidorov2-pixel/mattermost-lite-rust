@@ -32,6 +32,9 @@ pub struct LiteApp {
     members_open: bool, member_users: Vec<User>, invite_query: String, invite_users: Vec<User>,
     profile: Option<(User, String)>,
     my_status: String, leave_confirm: bool,
+    settings_open: bool, settings_id: String, settings_title: String,
+    settings_purpose: String, settings_header: String, settings_kind: String,
+    settings_desktop: String,
     mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
@@ -72,6 +75,10 @@ impl Default for LiteApp {
             members_open: false, member_users: vec![],
             invite_query: String::new(), invite_users: vec![], profile: None,
             my_status: "online".into(), leave_confirm: false,
+            settings_open: false, settings_id: String::new(),
+            settings_title: String::new(), settings_purpose: String::new(),
+            settings_header: String::new(), settings_kind: String::new(),
+            settings_desktop: "default".into(),
             mention_users: vec![], mention_query: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
@@ -181,8 +188,15 @@ impl LiteApp {
                     self.me = username; self.my_id = user_id; self.notice.clear();
                 }
                 Event::Channels { channels, users } => { self.channels = channels; self.users.extend(users); }
-                Event::BackgroundPost(_channel_id) => {
+                Event::BackgroundPost(channel_id) => {
+                    let notification_mode = self.membership.get(&channel_id)
+                        .and_then(|m| m.notify_props.get("desktop"))
+                        .map(String::as_str).unwrap_or("default");
+                    // Generic toasts cannot discriminate mention-only events yet.
+                    // Do not notify in 'none' or 'mention' mode.
                     if self.notifications_enabled
+                        && notification_mode != "none"
+                        && notification_mode != "mention"
                         && self.last_notification.elapsed() >= Duration::from_secs(10) {
                         self.last_notification = Instant::now();
                         // No message body or channel name in OS notifications.
@@ -244,6 +258,19 @@ impl LiteApp {
                         self.member_users = users;
                         self.members_open = true;
                     }
+                }
+                Event::ChannelEdited(updated) => {
+                    if let Some(existing) = self.channels.iter_mut().find(|c| c.id == updated.id) {
+                        *existing = updated;
+                    }
+                    self.settings_open = false;
+                    self.notice = "Изменения канала сохранены".into();
+                }
+                Event::ChannelNotifyUpdated { channel_id, desktop } => {
+                    if let Some(member) = self.membership.get_mut(&channel_id) {
+                        member.notify_props.insert("desktop".into(), desktop);
+                    }
+                    self.notice = "Уведомления канала обновлены".into();
                 }
                 Event::UserProfile { user, status } => {
                     self.profile = Some((user, status));
@@ -392,6 +419,7 @@ impl LiteApp {
                     self.create_open = false; self.invite_users.clear();
                     self.members_open = false; self.member_users.clear();
                     self.profile = None; self.leave_confirm = false;
+                    self.settings_open = false;
                     self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
                     self.avatar_requests.clear(); self.preview_requests.clear();
@@ -1071,7 +1099,10 @@ impl LiteApp {
                 let ch = self.channels.iter().find(|ch| ch.id == self.channel_id);
                 let title = ch.map(|ch| ch.label(&self.users, &self.my_id)).unwrap_or_else(|| "Канал".into());
                 let header = ch.map(|ch| ch.header.clone()).unwrap_or_default();
-                let regular_channel = ch.is_some_and(|ch| ch.kind == "O" || ch.kind == "P");
+                let purpose = ch.map(|ch| ch.purpose.clone()).unwrap_or_default();
+                let channel_kind = ch.map(|ch| ch.kind.clone()).unwrap_or_default();
+                let regular_channel = channel_kind == "O" || channel_kind == "P";
+                let mut open_settings = false;
                 let mut favorite = false;
                 let mut open_members = false;
                 let mut open_pinned = false;
@@ -1086,14 +1117,16 @@ impl LiteApp {
                     if ui.small_button("📌").on_hover_text("Закреплённые сообщения").clicked() {
                         open_pinned = true;
                     }
-                    if regular_channel {
-                        ui.menu_button("⋯", |ui| {
-                            if ui.button("Выйти из канала…").clicked() {
-                                self.leave_confirm = true;
-                                ui.close_menu();
-                            }
-                        });
-                    }
+                    ui.menu_button("⋯", |ui| {
+                        if ui.button("Настройки канала…").clicked() {
+                            open_settings = true;
+                            ui.close_menu();
+                        }
+                        if regular_channel && ui.button("Выйти из канала…").clicked() {
+                            self.leave_confirm = true;
+                            ui.close_menu();
+                        }
+                    });
                     if ui.small_button("⌕").on_hover_text("Поиск по этому каналу").clicked() {
                         self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
                         self.search();
@@ -1104,6 +1137,17 @@ impl LiteApp {
                         }
                     });
                 });
+                if open_settings {
+                    self.settings_id = self.channel_id.clone();
+                    self.settings_title = title;
+                    self.settings_header = header.clone();
+                    self.settings_purpose = purpose;
+                    self.settings_kind = channel_kind;
+                    self.settings_desktop = self.membership.get(&self.settings_id)
+                        .and_then(|m| m.notify_props.get("desktop"))
+                        .cloned().unwrap_or_else(|| "default".into());
+                    self.settings_open = true;
+                }
                 if open_members {
                     self.command(Command::ChannelMembers(self.channel_id.clone()));
                 }
@@ -1195,6 +1239,55 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            let mut opened = true;
+            egui::Window::new("Настройки канала")
+                .open(&mut opened).default_width(450.0).show(ctx, |ui| {
+                    if self.settings_kind == "O" || self.settings_kind == "P" {
+                        ui.label("Название канала");
+                        ui.add(egui::TextEdit::singleline(&mut self.settings_title)
+                            .desired_width(f32::INFINITY));
+                        ui.label("Описание");
+                        ui.add(egui::TextEdit::multiline(&mut self.settings_purpose)
+                            .desired_rows(2).desired_width(f32::INFINITY));
+                    }
+                    ui.label("Заголовок канала (Markdown)");
+                    ui.add(egui::TextEdit::multiline(&mut self.settings_header)
+                        .desired_rows(4).desired_width(f32::INFINITY));
+                    if ui.button("Сохранить свойства").clicked() {
+                        self.command(Command::PatchChannel {
+                            channel_id: self.settings_id.clone(),
+                            title: self.settings_title.clone(),
+                            purpose: self.settings_purpose.clone(),
+                            header: self.settings_header.clone(),
+                            kind: self.settings_kind.clone(),
+                        });
+                    }
+                    ui.separator();
+                    ui.label("Уведомления рабочего стола в этом канале");
+                    egui::ComboBox::from_id_salt("channel_desktop_notifications")
+                        .selected_text(match self.settings_desktop.as_str() {
+                            "all" => "Все сообщения",
+                            "mention" => "Только упоминания",
+                            "none" => "Отключены",
+                            _ => "Как в настройках аккаунта",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_desktop, "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_desktop, "all".into(), "Все сообщения");
+                            ui.selectable_value(&mut self.settings_desktop, "mention".into(), "Только упоминания");
+                            ui.selectable_value(&mut self.settings_desktop, "none".into(), "Отключены");
+                        });
+                    if ui.button("Применить уведомления").clicked() {
+                        self.command(Command::SetChannelNotify {
+                            channel_id: self.settings_id.clone(),
+                            desktop: self.settings_desktop.clone(),
+                        });
+                    }
+                    ui.small("Дополнительные локальные уведомления Lite включаются кнопкой колокольчика.");
+                });
+            self.settings_open = opened;
+        }
         if self.directory_open {
             let mut open = true;
             egui::Window::new("Каталог каналов")

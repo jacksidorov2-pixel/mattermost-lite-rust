@@ -15,6 +15,8 @@ pub enum Command {
     SearchInvite(String),
     LeaveChannel(String),
     ChannelMembers(String),
+    PatchChannel { channel_id: String, title: String, purpose: String, header: String, kind: String },
+    SetChannelNotify { channel_id: String, desktop: String },
     LoadUserProfile(String),
     SetMyStatus(String),
     LoadPinned(String),
@@ -56,6 +58,8 @@ pub enum Event {
     InviteMatches(Vec<User>),
     ChannelLeft(String),
     Members { channel_id: String, users: Vec<User> },
+    ChannelEdited(Channel),
+    ChannelNotifyUpdated { channel_id: String, desktop: String },
     UserProfile { user: User, status: String },
     MyStatus(String),
     PinnedPosts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
@@ -398,6 +402,36 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             let _ = events.send(Event::Members { channel_id: id, users });
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Участники канала: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::PatchChannel { channel_id, title, purpose, header, kind }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.patch_channel(&channel_id, &title, &purpose, &header, &kind) {
+                        Ok(updated) => {
+                            let _ = events.send(Event::ChannelEdited(updated));
+                            if let Ok(channels) = api.channels() {
+                                let _ = events.send(Event::Channels { channels, users: api.user_labels() });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Настройки канала: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::SetChannelNotify { channel_id, desktop }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.set_channel_notifications(&channel_id, &desktop) {
+                        Ok(()) => {
+                            let _ = events.send(Event::ChannelNotifyUpdated { channel_id, desktop });
+                            if let Ok(members) = api.memberships() {
+                                let _ = events.send(Event::Memberships(members));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Уведомления канала: {err}")));
+                        }
                     }
                 }
             }
