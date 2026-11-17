@@ -186,6 +186,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn categories_keep_server_order() {
+        let one = SidebarCategory {
+            id: "a".into(), display_name: "A".into(),
+            kind: "custom".into(), channel_ids: vec![], collapsed: false
+        };
+        let two = SidebarCategory {
+            id: "b".into(), display_name: "B".into(),
+            kind: "custom".into(), channel_ids: vec![], collapsed: true
+        };
+        let result = OrderedSidebarCategories {
+            categories: vec![one, two], order: vec!["b".into(), "a".into()]
+        }.in_display_order();
+        assert_eq!(result[0].id, "b");
+        assert!(result[0].collapsed);
+    }
+
+    #[test]
     fn user_display_name() {
         let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into(), nickname: String::new(), position: String::new(), email: String::new() };
         assert_eq!(u.label(), "Alice A");
