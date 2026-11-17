@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -34,6 +34,7 @@ impl EmojiAnimation {
 
 pub struct LiteApp {
     worker: Worker,
+    zoom_factor: f32, font_status: String,
     server: String, login: String, password: String, otp: String, token: String,
     token_mode: bool, connecting: bool, connected: bool,
     me: String, my_id: String, my_handle: String,
@@ -101,6 +102,7 @@ impl Default for LiteApp {
     fn default() -> Self {
         Self {
             worker: Worker::start(),
+            zoom_factor: 1.0, font_status: String::new(),
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
             connecting: false, connected: false, me: String::new(), my_id: String::new(),
@@ -173,6 +175,19 @@ enum Action {
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
     JumpThread { channel_id: String, root_id: String, post_id: String },
+}
+
+fn next_zoom(current: f32, change: i32) -> f32 {
+    (((current + change as f32 * 0.1).clamp(0.8, 1.6)) * 10.0).round() / 10.0
+}
+
+fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
+    let raw = emoji_symbol(name);
+    if raw.starts_with(':') || font_support::emoji_supported(ctx, &raw) {
+        raw
+    } else {
+        format!(":{name}:")
+    }
 }
 
 fn initials(text: &str) -> String {
@@ -2826,7 +2841,12 @@ pub fn launch() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Mattermost Lite — Rust", options,
-        Box::new(|_cc| Ok(Box::new(LiteApp::default()))))
+        Box::new(|cc| {
+            let report = font_support::install(&cc.egui_ctx);
+            let mut app = LiteApp::default();
+            app.font_status = report;
+            Ok(Box::new(app))
+        }))
 }
 
 #[cfg(test)]
@@ -2834,6 +2854,13 @@ mod tests {
     use super::{initials, is_visible};
     use std::collections::HashMap;
     use crate::model::Channel;
+
+    #[test]
+    fn ui_zoom_is_bounded() {
+        assert_eq!(super::next_zoom(1.0, 1), 1.1);
+        assert_eq!(super::next_zoom(0.8, -1), 0.8);
+        assert_eq!(super::next_zoom(1.6, 1), 1.6);
+    }
 
     #[test]
     fn markdown_formats_unicode_selection_and_can_toggle_off() {
