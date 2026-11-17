@@ -757,6 +757,9 @@ impl LiteApp {
                             .hint_text("Найти сообщение или канал…"));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if ui.small_button("⌕").on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
+                    if ui.small_button("⚙").on_hover_text("Фильтры поиска").clicked() {
+                        self.search_filters_open = !self.search_filters_open;
+                    }
                     if ui.small_button("@").on_hover_text("Поиск упоминаний").clicked() {
                         self.search_text = "@" .to_owned() + &self.me;
                         self.search();
@@ -770,6 +773,23 @@ impl LiteApp {
                     }
                 });
             });
+        if self.search_filters_open {
+            egui::TopBottomPanel::top("search_facets")
+                .frame(egui::Frame::default().fill(TOP).inner_margin(egui::Margin::symmetric(10, 4)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut self.search_only_me, "От меня");
+                        ui.checkbox(&mut self.search_only_channel, "В текущем канале");
+                        ui.checkbox(&mut self.search_has_files, "С вложениями");
+                        if ui.small_button("Найти").clicked() { self.search(); }
+                        if ui.small_button("Сбросить").clicked() {
+                            self.search_only_me = false;
+                            self.search_only_channel = false;
+                            self.search_has_files = false;
+                        }
+                    });
+                });
+        }
     }
 
     fn teams_panel(&mut self, ctx: &egui::Context) {
@@ -1093,6 +1113,10 @@ impl LiteApp {
                                     self.reaction_input.clear();
                                     ui.close_menu();
                                 }
+                                if ui.button("Каталог эмодзи…").clicked() {
+                                    action = Some(Action::EmojiPicker(post.id.clone()));
+                                    ui.close_menu();
+                                }
                             });
                             ui.menu_button("⋯", |ui| {
                                 let currently_saved = self.saved_ids.contains(&post.id);
@@ -1346,7 +1370,7 @@ impl LiteApp {
                         if ui.small_button("×").clicked() { self.search_open = false; }
                     });
                     if !self.saved_view && !self.pinned_view {
-                        ui.label(RichText::new(format!("Запрос: {}", self.search_text)).color(MUTED));
+                        ui.label(RichText::new(format!("Запрос: {}", self.active_search_query)).color(MUTED));
                     }
                     ui.separator();
                     if self.search_loading { ui.spinner(); }
@@ -1410,6 +1434,54 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        if let Some(post_id) = self.emoji_picker_post.clone() {
+            let mut open = true;
+            egui::Window::new("Реакция на сообщение")
+                .open(&mut open).default_width(410.0).show(ctx, |ui| {
+                    ui.label("Популярные реакции");
+                    let mut chosen: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (icon, name) in [
+                            ("👍", "thumbsup"), ("👎", "thumbsdown"), ("✅", "white_check_mark"),
+                            ("👀", "eyes"), ("❤️", "heart"), ("🎉", "tada"),
+                            ("😄", "smile"), ("🚀", "rocket"), ("🔥", "fire"),
+                            ("👏", "clap"), ("💯", "100"), ("😕", "confused"),
+                            ("🤔", "thinking"), ("😂", "joy"), ("🙏", "pray"),
+                            ("💪", "muscle"), ("⭐", "star"), ("❗", "exclamation"),
+                            ("🚨", "rotating_light"), ("🐛", "bug"), ("🛠", "hammer_and_wrench")
+                        ] {
+                            if ui.small_button(icon).on_hover_text(name).clicked() {
+                                chosen = Some(name.to_owned());
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Поиск корпоративных эмодзи по имени");
+                    ui.horizontal(|ui| {
+                        let input = ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                            .hint_text("Начни вводить имя").desired_width(260.0));
+                        let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (enter || ui.small_button("Найти").clicked())
+                            && self.emoji_query.trim().chars().count() >= 2 {
+                            self.emoji_results.clear();
+                            self.command(Command::SearchEmoji(self.emoji_query.clone()));
+                        }
+                    });
+                    let mut selected: Option<String> = None;
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for emoji in &self.emoji_results {
+                            if ui.button(format!(":{}:", emoji.name)).clicked() {
+                                selected = Some(emoji.name.clone());
+                            }
+                        }
+                    });
+                    if let Some(name) = selected.or(chosen) {
+                        self.command(Command::React { post_id: post_id.clone(), emoji: name });
+                        self.emoji_picker_post = None;
+                    }
+                });
+            if !open { self.emoji_picker_post = None; }
+        }
         if self.custom_open {
             let mut open = true;
             egui::Window::new("Пользовательский статус")
@@ -1842,6 +1914,14 @@ mod tests {
         assert_eq!(text, "Готово **важно**");
         super::append_markdown_snippet(&mut text, "\n- пункт");
         assert!(text.ends_with("\n- пункт"));
+    }
+
+    #[test]
+    fn search_filters_accept_only_valid_channel_and_user_tokens() {
+        assert_eq!(super::build_search_query("report", Some("alice"), Some("sec-alerts"), true),
+            "report from:alice in:sec-alerts has:files");
+        assert_eq!(super::build_search_query("a", Some("bad name"), Some("../etc"), false), "a");
+        assert_eq!(super::build_search_query("", None, None, false), "");
     }
 
     #[test]
