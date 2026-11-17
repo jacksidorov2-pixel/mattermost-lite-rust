@@ -2254,10 +2254,12 @@ mod tests {
         let mut range = CCursorRange::two(CCursor::new(0), CCursor::new(6));
         assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
         assert_eq!(draft, "**Привет** мир");
-        assert_eq!(range.as_sorted_char_range(), 2..8);
+        let [start, end] = range.sorted();
+        assert_eq!((start.index, end.index), (2, 8));
         assert!(super::toggle_markdown_selection(&mut draft, &mut range, "**"));
         assert_eq!(draft, "Привет мир");
-        assert_eq!(range.as_sorted_char_range(), 0..6);
+        let [start, end] = range.sorted();
+        assert_eq!((start.index, end.index), (0, 6));
     }
     #[test]
     fn markdown_selection_with_empty_range_keeps_draft() {
