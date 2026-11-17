@@ -11,8 +11,14 @@ use tungstenite::stream::MaybeTlsStream;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     ChangedChannel(String),
+    Typing { channel_id: String, user_id: String, parent_id: String },
     NewPost { channel_id: String, user_id: String, mentions: Vec<String>, direct: bool },
     RefreshSidebar,
+}
+
+fn valid_socket_id(value: &str) -> bool {
+    value.len() >= 4 && value.len() <= 128 &&
+        value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn signal_from_message(raw: &str) -> Option<Signal> {
@@ -43,6 +49,23 @@ fn signal_from_message(raw: &str) -> Option<Signal> {
                 v.pointer("/data/channel_type").and_then(Value::as_str), Some("D" | "G")
             );
             Some(Signal::NewPost { channel_id, user_id, mentions, direct })
+        }
+        "typing" => {
+            let channel_id = v.pointer("/broadcast/channel_id")
+                .and_then(Value::as_str).unwrap_or_default();
+            let user_id = v.pointer("/data/user_id")
+                .and_then(Value::as_str).unwrap_or_default();
+            let parent_id = v.pointer("/data/parent_id")
+                .and_then(Value::as_str).unwrap_or_default();
+            if !valid_socket_id(channel_id) || !valid_socket_id(user_id) ||
+                (!parent_id.is_empty() && !valid_socket_id(parent_id)) {
+                return None;
+            }
+            Some(Signal::Typing {
+                channel_id: channel_id.to_owned(),
+                user_id: user_id.to_owned(),
+                parent_id: parent_id.to_owned()
+            })
         }
         "post_edited" | "post_deleted" | "reaction_added" |
         "reaction_removed" | "thread_updated" | "post_unread" => {
@@ -146,6 +169,17 @@ mod tests {
     #[test]
     fn rejects_invalid_json() {
         assert_eq!(signal_from_message("not a json object"), None);
+    }
+    #[test]
+    fn parses_channel_and_thread_typing_events() {
+        let message = r#"{"event":"typing","broadcast":{"channel_id":"channel123"},"data":{"user_id":"user123","parent_id":"thread123"}}"#;
+        assert_eq!(signal_from_message(message), Some(Signal::Typing {
+            channel_id: "channel123".into(), user_id: "user123".into(),
+            parent_id: "thread123".into()
+        }));
+        assert_eq!(signal_from_message(
+            r#"{"event":"typing","broadcast":{"channel_id":"chan"},"data":{"user_id":""}}"#),
+            None);
     }
     #[test]
     fn refreshes_sidebar_for_new_direct() {

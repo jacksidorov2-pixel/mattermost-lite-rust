@@ -46,6 +46,7 @@ pub enum Command {
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
+    Typing { channel_id: String, root_id: String },
     RefreshChannels,
     LoadSidebarCategories(String),
     Search(String),
@@ -115,6 +116,7 @@ pub enum Event {
     Sent { in_thread: bool },
     Disconnected,
     BackgroundPost { channel_id: String, mentioned: bool, direct: bool },
+    Typing { channel_id: String, user_id: String, root_id: String },
     Error(String),
 }
 
@@ -848,6 +850,14 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
             }
             Ok(Command::CloseThread) => { thread_root.clear(); last_thread.clear(); }
+            Ok(Command::Typing { channel_id, root_id }) => {
+                if channel == channel_id {
+                    if let Some(api) = api.as_ref() {
+                        // Best effort: older servers can disable typing.
+                        let _ = api.publish_typing(&channel_id, &root_id);
+                    }
+                }
+            }
             Ok(Command::Send { channel_id, message, root_id }) => {
                 if let Some(api) = api.as_mut() {
                     match api.send_post(&channel_id, &message, root_id.as_deref()) {
@@ -1058,6 +1068,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             match ws_rx.try_recv() {
                 Ok(Signal::ChangedChannel(ch)) => {
                     if ch == channel { refresh_posts = true; }
+                }
+                Ok(Signal::Typing { channel_id, user_id, parent_id }) => {
+                    if channel_id == channel {
+                        if let Some(api) = api.as_ref() {
+                            if user_id != api.me.id {
+                                let _ = events.send(Event::Typing {
+                                    channel_id, user_id, root_id: parent_id
+                                });
+                            }
+                        }
+                    }
                 }
                 Ok(Signal::NewPost { channel_id, user_id, mentions, direct }) => {
                     if channel_id == channel {

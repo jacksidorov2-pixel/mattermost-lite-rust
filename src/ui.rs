@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -73,6 +73,12 @@ pub struct LiteApp {
     search_has_files: bool, active_search_query: String,
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
+    thread_drafts: HashMap<String, String>,
+    draft_store: DraftStore,
+    draft_scope: String, draft_restoring: bool, draft_ready: bool,
+    last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
+    draft_browser_open: bool, draft_delete_confirm: bool,
+    shortcuts_open: bool,
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
@@ -85,6 +91,9 @@ pub struct LiteApp {
     last_notification: Instant,
     user_statuses: HashMap<String, String>,
     last_presence_refresh: Instant,
+    typing_users: HashMap<String, (String, String, Instant)>,
+    last_typing_sent: Instant, last_typing_context: String,
+    send_typing_enabled: bool,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
     emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
@@ -146,6 +155,11 @@ impl Default for LiteApp {
             search_has_files: false, active_search_query: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
+            thread_drafts: HashMap::new(), draft_store: DraftStore::start(),
+            draft_scope: String::new(), draft_restoring: false, draft_ready: false,
+            last_draft_scan: Instant::now() - Duration::from_secs(5),
+            last_draft_snapshot: HashMap::new(), draft_browser_open: false,
+            draft_delete_confirm: false, shortcuts_open: false,
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -156,6 +170,9 @@ impl Default for LiteApp {
             last_notification: Instant::now() - Duration::from_secs(30),
             user_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
+            typing_users: HashMap::new(),
+            last_typing_sent: Instant::now() - Duration::from_secs(30),
+            last_typing_context: String::new(), send_typing_enabled: true,
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
             emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
@@ -665,6 +682,11 @@ impl LiteApp {
                     self.connected = true; self.connecting = false;
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
+                    self.draft_scope = format!("{}|{}", self.server.trim_end_matches('/').to_lowercase(), self.my_id);
+                    self.draft_ready = false;
+                    self.draft_restoring = true;
+                    self.last_draft_snapshot.clear();
+                    self.draft_store.load(self.draft_scope.clone());
                 }
                 Event::Channels { channels, users } => {
                     self.channels = channels;
@@ -804,6 +826,7 @@ impl LiteApp {
                 }
                 Event::ChannelLeft(id) => {
                     if self.channel_id == id {
+                        self.stash_thread_draft();
                         self.channel_id.clear();
                         self.posts.clear();
                         self.thread_id.clear();
@@ -903,7 +926,7 @@ impl LiteApp {
                         self.draft = self.drafts.get(&channel_id).cloned().unwrap_or_default();
                     }
                     self.posts = roots;
-                    self.thread_id = root_id;
+                    self.switch_thread(root_id);
                     self.thread_posts = replies;
                     self.users.extend(users);
                     self.jump_target = Some(target_id);
@@ -922,7 +945,7 @@ impl LiteApp {
                     self.users.extend(users);
                     self.jump_target = Some(post_id);
                     self.jump_mode = true;
-                    self.thread_id.clear();
+                    self.switch_thread(String::new());
                     self.thread_posts.clear();
                     self.search_open = false;
                 }
@@ -998,6 +1021,16 @@ impl LiteApp {
                     self.users.extend(users);
                     self.search_loading = false; self.search_open = true;
                 }
+                Event::Typing { channel_id, user_id, root_id } => {
+                    if channel_id == self.channel_id && user_id != self.my_id {
+                        self.typing_users.retain(|_, (_, _, when)|
+                            when.elapsed() < Duration::from_secs(6));
+                        if self.typing_users.len() < 8 || self.typing_users.contains_key(&user_id) {
+                            self.typing_users.insert(user_id,
+                                (channel_id, root_id, Instant::now()));
+                        }
+                    }
+                }
                 Event::UserStatuses(statuses) => {
                     for status in statuses {
                         if self.user_statuses.len() < 64
@@ -1033,7 +1066,11 @@ impl LiteApp {
                     }
                 }
                 Event::Sent { in_thread } => {
-                    if in_thread { self.thread_draft.clear(); self.sending_thread = false; }
+                    if in_thread {
+                        self.thread_drafts.remove(&self.thread_draft_key());
+                        self.thread_draft.clear();
+                        self.sending_thread = false;
+                    }
                     else {
                         self.draft.clear();
                         self.drafts.remove(&self.channel_id);
@@ -1045,16 +1082,21 @@ impl LiteApp {
                     self.editing_id.clear(); self.delete_id.clear(); self.notice = message;
                 }
                 Event::Disconnected => {
+                    self.persist_drafts(true);
                     self.connected = false; self.connecting = false;
                     self.channel_id.clear(); self.thread_id.clear();
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.typing_users.clear(); self.last_typing_context.clear();
                     self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
+                    self.thread_drafts.clear(); self.draft_scope.clear();
+                    self.draft_restoring = false; self.draft_ready = false;
+                    self.draft_browser_open = false; self.last_draft_snapshot.clear();
                     self.my_handle.clear(); self.emoji_picker_post = None;
                     self.emoji_results.clear(); self.search_filters_open = false;
                     self.custom_gallery_open = false; self.custom_emojis.clear();
@@ -1172,7 +1214,156 @@ impl LiteApp {
         self.command(Command::Connect { server: self.server.clone(), auth });
     }
 
+    fn typing_label(&self, root_id: &str) -> Option<String> {
+        let mut names = Vec::new();
+        for (user, (channel_id, parent, at)) in &self.typing_users {
+            if channel_id == &self.channel_id && parent == root_id
+                && at.elapsed() < Duration::from_secs(5) {
+                names.push(self.users.get(user)
+                    .cloned().unwrap_or_else(|| "Участник".into()));
+            }
+        }
+        names.sort(); names.dedup(); names.truncate(3);
+        if names.is_empty() { None }
+        else if names.len() == 1 { Some(format!("{} печатает…", names[0])) }
+        else { Some(format!("{} печатают…", names.join(", "))) }
+    }
+
+    fn thread_draft_key(&self) -> String {
+        format!("{}:{}", self.channel_id, self.thread_id)
+    }
+
+    fn stash_thread_draft(&mut self) {
+        if self.channel_id.is_empty() || self.thread_id.is_empty() { return; }
+        let key = self.thread_draft_key();
+        if self.thread_draft.trim().is_empty() {
+            self.thread_drafts.remove(&key);
+        } else {
+            self.thread_drafts.insert(key, self.thread_draft.clone());
+        }
+    }
+
+    fn switch_thread(&mut self, root: String) {
+        self.stash_thread_draft();
+        self.thread_id = root;
+        self.thread_draft = if self.thread_id.is_empty() { String::new() }
+            else { self.thread_drafts.get(&self.thread_draft_key())
+                .cloned().unwrap_or_default() };
+    }
+
+    fn draft_snapshot(&self) -> HashMap<String, String> {
+        let mut result = HashMap::new();
+        for (id, text) in &self.drafts {
+            if !text.trim().is_empty() {
+                result.insert(format!("c:{id}"), text.clone());
+            }
+        }
+        if !self.channel_id.is_empty() {
+            let id = format!("c:{}", self.channel_id);
+            if self.draft.trim().is_empty() { result.remove(&id); }
+            else { result.insert(id, self.draft.clone()); }
+        }
+        for (id, text) in &self.thread_drafts {
+            if !text.trim().is_empty() {
+                result.insert(format!("t:{id}"), text.clone());
+            }
+        }
+        if !self.thread_id.is_empty() && !self.channel_id.is_empty() {
+            let id = format!("t:{}", self.thread_draft_key());
+            if self.thread_draft.trim().is_empty() { result.remove(&id); }
+            else { result.insert(id, self.thread_draft.clone()); }
+        }
+        crate::draft_store::filter_drafts(result)
+    }
+
+    /// Coalesce all editor changes and send only changed snapshots to the
+    /// background DPAPI writer. No encryption or filesystem work on UI thread.
+    fn persist_drafts(&mut self, force: bool) {
+        if !self.draft_ready || self.draft_scope.is_empty() { return; }
+        if !force && self.last_draft_scan.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_draft_scan = Instant::now();
+        let snapshot = self.draft_snapshot();
+        if !force && snapshot == self.last_draft_snapshot { return; }
+        if self.draft_store.save(self.draft_scope.clone(), snapshot.clone()) {
+            self.last_draft_snapshot = snapshot;
+        }
+    }
+
+    fn handle_draft_events(&mut self) {
+        while let Some(event) = self.draft_store.try_recv() {
+            match event {
+                DraftResponse::Loaded { account, drafts } => {
+                    if account != self.draft_scope || !self.draft_restoring { continue; }
+                    self.draft_restoring = false;
+                    for (key, text) in drafts {
+                        if let Some(id) = key.strip_prefix("c:") {
+                            self.drafts.entry(id.to_owned()).or_insert(text);
+                        } else if let Some(id) = key.strip_prefix("t:") {
+                            self.thread_drafts.entry(id.to_owned()).or_insert(text);
+                        }
+                    }
+                    if !self.channel_id.is_empty() && self.draft.is_empty() {
+                        self.draft = self.drafts.get(&self.channel_id)
+                            .cloned().unwrap_or_default();
+                    }
+                    if !self.thread_id.is_empty() && self.thread_draft.is_empty() {
+                        self.thread_draft = self.thread_drafts.get(&self.thread_draft_key())
+                            .cloned().unwrap_or_default();
+                    }
+                    self.last_draft_snapshot = self.draft_snapshot();
+                    self.draft_ready = true;
+                    self.notice = "Черновики восстановлены (Windows DPAPI)".into();
+                }
+                DraftResponse::Failed(message) => {
+                    self.notice = message;
+                    self.draft_ready = false;
+                }
+            }
+        }
+    }
+
+    fn clear_saved_drafts(&mut self) {
+        self.drafts.clear();
+        self.thread_drafts.clear();
+        self.draft.clear();
+        self.thread_draft.clear();
+        self.last_draft_snapshot.clear();
+        if !self.draft_scope.is_empty() && self.draft_ready {
+            self.draft_store.clear(self.draft_scope.clone());
+        }
+        self.notice = "Черновики очищены".into();
+    }
+
+    fn cycle_channel(&mut self, reverse: bool) {
+        let mut ordered = Vec::<String>::new();
+        if self.sidebar_team == self.team_id && !self.sidebar_categories.is_empty() {
+            for category in &self.sidebar_categories {
+                if self.category_collapsed.get(&category.id)
+                    .copied().unwrap_or(category.collapsed) { continue; }
+                for id in &category.channel_ids {
+                    if self.channels.iter().any(|ch| &ch.id == id)
+                        && !ordered.contains(id) { ordered.push(id.clone()); }
+                }
+            }
+        } else {
+            for ch in &self.channels {
+                if !ordered.contains(&ch.id) { ordered.push(ch.id.clone()); }
+            }
+        }
+        if ordered.is_empty() { return; }
+        let current = ordered.iter().position(|id| id == &self.channel_id)
+            .unwrap_or(0);
+        let next = if reverse { (current + ordered.len() - 1) % ordered.len() }
+            else { (current + 1) % ordered.len() };
+        if ordered[next] != self.channel_id {
+            self.open_channel(ordered[next].clone());
+        }
+    }
+
     fn open_channel(&mut self, id: String) {
+        self.stash_thread_draft();
         if !self.channel_id.is_empty() {
             if self.draft.trim().is_empty() { self.drafts.remove(&self.channel_id); }
             else { self.drafts.insert(self.channel_id.clone(), self.draft.clone()); }
@@ -1202,7 +1393,7 @@ impl LiteApp {
         if terms.is_empty() { return; }
         self.active_search_query = terms.clone();
         self.search_open = true; self.search_loading = true;
-        self.thread_id.clear();
+        self.switch_thread(String::new());
         self.command(Command::Search(terms));
     }
 
@@ -1220,7 +1411,7 @@ impl LiteApp {
     fn act(&mut self, action: Action) {
         match action {
             Action::Thread(id) => {
-                self.thread_id = id.clone(); self.thread_posts.clear();
+                self.switch_thread(id.clone()); self.thread_posts.clear();
                 self.search_open = false; self.command(Command::OpenThread(id));
             }
             Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
@@ -1446,6 +1637,8 @@ impl LiteApp {
                         } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
                         ui.colored_label(status_color, "●").on_hover_text(status_name);
                         ui.menu_button(format!("{display_name}"), |ui| {
+                            ui.checkbox(&mut self.send_typing_enabled,
+                                "Показывать другим, когда я печатаю");
                             for (status, title) in [
                                 ("online", "В сети"),
                                 ("away", "Отошёл"),
@@ -1678,7 +1871,16 @@ impl LiteApp {
                     }
                     ui.separator();
                 }
-                ui.label(RichText::new("Черновики (в этом сеансе)").color(theme_color(self.dark, MUTED)).size(11.5));
+                let draft_count = self.drafts.values().filter(|text| !text.trim().is_empty()).count()
+                    + self.thread_drafts.values().filter(|text| !text.trim().is_empty()).count()
+                    + usize::from(!self.channel_id.is_empty() && !self.draft.trim().is_empty()
+                        && !self.drafts.contains_key(&self.channel_id))
+                    + usize::from(!self.thread_id.is_empty() && !self.thread_draft.trim().is_empty()
+                        && !self.thread_drafts.contains_key(&self.thread_draft_key()));
+                if ui.small_button(format!("Черновики · {draft_count}"))
+                    .on_hover_text("Открыть локальные защищённые черновики").clicked() {
+                    self.draft_browser_open = true;
+                }
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
                 let mut open_channel = None;
@@ -2047,6 +2249,7 @@ impl LiteApp {
         let mut send = false;
         let mut attach = false;
         let mut active = false;
+        let mut edited = false;
         let mut insert: Option<&'static str> = None;
         let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         egui::Frame::default().fill(
@@ -2059,7 +2262,9 @@ impl LiteApp {
                     .id(editor_id)
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
                     .hint_text(if thread { "Ответить в этой теме…" } else { "Написать сообщение…" });
-                active = ui.add_enabled(!pending, editor).has_focus();
+                let editor_response = ui.add_enabled(!pending, editor);
+                active = editor_response.has_focus();
+                edited = editor_response.changed();
                 if active && !pending {
                     for (key, snippet) in [
                         (egui::Key::B, "**жирный текст**"),
@@ -2111,6 +2316,11 @@ impl LiteApp {
                 append_markdown_snippet(draft, snippet);
             }
         }
+        let editor_bytes = if thread { self.thread_draft.len() } else { self.draft.len() };
+        if editor_bytes > crate::draft_store::MAX_TEXT_BYTES {
+            ui.colored_label(Color32::YELLOW,
+                "Черновик длиннее 32 КиБ: текст останется в редакторе, но не сохранится между запусками");
+        }
         if active {
             let text = if thread { &self.thread_draft } else { &self.draft };
             let current = active_mention(text).unwrap_or_default();
@@ -2144,6 +2354,22 @@ impl LiteApp {
                     self.mention_query.clear();
                     self.mention_users.clear();
                 }
+            }
+        }
+        if edited && !pending && self.send_typing_enabled {
+            let nonempty = if thread { !self.thread_draft.trim().is_empty() }
+                else { !self.draft.trim().is_empty() };
+            let context = format!("{}:{}", self.channel_id,
+                if thread { self.thread_id.as_str() } else { "" });
+            if nonempty && !self.channel_id.is_empty()
+                && (self.last_typing_context != context
+                    || self.last_typing_sent.elapsed() >= Duration::from_secs(4)) {
+                self.last_typing_sent = Instant::now();
+                self.last_typing_context = context;
+                self.command(Command::Typing {
+                    channel_id: self.channel_id.clone(),
+                    root_id: if thread { self.thread_id.clone() } else { String::new() }
+                });
             }
         }
         if active && !pending && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
@@ -2291,6 +2517,10 @@ impl LiteApp {
                 });
                 self.posts = posts;
                 if let Some(action) = action { self.act(action); }
+                if let Some(text) = self.typing_label("") {
+                    ui.label(RichText::new(text).size(11.0)
+                        .color(theme_color(self.dark, MUTED)));
+                }
                 ui.add_space(6.0);
                 self.composer(ui, false);
             });
@@ -2352,7 +2582,7 @@ impl LiteApp {
                             follow_action = Some(!following);
                         }
                         if ui.small_button("×").on_hover_text("Закрыть обсуждение").clicked() {
-                            self.thread_id.clear();
+                            self.switch_thread(String::new());
                             self.thread_posts.clear();
                             self.command(Command::CloseThread);
                         }
@@ -2386,6 +2616,10 @@ impl LiteApp {
                     });
                     self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
+                    if let Some(text) = self.typing_label(&self.thread_id) {
+                        ui.label(RichText::new(text).size(11.0)
+                            .color(theme_color(self.dark, MUTED)));
+                    }
                     ui.add_space(6.0);
                     self.composer(ui, true);
                 }
@@ -2489,7 +2723,133 @@ impl LiteApp {
         }
     }
 
+    fn draft_browser(&mut self, ctx: &egui::Context) {
+        if !self.draft_browser_open { return; }
+        let mut open = true;
+        let entries = self.draft_snapshot();
+        let mut keys: Vec<_> = entries.keys().cloned().collect();
+        keys.sort();
+        let mut jump_channel = None;
+        let mut jump_thread = None;
+        let mut remove = None;
+        egui::Window::new("Черновики")
+            .open(&mut open).default_width(540.0).show(ctx, |ui| {
+                ui.label("Тексты сохраняются зашифрованно для текущего пользователя Windows.");
+                ui.small("Черновики не передаются на сервер до отправки сообщения.");
+                if !self.draft_ready {
+                    ui.colored_label(egui::Color32::YELLOW,
+                        "Защищённое хранилище недоступно — сохранение только в памяти.");
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    if keys.is_empty() {
+                        ui.weak("Черновиков пока нет");
+                    }
+                    for key in &keys {
+                        let Some(text) = entries.get(key) else { continue };
+                        let (label, channel_id, root_id) = if let Some(id) = key.strip_prefix("c:") {
+                            let label = self.channels.iter().find(|ch| ch.id == id)
+                                .map(|ch| ch.label(&self.users, &self.my_id))
+                                .unwrap_or_else(|| format!("Канал {id}"));
+                            (label, id.to_string(), None)
+                        } else if let Some(ids) = key.strip_prefix("t:") {
+                            let Some((channel_id, root_id)) = ids.split_once(':') else { continue };
+                            ("Обсуждение".into(), channel_id.to_owned(),
+                                Some(root_id.to_owned()))
+                        } else { continue };
+                        let snippet: String = text.chars().take(90).collect();
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                if ui.link(label).on_hover_text("Вернуться к черновику").clicked() {
+                                    if let Some(root) = root_id.clone() {
+                                        jump_thread = Some((channel_id.clone(), root));
+                                    } else {
+                                        jump_channel = Some(channel_id.clone());
+                                    }
+                                }
+                                ui.weak(snippet.replace('\n', " ").chars().take(90).collect::<String>());
+                            });
+                            if ui.small_button("×").on_hover_text("Удалить этот черновик").clicked() {
+                                remove = Some(key.clone());
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Удалить все сохранённые черновики").clicked() {
+                        self.draft_delete_confirm = true;
+                    }
+                    ui.weak(format!("Записей: {}", keys.len()));
+                });
+            });
+        self.draft_browser_open = open;
+        if let Some(id) = remove {
+            if let Some(channel) = id.strip_prefix("c:") {
+                self.drafts.remove(channel);
+                if channel == self.channel_id { self.draft.clear(); }
+            } else if let Some(root) = id.strip_prefix("t:") {
+                self.thread_drafts.remove(root);
+                if root == self.thread_draft_key() { self.thread_draft.clear(); }
+            }
+            self.persist_drafts(true);
+        }
+        if let Some(id) = jump_channel {
+            self.open_channel(id);
+            self.draft_browser_open = false;
+        }
+        if let Some((channel_id, root_id)) = jump_thread {
+            self.open_channel(channel_id);
+            self.switch_thread(root_id.clone());
+            self.command(Command::OpenThread(root_id));
+            self.draft_browser_open = false;
+        }
+        if self.draft_delete_confirm {
+            let mut confirm = true;
+            egui::Window::new("Удалить все черновики?")
+                .open(&mut confirm).collapsible(false).show(ctx, |ui| {
+                    ui.label("Все локально сохранённые тексты этой учётной записи будут удалены.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Удалить").clicked() {
+                            self.clear_saved_drafts();
+                            self.draft_delete_confirm = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.draft_delete_confirm = false;
+                        }
+                    });
+                });
+            if !confirm { self.draft_delete_confirm = false; }
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.draft_browser(ctx);
+        if self.shortcuts_open {
+            let mut open = true;
+            egui::Window::new("Горячие клавиши")
+                .open(&mut open).default_width(390.0).show(ctx, |ui| {
+                    for (keys, action) in [
+                        ("Ctrl+K", "Поиск канала"),
+                        ("Ctrl+F", "Поиск сообщений"),
+                        ("Ctrl+Tab", "Следующий канал"),
+                        ("Ctrl+Shift+Tab", "Предыдущий канал"),
+                        ("Ctrl+J", "Открыть черновики"),
+                        ("Ctrl+Shift+D", "Новое личное сообщение"),
+                        ("Ctrl+Enter", "Отправить сообщение"),
+                        ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
+                        ("Ctrl+R", "Обновить сообщения"),
+                        ("F1", "Показать горячие клавиши"),
+                        ("Esc", "Закрыть текущую панель")
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.monospace(keys);
+                            ui.label(action);
+                        });
+                    }
+                });
+            self.shortcuts_open = open;
+        }
         if self.bookmarks_open {
             let mut open = true;
             egui::Window::new("Закладки канала")
@@ -2821,7 +3181,7 @@ impl LiteApp {
                     if let Some((channel_id, root_id)) = selected {
                         if !channel_id.is_empty() {
                             self.open_channel(channel_id);
-                            self.thread_id = root_id.clone();
+                            self.switch_thread(root_id.clone());
                             self.thread_posts.clear();
                             self.command(Command::OpenThread(root_id));
                             self.followed_open = false;
@@ -3081,9 +3441,20 @@ impl LiteApp {
     }
 }
 
+impl Drop for LiteApp {
+    fn drop(&mut self) {
+        self.persist_drafts(true);
+        self.draft_store.flush();
+    }
+}
+
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        self.typing_users.retain(|_, (_, _, at)|
+            at.elapsed() < Duration::from_secs(6));
+        self.handle_draft_events();
+        self.persist_drafts(false);
         if self.connected { self.refresh_dm_identities(false); }
         if self.connected && !self.channel_id.is_empty() {
             // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
@@ -3103,7 +3474,7 @@ impl eframe::App for LiteApp {
             }
         }
         if self.connected {
-            let (channels, search, dm, reload, escape) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, next, prev, drafts, help) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -3111,8 +3482,16 @@ impl eframe::App for LiteApp {
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
                     ctrl && i.key_pressed(egui::Key::R),
                     i.key_pressed(egui::Key::Escape),
+                    ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab),
+                    ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab),
+                    ctrl && i.key_pressed(egui::Key::J),
+                    i.key_pressed(egui::Key::F1),
                 )
             });
+            if next { self.cycle_channel(false); }
+            if prev { self.cycle_channel(true); }
+            if drafts { self.draft_browser_open = true; }
+            if help { self.shortcuts_open = !self.shortcuts_open; }
             if channels {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("channel_filter")));
             }
@@ -3132,7 +3511,7 @@ impl eframe::App for LiteApp {
             if escape {
                 self.new_dm = false;
                 self.search_open = false;
-                self.thread_id.clear();
+                self.switch_thread(String::new());
                 self.thread_posts.clear();
                 self.command(Command::CloseThread);
             }
