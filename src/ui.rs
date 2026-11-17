@@ -170,6 +170,15 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     draft.push_str(snippet);
 }
 
+fn may_notify(mode: &str, mentioned: bool, direct: bool, dnd: bool) -> bool {
+    if dnd { return false; }
+    match mode {
+        "none" => false,
+        "mention" => mentioned || direct,
+        _ => true,
+    }
+}
+
 fn highlighted_snippet(message: &str, query: &str) -> egui::text::LayoutJob {
     let snippet: String = message.chars().take(500).collect();
     let mut job = egui::text::LayoutJob::default();
@@ -271,13 +280,9 @@ impl LiteApp {
                         .and_then(|m| m.notify_props.get("desktop"))
                         .map(String::as_str).unwrap_or("default");
                     let mention_worthy = mentioned || direct;
-                    let allowed = match mode {
-                        "none" => false,
-                        "mention" => mention_worthy,
-                        _ => true,
-                    };
-                    if self.notifications_enabled && self.my_status != "dnd"
-                        && allowed && self.last_notification.elapsed() >= Duration::from_secs(10) {
+                    if self.notifications_enabled
+                        && may_notify(mode, mentioned, direct, self.my_status == "dnd")
+                        && self.last_notification.elapsed() >= Duration::from_secs(10) {
                         self.last_notification = Instant::now();
                         let text = if mention_worthy { "Новое упоминание или личное сообщение" }
                             else { "Новое сообщение" };
@@ -1973,6 +1978,16 @@ mod tests {
         assert_eq!(text, "Готово **важно**");
         super::append_markdown_snippet(&mut text, "\n- пункт");
         assert!(text.ends_with("\n- пункт"));
+    }
+
+    #[test]
+    fn notification_rules_respect_mentions_direct_channels_and_dnd() {
+        assert!(!super::may_notify("none", true, true, false));
+        assert!(!super::may_notify("mention", false, false, false));
+        assert!(super::may_notify("mention", true, false, false));
+        assert!(super::may_notify("mention", false, true, false));
+        assert!(super::may_notify("all", false, false, false));
+        assert!(!super::may_notify("all", true, true, true));
     }
 
     #[test]
