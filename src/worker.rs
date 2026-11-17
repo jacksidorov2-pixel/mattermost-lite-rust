@@ -30,6 +30,7 @@ pub enum Command {
     PinPost { post_id: String, pin: bool },
     OpenThread(String),
     LoadFollowedThreads(String),
+    MarkThreadUnread { team_id: String, root_id: String, post_id: String },
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
@@ -37,6 +38,7 @@ pub enum Command {
     LoadSidebarCategories(String),
     Search(String),
     EditPost { post_id: String, message: String },
+    MarkPostUnread(String),
     DeletePost(String),
     React { post_id: String, emoji: String },
     LoadAvatar(String),
@@ -600,6 +602,23 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
+            Ok(Command::MarkThreadUnread { team_id, root_id, post_id }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.mark_thread_unread(&team_id, &root_id, &post_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone(
+                                "Обсуждение помечено непрочитанным".into()
+                            ));
+                            if let Ok(threads) = api.followed_threads(&team_id) {
+                                let _ = events.send(Event::FollowedThreads { team_id, threads });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Непрочитанный тред: {err}")));
+                        }
+                    }
+                }
+            }
             Ok(Command::SetThreadFollowing { team_id, root_id, follow }) => {
                 if let Some(api) = api.as_mut() {
                     match api.set_thread_following(&team_id, &root_id, follow) {
@@ -677,6 +696,23 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             if !thread_root.is_empty() { let _ = emit_thread(api, &thread_root, &events, &mut last_thread); }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Редактирование: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::MarkPostUnread(post_id)) => {
+                if let Some(api) = api.as_mut() {
+                    match api.mark_post_unread(&post_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::OperationDone(
+                                "Сообщение помечено непрочитанным".into()
+                            ));
+                            if let Ok(members) = api.memberships() {
+                                let _ = events.send(Event::Memberships(members));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Непрочитанные: {err}")));
+                        }
                     }
                 }
             }
