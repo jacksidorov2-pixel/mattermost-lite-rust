@@ -28,6 +28,7 @@ pub enum Command {
     CreateLinkBookmark { channel_id: String, name: String, link: String },
     UpdateLinkBookmark { channel_id: String, bookmark_id: String, name: String, link: String },
     DeleteBookmark { channel_id: String, bookmark_id: String },
+    ReorderBookmark { channel_id: String, bookmark_id: String, order: i64 },
     SearchMentions(String),
     ToggleFavorite { channel_id: String, enabled: bool },
     ToggleSaved { post_id: String, enabled: bool },
@@ -564,6 +565,20 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                         Err(err) => {
                             let _ = events.send(Event::Error(format!("Изменение закладки: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::ReorderBookmark { channel_id, bookmark_id, order }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.reorder_channel_bookmark(&channel_id, &bookmark_id, order) {
+                        Ok(()) => {
+                            if let Ok(bookmarks) = api.channel_bookmarks(&channel_id) {
+                                let _ = events.send(Event::ChannelBookmarks { channel_id, bookmarks });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Порядок закладок: {err}")));
                         }
                     }
                 }
