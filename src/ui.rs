@@ -1608,18 +1608,22 @@ impl LiteApp {
                     self.missing_files.insert(id, Instant::now());
                     self.queue_visible_file_infos();
                 }
-                Event::ThumbnailBytes { file_id, bytes } => {
+                Event::ThumbnailReady { file_id, image } => {
                     self.preview_requests.remove(&file_id);
-                    if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
+                    if self.connected {
                         if self.previews.len() >= 15 && !self.previews.contains_key(&file_id) {
                             if let Some(old) = self.previews.keys().next().cloned() {
                                 self.previews.remove(&old);
                             }
                         }
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            image.size, &image.rgba);
+                        let texture = ctx.load_texture(
+                            format!("preview-{file_id}"), color,
+                            egui::TextureOptions::LINEAR);
                         self.preview_failures.remove(&file_id);
                         self.previews.insert(file_id, texture);
-                    } else {
-                        self.preview_failures.insert(file_id, Instant::now());
+                        ctx.request_repaint();
                     }
                 }
                 Event::ThumbnailMissing(id) => {
