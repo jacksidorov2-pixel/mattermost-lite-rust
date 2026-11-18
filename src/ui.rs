@@ -65,6 +65,7 @@ pub struct LiteApp {
     mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
+    recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
     jump_target: Option<String>, jump_mode: bool,
@@ -171,6 +172,7 @@ impl Default for LiteApp {
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
+            recent_posts: HashMap::new(), dm_sidebar_limit: 20,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
             jump_target: None, jump_mode: false,
@@ -280,6 +282,32 @@ fn attachment_display_size(bytes: u64) -> String {
     if bytes >= 1_048_576 { format!("{:.1} МБ", bytes as f64 / 1_048_576.0) }
     else if bytes >= 1_024 { format!("{:.1} КБ", bytes as f64 / 1_024.0) }
     else { format!("{bytes} Б") }
+}
+
+/// Keep recent DMs; unread, pinned and selected conversations remain visible.
+fn visible_dm_ids(channels: &[Channel], favorites: &HashSet<String>,
+    unread: &HashSet<String>, selected: &str, max_recent: usize, now_ms: i64)
+    -> HashSet<String> {
+    let mut dms: Vec<&Channel> = channels.iter()
+        .filter(|ch| matches!(ch.kind.as_str(), "D" | "G"))
+        .collect();
+    dms.sort_by(|a, b| b.last_post_at.cmp(&a.last_post_at));
+    let cutoff = now_ms.saturating_sub(30 * 86_400_000);
+    let mut visible = HashSet::new();
+    for ch in &dms {
+        if favorites.contains(&ch.id) || unread.contains(&ch.id) || ch.id == selected {
+            visible.insert(ch.id.clone());
+        }
+    }
+    let mut count = 0;
+    for ch in dms {
+        if count >= max_recent { break; }
+        if ch.last_post_at >= cutoff || ch.last_post_at == 0 {
+            visible.insert(ch.id.clone());
+            count += 1;
+        }
+    }
+    visible
 }
 
 fn remember_channel(history: &mut Vec<String>, channel: &str) {
@@ -1107,6 +1135,13 @@ impl LiteApp {
                     self.membership = members.into_iter().map(|m| (m.channel_id.clone(),m)).collect();
                 }
                 Event::Posts { channel_id, posts, users } => {
+                    if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
+                        if let Some(old) = self.recent_posts.keys().next().cloned() {
+                            self.recent_posts.remove(&old);
+                        }
+                    }
+                    let first = posts.len().saturating_sub(120);
+                    self.recent_posts.insert(channel_id.clone(), posts[first..].to_vec());
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
@@ -1324,6 +1359,7 @@ impl LiteApp {
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
+                    self.recent_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
                     self.avatar_failures.clear(); self.file_infos.clear(); self.file_requests.clear();
@@ -1770,7 +1806,8 @@ impl LiteApp {
         }
         let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
-        self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
+        self.thread_id.clear(); self.thread_posts.clear();
+        self.posts = self.recent_posts.get(&id).cloned().unwrap_or_default();
         self.search_open = false; self.saved_view = false; self.pinned_view = false;
         self.members_open = false; self.leave_confirm = false;
         self.bookmarks.clear(); self.bookmarks_channel.clear();
@@ -2400,6 +2437,21 @@ impl LiteApp {
                 }
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
+                let unread_dm: HashSet<String> = self.channels.iter()
+                    .filter(|ch| self.membership.get(&ch.id).is_some_and(|m|
+                        ch.total_msg_count > m.msg_count || m.mention_count > 0))
+                    .map(|ch| ch.id.clone()).collect();
+                let allowed_dms = visible_dm_ids(&self.channels, &self.favorites,
+                    &unread_dm, &self.channel_id, self.dm_sidebar_limit,
+                    chrono::Utc::now().timestamp_millis());
+                ui.horizontal(|ui| {
+                    ui.small("Последние ЛС:");
+                    for (limit, label) in [(10, "10"), (20, "20"), (40, "40"), (100, "100")] {
+                        if ui.selectable_label(self.dm_sidebar_limit == limit, label).clicked() {
+                            self.dm_sidebar_limit = limit;
+                        }
+                    }
+                });
                 let mut open_channel = None;
                 let mut sections = self.sections;
                 let mut toggle_category: Option<(String, bool)> = None;
@@ -2423,6 +2475,8 @@ impl LiteApp {
                             if collapsed { continue; }
                             for channel_id in &category.channel_ids {
                                 let Some(ch) = self.channels.iter().find(|c| &c.id == channel_id) else { continue; };
+                                if matches!(ch.kind.as_str(), "D" | "G")
+                                    && !allowed_dms.contains(&ch.id) { continue; }
                                 let (unread, mention) = self.membership.get(&ch.id)
                                     .map(|m| ((ch.total_msg_count - m.msg_count).max(0), m.mention_count))
                                     .unwrap_or((0, 0));
@@ -2472,6 +2526,7 @@ impl LiteApp {
                         if !sections[kind] { continue; }
                         for ch in &self.channels {
                             let dm = ch.kind == "D" || ch.kind == "G";
+                            if dm && !allowed_dms.contains(&ch.id) { continue; }
                             let fav = self.favorites.contains(&ch.id);
                             if (kind == 0 && !fav) || (kind == 1 && (dm || fav)) || (kind == 2 && (!dm || fav)) {
                                 continue;
@@ -4512,6 +4567,24 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn dm_sidebar_limits_old_conversations_and_preserves_unread() {
+        let now = 1_796_000_000_000i64;
+        let make = |id: &str, at: i64| Channel {
+            id: id.into(), name: String::new(), display_name: String::new(),
+            team_id: String::new(), total_msg_count: 0, last_post_at: at,
+            header: String::new(), purpose: String::new(), kind: "D".into()
+        };
+        let channels = vec![make("recent", now - 1000),
+            make("old", now - 70 * 86_400_000)];
+        let unread = ["old".to_string()].into_iter().collect();
+        let filtered = super::visible_dm_ids(&channels, &HashSet::new(), &unread, "", 20, now);
+        assert_eq!(filtered.len(), 2);
+        let hidden = super::visible_dm_ids(&channels, &HashSet::new(), &HashSet::new(), "", 20, now);
+        assert_eq!(hidden.len(), 1);
+        assert!(hidden.contains("recent"));
     }
 
     #[test]
