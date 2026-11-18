@@ -5,6 +5,16 @@ use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
 use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo};
 
+pub(crate) const FOLLOWED_THREADS_PAGE_SIZE: usize = 40;
+pub(crate) const FOLLOWED_THREADS_MAX_PAGES: usize = 6;
+
+fn validate_followed_page(page: usize) -> Result<()> {
+    if page >= FOLLOWED_THREADS_MAX_PAGES {
+        bail!("Достигнут предел загрузки отслеживаемых обсуждений");
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub enum Authentication {
     Token(String),
@@ -711,14 +721,15 @@ impl Api {
         Ok(posts)
     }
 
-    pub fn followed_threads(&self, team_id: &str) -> Result<Vec<FollowedThread>> {
+    pub fn followed_threads(&self, team_id: &str, page: usize) -> Result<FollowedThreadsPage> {
         safe_file_id(team_id)?;
-        let mut page: FollowedThreadsPage = self.get(&format!(
-            "/users/{}/teams/{team_id}/threads?page=0&per_page=60&extended=false",
+        validate_followed_page(page)?;
+        let mut result: FollowedThreadsPage = self.get(&format!(
+            "/users/{}/teams/{team_id}/threads?page={page}&per_page={FOLLOWED_THREADS_PAGE_SIZE}&extended=false",
             self.me.id
         ))?;
-        page.threads.truncate(60);
-        Ok(page.threads)
+        result.threads.truncate(FOLLOWED_THREADS_PAGE_SIZE);
+        Ok(result)
     }
 
     pub fn mark_post_unread(&self, post_id: &str) -> Result<()> {
@@ -978,6 +989,15 @@ mod tests {
         assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
         assert!(super::scheduled_edit_body(&post, "", at).is_err());
         assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
+
+    #[test]
+    fn followed_thread_paging_is_strictly_bounded() {
+        assert_eq!(super::FOLLOWED_THREADS_PAGE_SIZE * super::FOLLOWED_THREADS_MAX_PAGES, 240);
+        assert!(super::validate_followed_page(0).is_ok());
+        assert!(super::validate_followed_page(5).is_ok());
+        assert!(super::validate_followed_page(6).is_err());
+        assert!(super::validate_followed_page(usize::MAX).is_err());
     }
 
     #[test]
