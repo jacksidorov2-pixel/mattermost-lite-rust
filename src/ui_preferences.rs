@@ -1,0 +1,130 @@
+//! Small local UI-only preferences. Never stores tokens, passwords, server
+//! addresses, user IDs, post bodies or attachment paths.
+use std::{fs, io::{self, Read}, path::PathBuf};
+use serde::{Deserialize, Serialize};
+
+const MAX_SETTINGS_BYTES: u64 = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub dark: bool,
+    pub dm_limit: usize,
+    pub notifications_enabled: bool,
+    pub notifications_show_previews: bool,
+    pub close_to_tray: bool,
+    pub send_typing_enabled: bool,
+    pub zoom_factor: f32,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            dm_limit: 20,
+            notifications_enabled: true,
+            notifications_show_previews: true,
+            close_to_tray: true,
+            send_typing_enabled: true,
+            zoom_factor: 1.15,
+        }
+    }
+}
+
+impl UiPreferences {
+    pub fn normalized(mut self) -> Self {
+        if !matches!(self.dm_limit, 10 | 20 | 40 | 100) { self.dm_limit = 20; }
+        if !self.zoom_factor.is_finite() {
+            self.zoom_factor = 1.15;
+        } else {
+            self.zoom_factor = self.zoom_factor.clamp(0.8, 1.6);
+        }
+        self
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_SETTINGS_BYTES as usize { return None; }
+        serde_json::from_slice::<Self>(bytes).ok().map(Self::normalized)
+    }
+}
+
+fn preferences_path() -> Option<PathBuf> {
+    let directory = std::env::var_os("APPDATA").map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".config")))?;
+    Some(directory.join("MattermostLite").join("preferences.json"))
+}
+
+pub fn load() -> UiPreferences {
+    let Some(path) = preferences_path() else { return UiPreferences::default(); };
+    let Ok(file) = fs::File::open(path) else { return UiPreferences::default(); };
+    // Bound bytes even when content_length/metadata is stale or the file
+    // changes concurrently; a corrupt file never prevents application login.
+    let mut bytes = Vec::new();
+    if file.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut bytes).is_err() {
+        return UiPreferences::default();
+    }
+    UiPreferences::from_bytes(&bytes).unwrap_or_default()
+}
+
+pub fn save(preferences: &UiPreferences) -> io::Result<()> {
+    let path = preferences_path().ok_or_else(||
+        io::Error::new(io::ErrorKind::NotFound, "No per-user configuration directory"))?;
+    let parent = path.parent().ok_or_else(||
+        io::Error::new(io::ErrorKind::InvalidInput, "Invalid preferences path"))?;
+    fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(&preferences.clone().normalized())
+        .map_err(io::Error::other)?;
+    // Same-directory rename minimizes partial writes after power loss.
+    // Nothing sensitive is written, and the file remains bounded in size.
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temp, bytes)?;
+    if let Err(err) = fs::rename(&temp, &path) {
+        // Some Windows filesystem/AV combinations deny replace-existing.
+        if path.exists() {
+            fs::remove_file(&path)?;
+            fs::rename(&temp, &path)?;
+        } else {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_older_partial_settings_are_supported() {
+        let prefs = UiPreferences::from_bytes(br#"{"dark":false,"dm_limit":40}"#).unwrap();
+        assert!(!prefs.dark);
+        assert_eq!(prefs.dm_limit, 40);
+        assert!(prefs.notifications_enabled);
+        assert!(prefs.notifications_show_previews);
+        assert_eq!(prefs.zoom_factor, 1.15);
+    }
+
+    #[test]
+    fn malicious_or_corrupt_preference_values_are_rejected_or_bounded() {
+        let prefs = UiPreferences::from_bytes(br#"{"dm_limit":999999,"zoom_factor":100.0}"#).unwrap();
+        assert_eq!(prefs.dm_limit, 20);
+        assert_eq!(prefs.zoom_factor, 1.6);
+        assert!(UiPreferences::from_bytes(b"corrupt json").is_none());
+        assert!(UiPreferences::from_bytes(&vec![b'x'; MAX_SETTINGS_BYTES as usize + 1]).is_none());
+    }
+
+    #[test]
+    fn serialized_preference_keys_never_include_account_data() {
+        let bytes = serde_json::to_string(&UiPreferences::default()).unwrap();
+        assert!(!bytes.contains("token"));
+        assert!(!bytes.contains("password"));
+        assert!(!bytes.contains("server"));
+        assert!(!bytes.contains("message"));
+        assert!(!bytes.contains("user_id"));
+        let restored = UiPreferences::from_bytes(bytes.as_bytes()).unwrap();
+        assert_eq!(restored, UiPreferences::default());
+    }
+}
