@@ -65,7 +65,8 @@ pub struct LiteApp {
     followed_loading: bool, followed_unread_only: bool,
     settings_open: bool, settings_id: String, settings_title: String,
     settings_purpose: String, settings_header: String, settings_kind: String,
-    settings_desktop: String,
+    settings_desktop: String, settings_email: String,
+    settings_push: String, settings_ignore_mentions: String,
     bookmarks: Vec<ChannelBookmark>, bookmarks_channel: String,
     bookmarks_open: bool, bookmarks_error: String,
     bookmark_name: String, bookmark_link: String,
@@ -207,6 +208,9 @@ impl Default for LiteApp {
             settings_title: String::new(), settings_purpose: String::new(),
             settings_header: String::new(), settings_kind: String::new(),
             settings_desktop: "default".into(),
+            settings_email: "default".into(),
+            settings_push: "default".into(),
+            settings_ignore_mentions: "default".into(),
             bookmarks: vec![], bookmarks_channel: String::new(),
             bookmarks_open: false, bookmarks_error: String::new(),
             bookmark_name: String::new(), bookmark_link: String::new(),
@@ -1375,11 +1379,11 @@ impl LiteApp {
                         self.notice = "Закладки обновлены".into();
                     }
                 }
-                Event::ChannelNotifyUpdated { channel_id, desktop } => {
+                Event::ChannelNotifyUpdated { channel_id, props } => {
                     if let Some(member) = self.membership.get_mut(&channel_id) {
-                        member.notify_props.insert("desktop".into(), desktop);
+                        member.notify_props = props;
                     }
-                    self.notice = "Уведомления канала обновлены".into();
+                    self.notice = "Уведомления канала обновлены на сервере".into();
                 }
                 Event::UserProfile { user, status } => {
                     self.profile = Some((user, status));
@@ -4052,9 +4056,14 @@ impl LiteApp {
                     self.settings_header = header.clone();
                     self.settings_purpose = purpose;
                     self.settings_kind = channel_kind;
-                    self.settings_desktop = self.membership.get(&self.settings_id)
-                        .and_then(|m| m.notify_props.get("desktop"))
+                    let props = self.membership.get(&self.settings_id)
+                        .map(|member| &member.notify_props);
+                    let value = |key: &str| props.and_then(|p| p.get(key))
                         .cloned().unwrap_or_else(|| "default".into());
+                    self.settings_desktop = value("desktop");
+                    self.settings_email = value("email");
+                    self.settings_push = value("push");
+                    self.settings_ignore_mentions = value("ignore_channel_mentions");
                     self.settings_open = true;
                 }
                 if open_members {
@@ -5384,13 +5393,54 @@ impl LiteApp {
                             ui.selectable_value(&mut self.settings_desktop, "mention".into(), "Только упоминания");
                             ui.selectable_value(&mut self.settings_desktop, "none".into(), "Отключены");
                         });
-                    if ui.button("Применить уведомления").clicked() {
+                    ui.separator();
+                    ui.label("Почтовые уведомления канала");
+                    egui::ComboBox::from_id_salt("channel_email_notifications")
+                        .selected_text(match self.settings_email.as_str() {
+                            "true" => "Включены", "false" => "Выключены",
+                            _ => "Как в настройках аккаунта"
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_email, "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_email, "true".into(), "Включены");
+                            ui.selectable_value(&mut self.settings_email, "false".into(), "Выключены");
+                        });
+                    ui.label("Мобильные push-уведомления канала");
+                    egui::ComboBox::from_id_salt("channel_push_notifications")
+                        .selected_text(match self.settings_push.as_str() {
+                            "all" => "Все", "mention" => "Упоминания и ЛС",
+                            "none" => "Выключены",
+                            _ => "Как в настройках аккаунта"
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_push, "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_push, "all".into(), "Все");
+                            ui.selectable_value(&mut self.settings_push, "mention".into(), "Упоминания и ЛС");
+                            ui.selectable_value(&mut self.settings_push, "none".into(), "Выключены");
+                        });
+                    ui.label("Упоминания всего канала (@channel / @all / @here)");
+                    egui::ComboBox::from_id_salt("channel_ignore_mentions")
+                        .selected_text(match self.settings_ignore_mentions.as_str() {
+                            "true" => "Игнорировать упоминания канала",
+                            "false" => "Не игнорировать",
+                            _ => "Как в настройках аккаунта"
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_ignore_mentions,
+                                "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_ignore_mentions,
+                                "true".into(), "Игнорировать");
+                            ui.selectable_value(&mut self.settings_ignore_mentions,
+                                "false".into(), "Не игнорировать");
+                        });
+                    if ui.button("Сохранить уведомления канала").clicked() {
                         self.command(Command::SetChannelNotify {
                             channel_id: self.settings_id.clone(),
                             desktop: self.settings_desktop.clone(),
+                            email: self.settings_email.clone(),
+                            push: self.settings_push.clone(),
+                            ignore_mentions: self.settings_ignore_mentions.clone(),
                         });
                     }
-                    ui.small("Дополнительные локальные уведомления Lite включаются кнопкой колокольчика.");
+                    ui.small("Изменяются только твои уведомления в этом канале. Если сервер запрещает изменение, появится ошибка.");
+                    ui.small("Локальные Windows-уведомления Lite отдельно включаются кнопкой колокольчика.");
                 });
             self.settings_open = opened;
         }
