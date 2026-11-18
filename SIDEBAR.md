@@ -13,3 +13,6 @@ Known limitations:
 - Create, rename and delete user-owned custom categories; move public/private channels via their right-click context menu. Manual category sorting and drag-and-drop remain pending.
 - Not pixel-identical to the official desktop app.
 - Server and memory integration tests remain pending.
+
+## v0.29
+Personal custom categories can now move up/down in the sidebar using the category menu, synchronized with the user's server category order. Channel order within categories still requires additional UI work.
