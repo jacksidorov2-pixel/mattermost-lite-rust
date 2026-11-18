@@ -364,6 +364,9 @@ fn visible_dm_ids(channels: &[Channel], favorites: &HashSet<String>,
     let mut count = 0;
     for ch in dms {
         if count >= max_recent { break; }
+        // Assigned/favorite/unread/current chats are always shown, but do not
+        // consume slots from the configured number of *recent* conversations.
+        if visible.contains(&ch.id) { continue; }
         if ch.last_post_at >= cutoff || ch.last_post_at == 0 {
             visible.insert(ch.id.clone());
             count += 1;
@@ -5269,6 +5272,23 @@ mod tests {
         assert!(ids.contains("assigned"));
         assert!(ids.contains("grouped"));
         assert!(!ids.contains("other"));
+    }
+
+    #[test]
+    fn grouped_conversations_do_not_consume_recent_slots() {
+        let now = 1_796_000_000_000i64;
+        let mk = |id: &str| Channel {
+            id: id.into(), name: String::new(), display_name: String::new(),
+            team_id: String::new(), total_msg_count: 0, last_post_at: now - 1_000,
+            header: String::new(), purpose: String::new(), kind: "D".into()
+        };
+        let channels = vec![mk("assigned1"), mk("assigned2"), mk("recent")];
+        let grouped = ["assigned1".into(), "assigned2".into()]
+            .into_iter().collect();
+        let ids = super::visible_dm_ids(&channels, &Default::default(),
+            &grouped, &Default::default(), "", 1, now);
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("recent"));
     }
 
     #[test]
