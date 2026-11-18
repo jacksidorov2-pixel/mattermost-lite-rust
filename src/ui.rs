@@ -36,7 +36,7 @@ pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
     server: String, login: String, password: String, otp: String, token: String,
-    token_mode: bool, connecting: bool, connected: bool,
+    token_mode: bool, mfa_phase: bool, connecting: bool, connected: bool,
     me: String, my_id: String, my_handle: String,
     teams: Vec<Team>, team_id: String,
     sidebar_team: String, sidebar_categories: Vec<SidebarCategory>,
@@ -135,12 +135,12 @@ pub struct LiteApp {
 impl Default for LiteApp {
     fn default() -> Self {
         let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
-        Self {
+        let mut app = Self {
             worker: Worker::start(),
             zoom_factor: 1.0, font_status: String::new(),
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
-            connecting: false, connected: false, me: String::new(), my_id: String::new(),
+            mfa_phase: false, connecting: false, connected: false, me: String::new(), my_id: String::new(),
             my_handle: String::new(),
             teams: vec![], team_id: String::new(),
             sidebar_team: String::new(), sidebar_categories: vec![],
@@ -227,7 +227,16 @@ impl Default for LiteApp {
             emoji_upload_name: String::new(), emoji_delete_confirm: None,
             branding_started: false, branding_rx: None,
             branding_robot: None, branding_logo: None,
+        };
+        if let Ok(Some(session)) = crate::session_store::load() {
+            app.server = session.server.clone();
+            app.connecting = true;
+            app.command(Command::Connect {
+                server: session.server,
+                auth: Authentication::Token(session.token),
+            });
         }
+        app
     }
 }
 
@@ -839,6 +848,8 @@ impl LiteApp {
             match event {
                 Event::Connected { username, user_id, handle } => {
                     self.connected = true; self.connecting = false;
+                    self.mfa_phase = false;
+                    self.password.clear(); self.otp.clear(); self.token.clear();
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
                     self.draft_scope = format!("{}|{}", self.server.trim_end_matches('/').to_lowercase(), self.my_id);
@@ -846,6 +857,12 @@ impl LiteApp {
                     self.draft_restoring = true;
                     self.last_draft_snapshot.clear();
                     self.draft_store.load(self.draft_scope.clone());
+                }
+                Event::MfaRequired => {
+                    self.connecting = false;
+                    self.mfa_phase = true;
+                    self.otp.clear();
+                    self.notice = "Требуется код подтверждения".into();
                 }
                 Event::Channels { channels, users } => {
                     self.channels = channels;
@@ -1379,6 +1396,8 @@ impl LiteApp {
                     self.persist_drafts(true);
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
+                    self.mfa_phase = false;
+                    self.password.clear(); self.otp.clear(); self.token.clear();
                     self.channel_id.clear(); self.thread_id.clear();
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
@@ -1554,12 +1573,14 @@ impl LiteApp {
     }
 
     fn connect(&mut self) {
-        let auth = if self.token_mode {
+        let auth = if self.token_mode && !self.mfa_phase {
             Authentication::Token(std::mem::take(&mut self.token))
         } else {
             Authentication::Password {
-                login: self.login.clone(), password: std::mem::take(&mut self.password),
-                otp: std::mem::take(&mut self.otp)
+                login: self.login.clone(),
+                // Keep the password only in memory until MFA completes.
+                password: self.password.clone(),
+                otp: std::mem::take(&mut self.otp),
             }
         };
         self.notice.clear(); self.connecting = true;
@@ -2096,49 +2117,66 @@ impl LiteApp {
             .show(ui, |ui| {
                 ui.set_min_width(320.0);
                 ui.set_max_width(465.0);
-                ui.heading(RichText::new("Добро пожаловать").color(Color32::WHITE).size(24.0));
-                ui.label(RichText::new("Войдите в корпоративный Mattermost")
-                    .color(MUTED).size(12.0));
+                ui.heading(RichText::new(if self.mfa_phase {
+                    "Подтверждение входа"
+                } else { "Добро пожаловать" }).color(Color32::WHITE).size(24.0));
+                ui.label(RichText::new(if self.mfa_phase {
+                    "Введите одноразовый код для завершения входа"
+                } else { "Войдите в Mattermost" }).color(MUTED).size(12.0));
                 ui.add_space(14.0);
-                ui.label("Адрес сервера");
-                ui.add(egui::TextEdit::singleline(&mut self.server)
-                    .hint_text("https://chat.example.com")
-                    .desired_width(f32::INFINITY));
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut self.token_mode, false, "Логин и пароль");
-                    ui.radio_value(&mut self.token_mode, true, "API-токен");
-                });
-                ui.add_space(5.0);
-                if self.token_mode {
-                    ui.label("Персональный токен");
-                    ui.add(egui::TextEdit::singleline(&mut self.token)
-                        .password(true).desired_width(f32::INFINITY));
-                } else {
-                    ui.label("Логин или email");
-                    ui.add(egui::TextEdit::singleline(&mut self.login)
-                        .desired_width(f32::INFINITY));
-                    ui.add_space(5.0);
-                    ui.label("Пароль");
-                    ui.add(egui::TextEdit::singleline(&mut self.password)
-                        .password(true).desired_width(f32::INFINITY));
-                    ui.add_space(5.0);
-                    ui.label("Код MFA (если требуется)");
+                if self.mfa_phase {
+                    ui.label("Код подтверждения");
                     ui.add(egui::TextEdit::singleline(&mut self.otp)
+                        .password(true).hint_text("Код MFA")
                         .desired_width(f32::INFINITY));
+                    if ui.small_button("Вернуться к логину и паролю").clicked() {
+                        self.mfa_phase = false;
+                        self.otp.clear();
+                        self.password.clear();
+                    }
+                } else {
+                    ui.collapsing("Настройки сервера", |ui| {
+                        ui.label("Адрес сервера");
+                        ui.add(egui::TextEdit::singleline(&mut self.server)
+                            .hint_text("https://chat.example.com")
+                            .desired_width(f32::INFINITY));
+                        ui.checkbox(&mut self.token_mode, "Дополнительно: персональный API-токен");
+                    });
+                    ui.add_space(8.0);
+                    if self.token_mode {
+                        ui.label("Персональный токен");
+                        ui.add(egui::TextEdit::singleline(&mut self.token)
+                            .password(true).desired_width(f32::INFINITY));
+                    } else {
+                        ui.label("Логин или email");
+                        ui.add(egui::TextEdit::singleline(&mut self.login)
+                            .desired_width(f32::INFINITY));
+                        ui.add_space(8.0);
+                        ui.label("Пароль");
+                        ui.add(egui::TextEdit::singleline(&mut self.password)
+                            .password(true).desired_width(f32::INFINITY));
+                    }
+                }
+                if !self.notice.is_empty() {
+                    ui.colored_label(Color32::YELLOW,
+                        self.notice.chars().take(210).collect::<String>());
                 }
                 ui.add_space(16.0);
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let login = ui.add_enabled(!self.connecting,
-                    egui::Button::new(if self.connecting { "Подключение…" } else { "Войти  →" })
+                let enabled = !self.connecting && !self.server.is_empty()
+                    && if self.mfa_phase { !self.otp.is_empty() }
+                       else if self.token_mode { !self.token.is_empty() }
+                       else { !self.login.is_empty() && !self.password.is_empty() };
+                let login = ui.add_enabled(enabled,
+                    egui::Button::new(if self.connecting { "Подключение…" }
+                        else if self.mfa_phase { "Подтвердить →" }
+                        else { "Войти →" })
                         .fill(Color32::from_rgb(75, 157, 145))
                         .min_size(egui::vec2(ui.available_width().max(280.0), 38.0)));
-                if login.clicked() || (enter && !self.connecting) {
-                    self.connect();
-                }
+                if login.clicked() || (enter && enabled) { self.connect(); }
                 ui.add_space(9.0);
                 ui.label(RichText::new(
-                    "HTTPS-соединение · Пароли и токены не сохраняются на диск · Без SSO")
+                    "Сессия защищена Windows DPAPI · Пароль и MFA не сохраняются · Без SSO")
                     .color(MUTED).size(10.0));
             });
     }
