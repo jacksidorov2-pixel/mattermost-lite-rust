@@ -70,6 +70,7 @@ pub enum Command {
 
 pub enum Event {
     Connected { username: String, user_id: String, handle: String },
+    MfaRequired,
     Channels { channels: Vec<Channel>, users: HashMap<String, String> },
     Teams(Vec<Team>),
     SidebarCategories { team_id: String, categories: Vec<SidebarCategory> },
@@ -218,8 +219,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 last_posts.clear();
                 last_thread.clear();
                 older_page = 0;
+                let was_token = matches!(&auth, Authentication::Token(_));
                 match Api::connect(&server, auth) {
                     Ok(mut connected) => {
+                        // Validated session token, encrypted with current Windows user's DPAPI.
+                        // Never store password, TOTP or credentials in plaintext.
+                        let (_, valid_token) = connected.websocket_credentials();
+                        if let Err(err) = crate::session_store::save(&server, &valid_token) {
+                            let _ = events.send(Event::Error(format!(
+                                "Не удалось сохранить сессию в защищённом хранилище: {err}"
+                            )));
+                        }
                         let _ = events.send(Event::Connected { username: connected.me.label(), user_id: connected.me.id.clone(), handle: connected.me.username.clone() });
                         match connected.channels() {
                             Ok(channels) => { let _ = events.send(Event::Channels { channels, users: connected.user_labels() }); }
@@ -340,7 +350,14 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         api = Some(connected);
                         last_membership_refresh = Instant::now();
                     }
-                    Err(err) => { let _ = events.send(Event::Error(format!("Авторизация: {err}"))); }
+                    Err(err) => {
+                        if err.to_string() == "MFA_REQUIRED" {
+                            let _ = events.send(Event::MfaRequired);
+                        } else {
+                            if was_token { let _ = crate::session_store::clear(); }
+                            let _ = events.send(Event::Error(format!("Авторизация: {err}")));
+                        }
+                    }
                 }
             }
             Ok(Command::SelectChannel(id)) => {
@@ -1138,6 +1155,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(tx) = file_tx.as_ref() { let _ = tx.send((4, id)); }
             }
             Ok(Command::Disconnect) => {
+                let _ = crate::session_store::clear();
                 if let Some(flag) = asset_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }

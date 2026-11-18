@@ -29,3 +29,8 @@ Unsupported/faulty websocket mention metadata is treated as no verified mention 
 - In the profile menu, "Проверить уведомления" requests a generic Windows test toast. Success only confirms the notification API accepted it; user must check Windows settings and Focus Assist if not visible.
 - Real notification failures now surface an error in the client instead of disappearing silently.
 - Toasts never contain message text, internal channel names, sender identity, or server URLs. A channel can be visited from the tray's last-alert action.
+
+## v0.22 native Windows toast identity
+The old default `notify-rust` Windows backend sent notifications with the PowerShell AppUserModelID. The app now registers a per-user Start Menu shortcut with its own `MattermostLite.NativeChat` AUMID through Windows COM and supplies that ID to every `notify-rust` toast. This requires Windows shell/notification permission; startup registration failures do not escalate privileges or run PowerShell. A successful toast API call is **not** proof that a banner will display, because Windows notification settings and enterprise policy control visibility.
+
+Tray actions now restore the viewport from the Win32 tray callback, and a hidden UI requests periodic repaints rather than relying only on events in a hidden window.

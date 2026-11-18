@@ -76,6 +76,13 @@ mod platform {
                     else if event.id == quit_id { Some(TrayAction::Quit) }
                     else { None };
                 if let Some(action) = action {
+                    if matches!(action, TrayAction::Show | TrayAction::OpenLastAlert) {
+                        // Restore directly from the native Windows callback: when
+                        // eframe is invisible it may not poll the menu queue.
+                        menu_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        menu_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        menu_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     let _ = menu_tx.try_send(action);
                     menu_ctx.request_repaint();
                 }
@@ -88,6 +95,9 @@ mod platform {
                         button_state: MouseButtonState::Up, ..
                     }
                 ) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     let _ = tx.try_send(TrayAction::Show);
                     ctx.request_repaint();
                 }

@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.21 status |
+| Area | Current v0.22 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -102,3 +102,13 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Staged file **paths are session-only**. They are intentionally excluded from encrypted persistent draft storage to avoid restoring stale file references or storing local paths.
 - Drag-and-drop targets the active channel draft; the attach picker in a thread targets that thread.
 - Visual pre-send image thumbnails, clipboard-image paste, upload progress and cancelling uploads remain pending.
+
+## v0.22 — Windows desktop reliability
+- Custom Windows AppUserModelID and Start Menu shortcut registered using native COM, notification delivery uses own ID rather than PowerShell. Windows Focus/Do Not Disturb and notification policy may still suppress banners.
+- Tray show actions send viewport restore commands directly from native event callbacks, with periodic UI polling while hidden.
+- Last-post timestamps, a 30-day recency filter and adjustable 10/20/40/100 DM display limit. Favorites/unreads/active conversation always included.
+- Five-channel bounded cache (up to 120 posts per channel) immediately restores previously loaded messages when switching, then server refresh reconciles.
+- In-place vector icons for private channel (lock) and group message (participants); public channel remains #.
+- Separate MFA challenge when Mattermost reports MFA required, rather than always exposing a TOTP field.
+- Windows DPAPI per-user encrypted session file for validated bearer tokens, automatic sign-in on restart and explicit session removal on logout. Password and OTP never persisted.
+- Live Windows shell, server-specific MFA behavior and latency/RAM measurement still require integration testing.

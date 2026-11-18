@@ -36,7 +36,7 @@ pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
     server: String, login: String, password: String, otp: String, token: String,
-    token_mode: bool, connecting: bool, connected: bool,
+    token_mode: bool, mfa_phase: bool, connecting: bool, connected: bool,
     me: String, my_id: String, my_handle: String,
     teams: Vec<Team>, team_id: String,
     sidebar_team: String, sidebar_categories: Vec<SidebarCategory>,
@@ -65,6 +65,7 @@ pub struct LiteApp {
     mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
+    recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
     jump_target: Option<String>, jump_mode: bool,
@@ -134,12 +135,12 @@ pub struct LiteApp {
 impl Default for LiteApp {
     fn default() -> Self {
         let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
-        Self {
+        let mut app = Self {
             worker: Worker::start(),
             zoom_factor: 1.0, font_status: String::new(),
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
-            connecting: false, connected: false, me: String::new(), my_id: String::new(),
+            mfa_phase: false, connecting: false, connected: false, me: String::new(), my_id: String::new(),
             my_handle: String::new(),
             teams: vec![], team_id: String::new(),
             sidebar_team: String::new(), sidebar_categories: vec![],
@@ -171,6 +172,7 @@ impl Default for LiteApp {
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
+            recent_posts: HashMap::new(), dm_sidebar_limit: 20,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
             jump_target: None, jump_mode: false,
@@ -225,7 +227,16 @@ impl Default for LiteApp {
             emoji_upload_name: String::new(), emoji_delete_confirm: None,
             branding_started: false, branding_rx: None,
             branding_robot: None, branding_logo: None,
+        };
+        if let Ok(Some(session)) = crate::session_store::load() {
+            app.server = session.server.clone();
+            app.connecting = true;
+            app.command(Command::Connect {
+                server: session.server,
+                auth: Authentication::Token(session.token),
+            });
         }
+        app
     }
 }
 
@@ -280,6 +291,32 @@ fn attachment_display_size(bytes: u64) -> String {
     if bytes >= 1_048_576 { format!("{:.1} МБ", bytes as f64 / 1_048_576.0) }
     else if bytes >= 1_024 { format!("{:.1} КБ", bytes as f64 / 1_024.0) }
     else { format!("{bytes} Б") }
+}
+
+/// Keep recent DMs; unread, pinned and selected conversations remain visible.
+fn visible_dm_ids(channels: &[Channel], favorites: &HashSet<String>,
+    unread: &HashSet<String>, selected: &str, max_recent: usize, now_ms: i64)
+    -> HashSet<String> {
+    let mut dms: Vec<&Channel> = channels.iter()
+        .filter(|ch| matches!(ch.kind.as_str(), "D" | "G"))
+        .collect();
+    dms.sort_by(|a, b| b.last_post_at.cmp(&a.last_post_at));
+    let cutoff = now_ms.saturating_sub(30 * 86_400_000);
+    let mut visible = HashSet::new();
+    for ch in &dms {
+        if favorites.contains(&ch.id) || unread.contains(&ch.id) || ch.id == selected {
+            visible.insert(ch.id.clone());
+        }
+    }
+    let mut count = 0;
+    for ch in dms {
+        if count >= max_recent { break; }
+        if ch.last_post_at >= cutoff || ch.last_post_at == 0 {
+            visible.insert(ch.id.clone());
+            count += 1;
+        }
+    }
+    visible
 }
 
 fn remember_channel(history: &mut Vec<String>, channel: &str) {
@@ -751,9 +788,35 @@ fn paint_sidebar_identity(
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 2.8,
             presence_color(status));
     } else {
-        let marker = match ch.kind.as_str() { "P" => "L", "G" => "G", _ => "#" };
-        p.text(rect.center(), egui::Align2::CENTER_CENTER,
-            marker, egui::FontId::proportional(15.0), foreground);
+        let center = rect.center();
+        let stroke = egui::Stroke::new(1.5, foreground);
+        match ch.kind.as_str() {
+            "P" => {
+                // A padlock signifies a private channel, not an arbitrary Latin L.
+                let body = egui::Rect::from_center_size(
+                    center + egui::vec2(0.0, 3.0), egui::vec2(10.0, 8.0));
+                p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Outside);
+                p.line_segment([center + egui::vec2(-3.5, -1.5),
+                    center + egui::vec2(-3.5, -4.0)], stroke);
+                p.line_segment([center + egui::vec2(3.5, -1.5),
+                    center + egui::vec2(3.5, -4.0)], stroke);
+                p.line_segment([center + egui::vec2(-3.5, -4.0),
+                    center + egui::vec2(3.5, -4.0)], stroke);
+            }
+            "G" => {
+                // Two participant silhouettes for group direct messages.
+                p.circle_stroke(center + egui::vec2(-3.5, -3.5), 3.0, stroke);
+                p.circle_stroke(center + egui::vec2(4.0, -2.0), 2.5, stroke);
+                p.line_segment([center + egui::vec2(-8.0, 6.0),
+                    center + egui::vec2(1.0, 6.0)], stroke);
+                p.line_segment([center + egui::vec2(2.0, 6.0),
+                    center + egui::vec2(8.0, 6.0)], stroke);
+            }
+            _ => {
+                p.text(center, egui::Align2::CENTER_CENTER,
+                    "#", egui::FontId::proportional(15.0), foreground);
+            }
+        };
     }
 }
 
@@ -774,6 +837,7 @@ impl LiteApp {
         let tx = self.notification_feedback_tx.clone();
         std::thread::spawn(move || {
             let result = notify_rust::Notification::new()
+                .app_id(crate::windows_identity::APP_ID)
                 .summary("Mattermost Lite").body(message)
                 .show().map(|_| ()).map_err(|e| e.to_string());
             let _ = tx.send((is_test, result));
@@ -787,6 +851,8 @@ impl LiteApp {
             match event {
                 Event::Connected { username, user_id, handle } => {
                     self.connected = true; self.connecting = false;
+                    self.mfa_phase = false;
+                    self.password.clear(); self.otp.clear(); self.token.clear();
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
                     self.draft_scope = format!("{}|{}", self.server.trim_end_matches('/').to_lowercase(), self.my_id);
@@ -794,6 +860,12 @@ impl LiteApp {
                     self.draft_restoring = true;
                     self.last_draft_snapshot.clear();
                     self.draft_store.load(self.draft_scope.clone());
+                }
+                Event::MfaRequired => {
+                    self.connecting = false;
+                    self.mfa_phase = true;
+                    self.otp.clear();
+                    self.notice = "Требуется код подтверждения".into();
                 }
                 Event::Channels { channels, users } => {
                     self.channels = channels;
@@ -1107,6 +1179,13 @@ impl LiteApp {
                     self.membership = members.into_iter().map(|m| (m.channel_id.clone(),m)).collect();
                 }
                 Event::Posts { channel_id, posts, users } => {
+                    if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
+                        if let Some(old) = self.recent_posts.keys().next().cloned() {
+                            self.recent_posts.remove(&old);
+                        }
+                    }
+                    let first = posts.len().saturating_sub(120);
+                    self.recent_posts.insert(channel_id.clone(), posts[first..].to_vec());
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
@@ -1320,10 +1399,13 @@ impl LiteApp {
                     self.persist_drafts(true);
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
+                    self.mfa_phase = false;
+                    self.password.clear(); self.otp.clear(); self.token.clear();
                     self.channel_id.clear(); self.thread_id.clear();
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
+                    self.recent_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
                     self.avatar_failures.clear(); self.file_infos.clear(); self.file_requests.clear();
@@ -1494,12 +1576,14 @@ impl LiteApp {
     }
 
     fn connect(&mut self) {
-        let auth = if self.token_mode {
+        let auth = if self.token_mode && !self.mfa_phase {
             Authentication::Token(std::mem::take(&mut self.token))
         } else {
             Authentication::Password {
-                login: self.login.clone(), password: std::mem::take(&mut self.password),
-                otp: std::mem::take(&mut self.otp)
+                login: self.login.clone(),
+                // Keep the password only in memory until MFA completes.
+                password: self.password.clone(),
+                otp: std::mem::take(&mut self.otp),
             }
         };
         self.notice.clear(); self.connecting = true;
@@ -1770,7 +1854,8 @@ impl LiteApp {
         }
         let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
-        self.thread_id.clear(); self.thread_posts.clear(); self.posts.clear();
+        self.thread_id.clear(); self.thread_posts.clear();
+        self.posts = self.recent_posts.get(&id).cloned().unwrap_or_default();
         self.search_open = false; self.saved_view = false; self.pinned_view = false;
         self.members_open = false; self.leave_confirm = false;
         self.bookmarks.clear(); self.bookmarks_channel.clear();
@@ -2035,49 +2120,66 @@ impl LiteApp {
             .show(ui, |ui| {
                 ui.set_min_width(320.0);
                 ui.set_max_width(465.0);
-                ui.heading(RichText::new("Добро пожаловать").color(Color32::WHITE).size(24.0));
-                ui.label(RichText::new("Войдите в корпоративный Mattermost")
-                    .color(MUTED).size(12.0));
+                ui.heading(RichText::new(if self.mfa_phase {
+                    "Подтверждение входа"
+                } else { "Добро пожаловать" }).color(Color32::WHITE).size(24.0));
+                ui.label(RichText::new(if self.mfa_phase {
+                    "Введите одноразовый код для завершения входа"
+                } else { "Войдите в Mattermost" }).color(MUTED).size(12.0));
                 ui.add_space(14.0);
-                ui.label("Адрес сервера");
-                ui.add(egui::TextEdit::singleline(&mut self.server)
-                    .hint_text("https://chat.example.com")
-                    .desired_width(f32::INFINITY));
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(&mut self.token_mode, false, "Логин и пароль");
-                    ui.radio_value(&mut self.token_mode, true, "API-токен");
-                });
-                ui.add_space(5.0);
-                if self.token_mode {
-                    ui.label("Персональный токен");
-                    ui.add(egui::TextEdit::singleline(&mut self.token)
-                        .password(true).desired_width(f32::INFINITY));
-                } else {
-                    ui.label("Логин или email");
-                    ui.add(egui::TextEdit::singleline(&mut self.login)
-                        .desired_width(f32::INFINITY));
-                    ui.add_space(5.0);
-                    ui.label("Пароль");
-                    ui.add(egui::TextEdit::singleline(&mut self.password)
-                        .password(true).desired_width(f32::INFINITY));
-                    ui.add_space(5.0);
-                    ui.label("Код MFA (если требуется)");
+                if self.mfa_phase {
+                    ui.label("Код подтверждения");
                     ui.add(egui::TextEdit::singleline(&mut self.otp)
+                        .password(true).hint_text("Код MFA")
                         .desired_width(f32::INFINITY));
+                    if ui.small_button("Вернуться к логину и паролю").clicked() {
+                        self.mfa_phase = false;
+                        self.otp.clear();
+                        self.password.clear();
+                    }
+                } else {
+                    ui.collapsing("Настройки сервера", |ui| {
+                        ui.label("Адрес сервера");
+                        ui.add(egui::TextEdit::singleline(&mut self.server)
+                            .hint_text("https://chat.example.com")
+                            .desired_width(f32::INFINITY));
+                        ui.checkbox(&mut self.token_mode, "Дополнительно: персональный API-токен");
+                    });
+                    ui.add_space(8.0);
+                    if self.token_mode {
+                        ui.label("Персональный токен");
+                        ui.add(egui::TextEdit::singleline(&mut self.token)
+                            .password(true).desired_width(f32::INFINITY));
+                    } else {
+                        ui.label("Логин или email");
+                        ui.add(egui::TextEdit::singleline(&mut self.login)
+                            .desired_width(f32::INFINITY));
+                        ui.add_space(8.0);
+                        ui.label("Пароль");
+                        ui.add(egui::TextEdit::singleline(&mut self.password)
+                            .password(true).desired_width(f32::INFINITY));
+                    }
+                }
+                if !self.notice.is_empty() {
+                    ui.colored_label(Color32::YELLOW,
+                        self.notice.chars().take(210).collect::<String>());
                 }
                 ui.add_space(16.0);
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let login = ui.add_enabled(!self.connecting,
-                    egui::Button::new(if self.connecting { "Подключение…" } else { "Войти  →" })
+                let enabled = !self.connecting && !self.server.is_empty()
+                    && if self.mfa_phase { !self.otp.is_empty() }
+                       else if self.token_mode { !self.token.is_empty() }
+                       else { !self.login.is_empty() && !self.password.is_empty() };
+                let login = ui.add_enabled(enabled,
+                    egui::Button::new(if self.connecting { "Подключение…" }
+                        else if self.mfa_phase { "Подтвердить →" }
+                        else { "Войти →" })
                         .fill(Color32::from_rgb(75, 157, 145))
                         .min_size(egui::vec2(ui.available_width().max(280.0), 38.0)));
-                if login.clicked() || (enter && !self.connecting) {
-                    self.connect();
-                }
+                if login.clicked() || (enter && enabled) { self.connect(); }
                 ui.add_space(9.0);
                 ui.label(RichText::new(
-                    "HTTPS-соединение · Пароли и токены не сохраняются на диск · Без SSO")
+                    "Сессия защищена Windows DPAPI · Пароль и MFA не сохраняются · Без SSO")
                     .color(MUTED).size(10.0));
             });
     }
@@ -2400,6 +2502,21 @@ impl LiteApp {
                 }
                 ui.separator();
                 let filter = self.channel_filter.trim().to_lowercase();
+                let unread_dm: HashSet<String> = self.channels.iter()
+                    .filter(|ch| self.membership.get(&ch.id).is_some_and(|m|
+                        ch.total_msg_count > m.msg_count || m.mention_count > 0))
+                    .map(|ch| ch.id.clone()).collect();
+                let allowed_dms = visible_dm_ids(&self.channels, &self.favorites,
+                    &unread_dm, &self.channel_id, self.dm_sidebar_limit,
+                    chrono::Utc::now().timestamp_millis());
+                ui.horizontal(|ui| {
+                    ui.small("Последние ЛС:");
+                    for (limit, label) in [(10, "10"), (20, "20"), (40, "40"), (100, "100")] {
+                        if ui.selectable_label(self.dm_sidebar_limit == limit, label).clicked() {
+                            self.dm_sidebar_limit = limit;
+                        }
+                    }
+                });
                 let mut open_channel = None;
                 let mut sections = self.sections;
                 let mut toggle_category: Option<(String, bool)> = None;
@@ -2423,6 +2540,8 @@ impl LiteApp {
                             if collapsed { continue; }
                             for channel_id in &category.channel_ids {
                                 let Some(ch) = self.channels.iter().find(|c| &c.id == channel_id) else { continue; };
+                                if matches!(ch.kind.as_str(), "D" | "G")
+                                    && !allowed_dms.contains(&ch.id) { continue; }
                                 let (unread, mention) = self.membership.get(&ch.id)
                                     .map(|m| ((ch.total_msg_count - m.msg_count).max(0), m.mention_count))
                                     .unwrap_or((0, 0));
@@ -2472,6 +2591,7 @@ impl LiteApp {
                         if !sections[kind] { continue; }
                         for ch in &self.channels {
                             let dm = ch.kind == "D" || ch.kind == "G";
+                            if dm && !allowed_dms.contains(&ch.id) { continue; }
                             let fav = self.favorites.contains(&ch.id);
                             if (kind == 0 && !fav) || (kind == 1 && (dm || fav)) || (kind == 2 && (!dm || fav)) {
                                 continue;
@@ -4189,6 +4309,10 @@ impl Drop for LiteApp {
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.tray_hidden {
+            // Do not rely solely on redraws of an invisible viewport to poll tray actions.
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
         self.poll_tray(ctx);
         if !self.tray_quitting && self.close_to_tray && self.tray.is_some()
             && ctx.input(|i| i.viewport().close_requested()) {
@@ -4347,7 +4471,7 @@ mod tests {
     fn direct_peers_are_unique_and_bounded() {
         let channel = |name: &str| crate::model::Channel {
             id: name.to_owned(), name: name.to_owned(),
-            display_name: "".into(), team_id: "".into(), total_msg_count: 0,
+            display_name: "".into(), team_id: "".into(), total_msg_count: 0, last_post_at: 0,
             header: "".into(), purpose: "".into(), kind: "D".into()
         };
         let list = vec![channel("me__alice"), channel("alice__me"), channel("me__bob")];
@@ -4515,6 +4639,24 @@ mod tests {
     }
 
     #[test]
+    fn dm_sidebar_limits_old_conversations_and_preserves_unread() {
+        let now = 1_796_000_000_000i64;
+        let make = |id: &str, at: i64| Channel {
+            id: id.into(), name: String::new(), display_name: String::new(),
+            team_id: String::new(), total_msg_count: 0, last_post_at: at,
+            header: String::new(), purpose: String::new(), kind: "D".into()
+        };
+        let channels = vec![make("recent", now - 1000),
+            make("old", now - 70 * 86_400_000)];
+        let unread = ["old".to_string()].into_iter().collect();
+        let filtered = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &unread, "", 20, now);
+        assert_eq!(filtered.len(), 2);
+        let hidden = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &std::collections::HashSet::new(), "", 20, now);
+        assert_eq!(hidden.len(), 1);
+        assert!(hidden.contains("recent"));
+    }
+
+    #[test]
     fn attachment_context_is_separate_for_channel_and_thread() {
         assert_eq!(super::attachment_context("channel", None), "c:channel");
         assert_eq!(super::attachment_context("channel", Some("")), "c:channel");
@@ -4561,7 +4703,7 @@ mod tests {
     #[test]
     fn channel_team_filter() {
         let ch = Channel { id: "c".into(), name: "general".into(),
-            display_name: "General".into(), team_id: "a".into(), total_msg_count: 0,
+            display_name: "General".into(), team_id: "a".into(), total_msg_count: 0, last_post_at: 0,
             header: String::new(), purpose: String::new(), kind: "O".into() };
         assert!(!is_visible(&ch, "b", "", false, false, &HashMap::new(), "me"));
         assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));

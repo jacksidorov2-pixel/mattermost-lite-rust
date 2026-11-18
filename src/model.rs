@@ -142,6 +142,8 @@ pub struct Channel {
     #[serde(default)]
     pub total_msg_count: i64,
     #[serde(default)]
+    pub last_post_at: i64,
+    #[serde(default)]
     pub header: String,
     #[serde(default)]
     pub purpose: String,
