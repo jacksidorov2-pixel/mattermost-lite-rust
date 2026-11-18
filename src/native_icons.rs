@@ -112,7 +112,11 @@ pub fn has_colored_reaction(name: &str) -> bool {
     matches!(name,
         "thumbsup" | "+1" | "thumbsdown" | "-1" | "white_check_mark" |
         "heart" | "tada" | "eyes" | "smile" | "grinning" | "joy" |
-        "rocket" | "fire" | "100")
+        "rocket" | "fire" | "100" |
+        "wink" | "sunglasses" | "star" | "sparkles" | "warning" |
+        "heart_eyes" | "sob" | "thinking_face" | "wave" | "clap" |
+        "green_heart" | "blue_heart" | "yellow_heart" |
+        "purple_heart" | "orange_heart" | "smiley" | "blush")
 }
 
 pub fn paint_colored_reaction(painter: &egui::Painter, name: &str, c: Pos2) -> bool {
@@ -146,12 +150,20 @@ pub fn paint_colored_reaction(painter: &egui::Painter, name: &str, c: Pos2) -> b
             painter.line_segment([pt(-1.5, 4.), pt(6., -5.)],
                 Stroke::new(2.0, egui::Color32::WHITE));
         }
-        "heart" => {
-            painter.circle_filled(pt(-3.5, -2.), 4.4, red);
-            painter.circle_filled(pt(3.5, -2.), 4.4, red);
+        "heart" | "green_heart" | "blue_heart" | "yellow_heart" |
+        "purple_heart" | "orange_heart" => {
+            let color = match name {
+                "green_heart" => green, "blue_heart" => blue,
+                "yellow_heart" => yellow,
+                "purple_heart" => egui::Color32::from_rgb(167, 97, 203),
+                "orange_heart" => egui::Color32::from_rgb(245, 142, 44),
+                _ => red
+            };
+            painter.circle_filled(pt(-3.5, -2.), 4.4, color);
+            painter.circle_filled(pt(3.5, -2.), 4.4, color);
             painter.add(egui::Shape::convex_polygon(vec![
                 pt(-8., 0.), pt(8., 0.), pt(0., 8.)
-            ], red, none));
+            ], color, none));
         }
         "eyes" => {
             for x in [-4.3, 4.3] {
@@ -189,6 +201,61 @@ pub fn paint_colored_reaction(painter: &egui::Painter, name: &str, c: Pos2) -> b
                 pt(0.,-3.),pt(2.,3.),pt(1.,8.),pt(-2.,7.),pt(-3.,4.)
             ], yellow, none));
         }
+        "star" | "sparkles" => {
+            let points = (0..10).map(|n| {
+                let angle = (n as f32 * 36.0 - 90.0).to_radians();
+                let radius = if n % 2 == 0 { 9.0 } else { 4.0 };
+                pt(radius * angle.cos(), radius * angle.sin())
+            }).collect::<Vec<_>>();
+            painter.add(egui::Shape::convex_polygon(points, yellow, none));
+        }
+        "warning" => {
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(0., -9.), pt(10., 8.), pt(-10., 8.)
+            ], yellow, none));
+            painter.line_segment([pt(0., -3.), pt(0., 3.)],
+                Stroke::new(2.0_f32, egui::Color32::BLACK));
+            painter.circle_filled(pt(0., 5.5), 1.1, egui::Color32::BLACK);
+        }
+        "wave" | "clap" => {
+            painter.add(egui::Shape::convex_polygon(vec![
+                pt(-7., 3.), pt(-6., -4.), pt(-2., -7.), pt(0., -2.),
+                pt(4., -7.), pt(6., -3.), pt(7., 7.), pt(-3., 9.)
+            ], yellow, none));
+            if name == "clap" {
+                painter.line_segment([pt(-7.,-8.), pt(-4.,-10.)],
+                    Stroke::new(1.5_f32, blue));
+            }
+        }
+        "heart_eyes" | "sob" | "thinking_face" | "sunglasses" |
+        "wink" | "smiley" | "blush" => {
+            painter.circle_filled(c, 8.4, yellow);
+            let ink = egui::Color32::from_rgb(64, 54, 43);
+            if name == "sunglasses" {
+                painter.rect_filled(egui::Rect::from_center_size(
+                    pt(0., -2.), Vec2::new(13., 4.)), 1.0, ink);
+            } else if name == "heart_eyes" {
+                for x in [-3.5, 3.5] { painter.circle_filled(pt(x, -2.), 2.4, red); }
+            } else {
+                painter.circle_filled(pt(-3., -2.), 1.1, ink);
+                if name == "wink" {
+                    painter.line_segment([pt(2., -2.), pt(5., -2.)],
+                        Stroke::new(1.5_f32, ink));
+                } else {
+                    painter.circle_filled(pt(3.5, -2.), 1.1, ink);
+                }
+            }
+            painter.line_segment([pt(-3., 2.), pt(3., 3.)], Stroke::new(1.4_f32, ink));
+            if name == "sob" {
+                painter.circle_filled(pt(-6., 5.), 2.1, blue);
+                painter.circle_filled(pt(6., 5.), 2.1, blue);
+            }
+            if name == "thinking_face" {
+                painter.add(egui::Shape::convex_polygon(vec![
+                    pt(0.,5.),pt(5.,3.),pt(8.,9.),pt(3.,10.)
+                ], egui::Color32::from_rgb(224,168,62), none));
+            }
+        }
         "smile" | "grinning" | "joy" => {
             painter.circle_filled(c, 8.4, yellow);
             for x in [-3.1,3.1] { painter.circle_filled(pt(x,-2.), 1.1,
@@ -218,6 +285,8 @@ mod tests {
         assert!(super::has_colored_reaction("thumbsup"));
         assert!(super::has_colored_reaction("white_check_mark"));
         assert!(super::has_colored_reaction("heart"));
+        assert!(super::has_colored_reaction("star"));
+        assert!(super::has_colored_reaction("wave"));
         assert!(!super::has_colored_reaction("nonexistent_emoji"));
     }
 

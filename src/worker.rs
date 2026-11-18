@@ -66,6 +66,7 @@ pub enum Command {
     LoadStatuses(Vec<String>),
     LoadAvatar(String),
     LoadThumbnail(String),
+    LoadImageViewer(String),
     LoadFileInfo(String),
     UploadFile { channel_id: String, path: PathBuf, root_id: Option<String> },
     FileName(String),
@@ -93,6 +94,7 @@ pub enum Event {
     CustomEmojiUploaded(CustomEmoji),
     CustomEmojiDeleted(String),
     EmojiImageBytes { emoji_id: String, bytes: Vec<u8> },
+    EmojiImageMissing(String),
     EmojiGifFrames { emoji_id: String, frames: Vec<GifPreviewFrame> },
     InlineEmojiResolved { name: String, emoji: Option<CustomEmoji> },
     DirectOpened(Channel),
@@ -128,6 +130,8 @@ pub enum Event {
     AvatarMissing(String),
     ThumbnailBytes { file_id: String, bytes: Vec<u8> },
     ThumbnailMissing(String),
+    ImageViewerReady { file_id: String, image: crate::local_preview::PreviewPixels },
+    ImageViewerUnavailable(String),
     FileInfoLoaded(FileInfo),
     FileInfoMissing(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
@@ -142,7 +146,8 @@ pub enum Event {
     ScheduledDeleted(String),
     ScheduledError { is_create: bool, message: String },
     Disconnected,
-    BackgroundPost { channel_id: String, mentioned: bool, direct: bool },
+    BackgroundPost { channel_id: String, mentioned: bool, direct: bool,
+        user_id: String, post_id: String, root_id: String, message: String },
     Typing { channel_id: String, user_id: String, root_id: String },
     Error(String),
 }
@@ -295,12 +300,15 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                     let _ = asset_events.send(Event::AvatarMissing(id));
                                                 }
                                             },
-                                            2 => if let Ok(bytes) = asset_client.custom_emoji_image(&id) {
-                                                if let Some(frames) = gif_preview(&bytes) {
-                                                    let _ = asset_events.send(Event::EmojiGifFrames { emoji_id: id, frames });
-                                                } else {
-                                                    let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                            2 => match asset_client.custom_emoji_image(&id) {
+                                                Ok(bytes) => {
+                                                    if let Some(frames) = gif_preview(&bytes) {
+                                                        let _ = asset_events.send(Event::EmojiGifFrames { emoji_id: id, frames });
+                                                    } else {
+                                                        let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                                    }
                                                 }
+                                                Err(_) => { let _ = asset_events.send(Event::EmojiImageMissing(id)); }
                                             },
                                             4 => match asset_client.file_info(&id) {
                                                 Ok(info) => {
@@ -346,6 +354,21 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                         Ok(info) => { let _ = file_events.send(Event::FileInfoLoaded(info)); }
                                         Err(_) => { let _ = file_events.send(Event::FileInfoMissing(id)); }
                                     },
+                                    Ok((5, id)) => {
+                                        let result = file_client.full_image_bytes(&id).ok()
+                                            .and_then(|bytes|
+                                                crate::local_preview::decode_large_image(&bytes));
+                                        match result {
+                                            Some(image) => {
+                                                let _ = file_events.send(Event::ImageViewerReady {
+                                                    file_id: id, image
+                                                });
+                                            }
+                                            None => {
+                                                let _ = file_events.send(Event::ImageViewerUnavailable(id));
+                                            }
+                                        }
+                                    }
                                     Ok((0, id)) => match file_client.thumbnail_bytes(&id) {
                                         Ok(bytes) => { let _ = file_events.send(Event::ThumbnailBytes { file_id: id, bytes }); }
                                         Err(_) => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
@@ -1261,6 +1284,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             Ok(Command::LoadAvatar(id)) => {
                 if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((1, id)); }
             }
+            Ok(Command::LoadImageViewer(id)) => {
+                if let Some(tx) = file_tx.as_ref() { let _ = tx.send((5, id)); }
+            }
             Ok(Command::LoadThumbnail(id)) => {
                 if let Some(tx) = file_tx.as_ref() { let _ = tx.send((0, id)); }
             }
@@ -1333,7 +1359,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                     }
                 }
-                Ok(Signal::NewPost { channel_id, user_id, mentions, direct }) => {
+                Ok(Signal::NewPost {
+                    channel_id, user_id, mentions, direct, post_id, root_id, message
+                }) => {
                     if channel_id == channel {
                         refresh_posts = true;
                     } else {
@@ -1342,7 +1370,8 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             if current.me.id != user_id {
                                 let mentioned = mentions.iter().any(|id| id == &current.me.id);
                                 let _ = events.send(Event::BackgroundPost {
-                                    channel_id, mentioned, direct
+                                    channel_id, mentioned, direct,
+                                    user_id, post_id, root_id, message
                                 });
                             }
                         }

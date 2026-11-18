@@ -1,4 +1,5 @@
-use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}, path::PathBuf};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
+    path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -103,6 +104,8 @@ pub struct LiteApp {
     notice: String, dark: bool,
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
+    image_view_id: String, image_view_loading: bool,
+    image_view_texture: Option<(String, egui::TextureHandle)>, image_view_failed: bool,
     avatar_requests: HashSet<String>,
     avatar_failures: HashMap<String, Instant>,
     preview_requests: HashSet<String>,
@@ -112,6 +115,10 @@ pub struct LiteApp {
     missing_files: HashSet<String>,
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
+    notifications_show_previews: bool,
+    notification_click_tx: std::sync::mpsc::Sender<ToastTarget>,
+    notification_click_rx: std::sync::mpsc::Receiver<ToastTarget>,
+    notification_listeners: Arc<AtomicUsize>,
     last_notification: Instant,
     notification_feedback_tx: std::sync::mpsc::Sender<(bool, Result<(), String>)>,
     notification_feedback_rx: std::sync::mpsc::Receiver<(bool, Result<(), String>)>,
@@ -133,8 +140,10 @@ pub struct LiteApp {
     custom_gallery_open: bool, custom_emoji_page: usize,
     custom_emojis: Vec<CustomEmoji>, emoji_creators: HashMap<String, String>,
     emoji_images: HashMap<String, egui::TextureHandle>, emoji_image_requested: HashSet<String>,
+    emoji_image_failed: HashMap<String, Instant>,
     emoji_animations: HashMap<String, EmojiAnimation>,
     inline_emoji: HashMap<String, String>, inline_emoji_requested: HashSet<String>,
+    inline_emoji_failed: HashMap<String, Instant>,
     emoji_upload_name: String, emoji_delete_confirm: Option<(String, String)>,
     branding_started: bool,
     branding_rx: Option<std::sync::mpsc::Receiver<(bool, Vec<u8>)>>,
@@ -145,6 +154,7 @@ pub struct LiteApp {
 impl Default for LiteApp {
     fn default() -> Self {
         let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
+        let (notification_click_tx, notification_click_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             worker: Worker::start(),
             zoom_factor: 1.0, font_status: String::new(),
@@ -220,12 +230,17 @@ impl Default for LiteApp {
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
             avatars: HashMap::new(), previews: HashMap::new(),
+            image_view_id: String::new(), image_view_loading: false,
+            image_view_texture: None, image_view_failed: false,
             avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
             preview_requests: HashSet::new(), preview_failures: HashSet::new(),
             file_infos: HashMap::new(), file_requests: HashSet::new(),
             missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: true,
+            notifications_show_previews: true,
+            notification_click_tx, notification_click_rx,
+            notification_listeners: Arc::new(AtomicUsize::new(0)),
             last_notification: Instant::now() - Duration::from_secs(30),
             notification_feedback_tx, notification_feedback_rx,
             tray: None, tray_attempted: false, tray_hidden: false,
@@ -242,8 +257,9 @@ impl Default for LiteApp {
             custom_gallery_open: false, custom_emoji_page: 0,
             custom_emojis: vec![], emoji_creators: HashMap::new(),
             emoji_images: HashMap::new(), emoji_image_requested: HashSet::new(),
-            emoji_animations: HashMap::new(),
+            emoji_image_failed: HashMap::new(), emoji_animations: HashMap::new(),
             inline_emoji: HashMap::new(), inline_emoji_requested: HashSet::new(),
+            inline_emoji_failed: HashMap::new(),
             emoji_upload_name: String::new(), emoji_delete_confirm: None,
             branding_started: false, branding_rx: None,
             branding_robot: None, branding_logo: None,
@@ -260,10 +276,25 @@ impl Default for LiteApp {
     }
 }
 
+#[derive(Clone)]
+struct ToastTarget {
+    channel_id: String,
+    post_id: String,
+    root_id: String,
+}
+
+fn toast_excerpt(message: &str) -> String {
+    let line = message.split_whitespace().take(55)
+        .collect::<Vec<_>>().join(" ");
+    let excerpt = line.chars().take(180).collect::<String>();
+    if excerpt.is_empty() { "Новое сообщение (без текста или с вложением)".into() }
+    else { excerpt }
+}
+
 enum Action {
     Thread(String), React(String), Edit(String, String), Save(String),
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
-    Channel(String), File(String), ReactEmoji(String, String), EmojiPicker(String),
+    Channel(String), File(String), OpenImage(String), ReactEmoji(String, String), EmojiPicker(String),
     Quote(String, bool),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
     Jump(String, String),
@@ -315,7 +346,8 @@ fn attachment_display_size(bytes: u64) -> String {
 
 /// Keep recent DMs; unread, pinned and selected conversations remain visible.
 fn visible_dm_ids(channels: &[Channel], favorites: &HashSet<String>,
-    unread: &HashSet<String>, selected: &str, max_recent: usize, now_ms: i64)
+    assigned: &HashSet<String>, unread: &HashSet<String>,
+    selected: &str, max_recent: usize, now_ms: i64)
     -> HashSet<String> {
     let mut dms: Vec<&Channel> = channels.iter()
         .filter(|ch| matches!(ch.kind.as_str(), "D" | "G"))
@@ -324,13 +356,17 @@ fn visible_dm_ids(channels: &[Channel], favorites: &HashSet<String>,
     let cutoff = now_ms.saturating_sub(30 * 86_400_000);
     let mut visible = HashSet::new();
     for ch in &dms {
-        if favorites.contains(&ch.id) || unread.contains(&ch.id) || ch.id == selected {
+        if favorites.contains(&ch.id) || assigned.contains(&ch.id)
+            || unread.contains(&ch.id) || ch.id == selected {
             visible.insert(ch.id.clone());
         }
     }
     let mut count = 0;
     for ch in dms {
         if count >= max_recent { break; }
+        // Assigned/favorite/unread/current chats are always shown, but do not
+        // consume slots from the configured number of *recent* conversations.
+        if visible.contains(&ch.id) { continue; }
         if ch.last_post_at >= cutoff || ch.last_post_at == 0 {
             visible.insert(ch.id.clone());
             count += 1;
@@ -853,15 +889,55 @@ fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
 }
 
 impl LiteApp {
-    fn send_windows_notification(&self, message: &'static str, is_test: bool) {
-        let tx = self.notification_feedback_tx.clone();
+    fn send_windows_notification(&self, title: String, message: String,
+        target: Option<ToastTarget>, is_test: bool) {
+        let status = self.notification_feedback_tx.clone();
+        let clicks = self.notification_click_tx.clone();
+        let listeners = Arc::clone(&self.notification_listeners);
         std::thread::spawn(move || {
-            let result = notify_rust::Notification::new()
+            let outcome = notify_rust::Notification::new()
                 .app_id(crate::windows_identity::APP_ID)
-                .summary("Mattermost Lite").body(message)
-                .show().map(|_| ()).map_err(|e| e.to_string());
-            let _ = tx.send((is_test, result));
+                .summary(&title).body(&message)
+                .show();
+            match outcome {
+                Ok(handle) => {
+                    let _ = status.send((is_test, Ok(())));
+                    // Each native toast owns a bounded callback waiter. On Windows
+                    // a default click is distinct from the toast closing.
+                    if let Some(target) = target {
+                        if listeners.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                            |n| (n < 6).then_some(n + 1)).is_ok() {
+                            let _ = handle.wait_for_response(
+                                move |response: &notify_rust::NotificationResponse| {
+                                    if matches!(response, notify_rust::NotificationResponse::Default
+                                        | notify_rust::NotificationResponse::Action(_)) {
+                                        let _ = clicks.send(target);
+                                    }
+                                });
+                            listeners.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                Err(error) => { let _ = status.send((is_test, Err(error.to_string()))); }
+            }
         });
+    }
+
+    fn open_notification_target(&mut self, ctx: &egui::Context, target: ToastTarget) {
+        if !self.connected { return; }
+        self.restore_from_tray(ctx);
+        if !target.post_id.is_empty() && !target.root_id.is_empty() {
+            self.command(Command::JumpToReply {
+                channel_id: target.channel_id, root_id: target.root_id,
+                post_id: target.post_id
+            });
+        } else if !target.post_id.is_empty() {
+            self.command(Command::JumpToPost {
+                channel_id: target.channel_id, post_id: target.post_id
+            });
+        } else {
+            self.open_channel(target.channel_id);
+        }
     }
 
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
@@ -892,7 +968,9 @@ impl LiteApp {
                     self.users.extend(users);
                     self.refresh_dm_identities(true);
                 }
-                Event::BackgroundPost { channel_id, mentioned, direct } => {
+                Event::BackgroundPost {
+                    channel_id, mentioned, direct, user_id, post_id, root_id, message
+                } => {
                     let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
                         .map(String::as_str).unwrap_or("default");
@@ -904,9 +982,21 @@ impl LiteApp {
                         && self.last_notification.elapsed() >= Duration::from_secs(3) {
                         self.last_notification = Instant::now();
                         self.last_alert_channel = Some(channel_id.clone());
-                        let text = if mention_worthy { "Новое упоминание или личное сообщение" }
-                            else { "Новое сообщение" };
-                        self.send_windows_notification(text, false);
+                        let channel_name = self.channels.iter()
+                            .find(|ch| ch.id == channel_id)
+                            .map(|ch| ch.label(&self.users, &self.my_id))
+                            .unwrap_or_else(|| "Новая переписка".into());
+                        let author = self.users.get(&user_id)
+                            .cloned().unwrap_or_else(|| "Участник".into());
+                        let title = format!("Mattermost Lite · {}",
+                            channel_name.chars().take(65).collect::<String>());
+                        let detail = if self.notifications_show_previews {
+                            format!("{}: {}", author.chars().take(48).collect::<String>(),
+                                toast_excerpt(&message))
+                        } else if mention_worthy { "Новое личное сообщение или упоминание".into() }
+                        else { "Новое сообщение".into() };
+                        self.send_windows_notification(title, detail,
+                            Some(ToastTarget { channel_id, post_id, root_id }), false);
                     }
                 }
                 Event::CustomEmojis { page, emojis, creators } => {
@@ -914,7 +1004,8 @@ impl LiteApp {
                         self.custom_emojis = emojis;
                         self.emoji_creators = creators;
                         for emoji in &self.custom_emojis {
-                            if self.inline_emoji.len() < 120 {
+                            if self.inline_emoji.len() < 400 ||
+                                self.inline_emoji.contains_key(&emoji.name) {
                                 self.inline_emoji.insert(emoji.name.clone(), emoji.id.clone());
                             }
                         }
@@ -931,25 +1022,43 @@ impl LiteApp {
                     self.custom_emojis.retain(|emoji| emoji.id != emoji_id);
                     self.emoji_images.remove(&emoji_id);
                     self.emoji_animations.remove(&emoji_id);
+                    self.emoji_image_failed.remove(&emoji_id);
+                    self.emoji_image_requested.remove(&emoji_id);
                     self.inline_emoji.retain(|_, id| id != &emoji_id);
                     self.emoji_delete_confirm = None;
                     self.notice = "Корпоративный эмодзи удалён".into();
                 }
                 Event::InlineEmojiResolved { name, emoji } => {
+                    self.inline_emoji_requested.remove(&name);
                     if self.connected {
                         if let Some(emoji) = emoji {
-                            self.inline_emoji.insert(name, emoji.id.clone());
-                            if self.emoji_image_requested.len() < 96
-                                && self.emoji_image_requested.insert(emoji.id.clone()) {
-                                self.command(Command::LoadEmojiImage(emoji.id));
+                            self.inline_emoji_failed.remove(&name);
+                            if self.inline_emoji.len() >= 400
+                                && !self.inline_emoji.contains_key(&name) {
+                                if let Some(old) = self.inline_emoji.keys().next().cloned() {
+                                    self.inline_emoji.remove(&old);
+                                }
                             }
+                            self.inline_emoji.insert(name, emoji.id.clone());
+                            self.queue_emoji_asset(emoji.id);
+                        } else {
+                            if self.inline_emoji_failed.len() >= 120 {
+                                self.inline_emoji_failed.clear();
+                            }
+                            self.inline_emoji_failed.insert(name, Instant::now());
                         }
                     }
                 }
                 Event::EmojiGifFrames { emoji_id, frames } => {
-                    if self.connected && self.emoji_animations.len() < 10
-                        && !self.emoji_animations.contains_key(&emoji_id)
-                        && frames.len() <= 24 {
+                    self.emoji_image_requested.remove(&emoji_id);
+                    if self.connected && frames.len() <= 24 {
+                        self.emoji_image_failed.remove(&emoji_id);
+                        if self.emoji_animations.len() >= 10
+                            && !self.emoji_animations.contains_key(&emoji_id) {
+                            if let Some(old) = self.emoji_animations.keys().next().cloned() {
+                                self.emoji_animations.remove(&old);
+                            }
+                        }
                         let textures = frames.into_iter().enumerate()
                             .filter_map(|(index, frame)| {
                                 if frame.width == 0 || frame.height == 0
@@ -972,18 +1081,41 @@ impl LiteApp {
                     }
                 }
                 Event::EmojiImageBytes { emoji_id, bytes } => {
-                    if self.connected && self.emoji_images.len() + self.emoji_animations.len() < 64 {
+                    self.emoji_image_requested.remove(&emoji_id);
+                    if self.connected {
                         let size_ok = image::ImageReader::new(std::io::Cursor::new(&bytes))
                             .with_guessed_format().ok()
                             .and_then(|reader| reader.into_dimensions().ok())
-                            .is_some_and(|(w, h)| w <= 512 && h <= 512);
-                        if size_ok {
-                            if let Some(texture) = texture_from_bytes(ctx, &bytes, 96,
-                                &format!("custom-emoji-{emoji_id}")) {
-                                self.emoji_images.insert(emoji_id, texture);
+                            .is_some_and(|(w, h)| w > 0 && h > 0 &&
+                                w <= 4096 && h <= 4096 &&
+                                u64::from(w) * u64::from(h) <= 4_000_000);
+                        let texture = if size_ok {
+                            texture_from_bytes(ctx, &bytes, 96,
+                                &format!("custom-emoji-{emoji_id}"))
+                        } else { None };
+                        if let Some(texture) = texture {
+                            self.emoji_image_failed.remove(&emoji_id);
+                            if self.emoji_images.len() >= 96
+                                && !self.emoji_images.contains_key(&emoji_id) {
+                                if let Some(old) = self.emoji_images.keys().next().cloned() {
+                                    self.emoji_images.remove(&old);
+                                }
                             }
+                            self.emoji_images.insert(emoji_id, texture);
+                        } else {
+                            if self.emoji_image_failed.len() >= 120 {
+                                self.emoji_image_failed.clear();
+                            }
+                            self.emoji_image_failed.insert(emoji_id, Instant::now());
                         }
                     }
+                }
+                Event::EmojiImageMissing(emoji_id) => {
+                    self.emoji_image_requested.remove(&emoji_id);
+                    if self.emoji_image_failed.len() >= 120 {
+                        self.emoji_image_failed.clear();
+                    }
+                    self.emoji_image_failed.insert(emoji_id, Instant::now());
                 }
                 Event::EmojiResults { query, results } => {
                     if self.emoji_picker_post.is_some() && self.emoji_query == query {
@@ -1382,6 +1514,24 @@ impl LiteApp {
                     self.preview_requests.remove(&id);
                     self.preview_failures.insert(id);
                 }
+                Event::ImageViewerReady { file_id, image } => {
+                    if self.connected && self.image_view_id == file_id {
+                        self.image_view_loading = false;
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            image.size, &image.rgba);
+                        self.image_view_texture = Some((file_id.clone(),
+                            ctx.load_texture(format!("full-image-{file_id}"),
+                                color, egui::TextureOptions::LINEAR)));
+                        ctx.request_repaint();
+                    }
+                }
+                Event::ImageViewerUnavailable(id) => {
+                    if self.image_view_id == id {
+                        self.image_view_loading = false;
+                        self.image_view_failed = true;
+                        self.notice = "Оригинал изображения не удалось открыть: превышен лимит или формат недоступен".into();
+                    }
+                }
                 Event::FileName { file_id, name } => {
                     let suggested = std::path::Path::new(&name).file_name()
                         .and_then(|n| n.to_str()).unwrap_or("attachment.bin");
@@ -1534,6 +1684,7 @@ impl LiteApp {
                     self.emoji_images.clear();
                     self.emoji_animations.clear(); self.inline_emoji.clear();
                     self.inline_emoji_requested.clear(); self.emoji_image_requested.clear();
+                    self.inline_emoji_failed.clear(); self.emoji_image_failed.clear();
                     self.emoji_creators.clear(); self.emoji_upload_name.clear();
                     self.emoji_delete_confirm = None;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
@@ -1556,6 +1707,8 @@ impl LiteApp {
                     self.followed_unread_only = false;
                     self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
+                    self.image_view_id.clear(); self.image_view_loading = false;
+                    self.image_view_texture = None; self.image_view_failed = false;
                     self.avatar_requests.clear(); self.avatar_failures.clear();
                     self.preview_requests.clear(); self.preview_failures.clear();
                     self.file_infos.clear(); self.file_requests.clear(); self.missing_files.clear();
@@ -1564,6 +1717,12 @@ impl LiteApp {
                     self.notice = e; self.connecting = false;
                     self.sending = false; self.sending_thread = false; self.search_loading = false;
                 }
+            }
+        }
+        for _ in 0..8 {
+            match self.notification_click_rx.try_recv() {
+                Ok(target) => self.open_notification_target(ctx, target),
+                Err(_) => break,
             }
         }
         for _ in 0..6 {
@@ -1643,18 +1802,46 @@ impl LiteApp {
         }
     }
 
+    fn emoji_needs_asset(&self, id: &str) -> bool {
+        !id.is_empty()
+            && !self.emoji_images.contains_key(id)
+            && !self.emoji_animations.contains_key(id)
+            && !self.emoji_image_requested.contains(id)
+            && !self.emoji_image_failed.get(id)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+    }
+
+    fn queue_emoji_asset(&mut self, id: String) {
+        if self.emoji_image_requested.len() < 32 && self.emoji_needs_asset(&id) {
+            self.emoji_image_failed.remove(&id);
+            self.emoji_image_requested.insert(id.clone());
+            self.command(Command::LoadEmojiImage(id));
+        }
+    }
+
     fn schedule_images(&mut self, posts: &[Post]) {
         let mut names = Vec::new();
         let mut image_ids = Vec::new();
         // Prefer the newest visible messages, not the oldest loaded history.
         for post in posts.iter().rev().take(90) {
-            for name in shortcode_candidates(&post.message) {
+            let mut candidates = shortcode_candidates(&post.message);
+            for reaction in post.metadata.reactions.iter().take(24) {
+                if emojis::get_by_shortcode(&reaction.emoji_name).is_none()
+                    && !candidates.contains(&reaction.emoji_name) {
+                    candidates.push(reaction.emoji_name.clone());
+                }
+            }
+            for name in candidates {
                 if let Some(id) = self.inline_emoji.get(&name) {
-                    if self.emoji_image_requested.len() < 96
-                        && self.emoji_image_requested.insert(id.clone()) {
+                    if image_ids.len() < 32 && self.emoji_needs_asset(id)
+                        && !image_ids.contains(id) {
                         image_ids.push(id.clone());
                     }
-                } else if self.inline_emoji_requested.len() < 96
+                } else if names.len() < 32
+                    && self.inline_emoji_requested.len() < 32
+                    && !self.inline_emoji_requested.contains(&name)
+                    && !self.inline_emoji_failed.get(&name)
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
                     && self.inline_emoji_requested.insert(name.clone()) {
                     names.push(name);
                 }
@@ -1663,7 +1850,7 @@ impl LiteApp {
         for chunk in names.chunks(8) {
             self.command(Command::ResolveInlineEmojis(chunk.to_vec()));
         }
-        for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
+        for id in image_ids { self.queue_emoji_asset(id); }
         for post in posts.iter().rev().take(90) {
             self.request_avatar(&post.user_id);
         }
@@ -2172,6 +2359,13 @@ impl LiteApp {
             }
             Action::MarkUnread(post_id) => self.command(Command::MarkPostUnread(post_id)),
             Action::File(file_id) => self.command(Command::FileName(file_id)),
+            Action::OpenImage(file_id) => {
+                self.image_view_id = file_id.clone();
+                self.image_view_loading = true;
+                self.image_view_failed = false;
+                self.image_view_texture = None;
+                self.command(Command::LoadImageViewer(file_id));
+            },
         }
     }
 
@@ -2385,8 +2579,12 @@ impl LiteApp {
                                 "Показывать другим, когда я печатаю");
                             ui.checkbox(&mut self.notifications_enabled,
                                 "Уведомления Windows");
+                            ui.checkbox(&mut self.notifications_show_previews,
+                                "Показывать текст сообщений в уведомлениях")
+                                .on_hover_text("Текст может быть виден на экране блокировки и в Центре уведомлений");
                             if ui.button("Проверить уведомления").clicked() {
-                                self.send_windows_notification("Проверка системных уведомлений", true);
+                                self.send_windows_notification("Mattermost Lite".into(),
+                                    "Проверка системных уведомлений".into(), None, true);
                                 self.notice = "Проверяем системное уведомление Windows…".into();
                                 ui.close_menu();
                             }
@@ -2657,8 +2855,13 @@ impl LiteApp {
                     .filter(|ch| self.membership.get(&ch.id).is_some_and(|m|
                         ch.total_msg_count > m.msg_count || m.mention_count > 0))
                     .map(|ch| ch.id.clone()).collect();
+                let grouped_dm_ids: HashSet<String> = if self.sidebar_team == self.team_id {
+                    self.sidebar_categories.iter()
+                        .filter(|cat| cat.kind == "custom")
+                        .flat_map(|cat| cat.channel_ids.iter().cloned()).collect()
+                } else { HashSet::new() };
                 let allowed_dms = visible_dm_ids(&self.channels, &self.favorites,
-                    &unread_dm, &self.channel_id, self.dm_sidebar_limit,
+                    &grouped_dm_ids, &unread_dm, &self.channel_id, self.dm_sidebar_limit,
                     chrono::Utc::now().timestamp_millis());
                 ui.horizontal(|ui| {
                     ui.small("Последние ЛС:");
@@ -3000,7 +3203,11 @@ impl LiteApp {
                                     let original = texture.size_vec2();
                                     let scale = (available / original.x.max(1.0))
                                         .min(220.0 / original.y.max(1.0)).min(1.0);
-                                    ui.image((texture.id(), original * scale));
+                                    if ui.add(egui::Image::new((texture.id(), original * scale))
+                                        .sense(egui::Sense::click()))
+                                        .on_hover_text("Открыть изображение крупнее").clicked() {
+                                        action = Some(Action::OpenImage(id.clone()));
+                                    }
                                 } else if info.is_some_and(FileInfo::previewable)
                                     && !self.preview_failures.contains(id) {
                                     ui.small("Загружаем превью…");
@@ -3622,8 +3829,8 @@ impl LiteApp {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
                                 ui.image((texture.id(), egui::vec2(34.0, 34.0)));
-                            } else if self.emoji_image_requested.len() + load_ids.len() < 48
-                                && !self.emoji_image_requested.contains(&emoji.id) {
+                            } else if self.emoji_image_requested.len() + load_ids.len() < 32
+                                && self.emoji_needs_asset(&emoji.id) {
                                 load_ids.push(emoji.id.clone());
                             }
                             ui.strong(format!(":{}:", emoji.name));
@@ -3645,9 +3852,7 @@ impl LiteApp {
                 if let Some(id) = open_creator { self.command(Command::LoadUserProfile(id)); }
                 if let Some(item) = delete { self.emoji_delete_confirm = Some(item); }
                 for id in load_ids {
-                    if self.emoji_image_requested.insert(id.clone()) {
-                        self.command(Command::LoadEmojiImage(id));
-                    }
+                    self.queue_emoji_asset(id);
                 }
                 ui.horizontal(|ui| {
                     if ui.add_enabled(self.custom_emoji_page > 0,
@@ -3785,6 +3990,38 @@ impl LiteApp {
 
     fn overlays(&mut self, ctx: &egui::Context) {
         self.draft_browser(ctx);
+        if !self.image_view_id.is_empty() {
+            let mut open = true;
+            egui::Window::new("Просмотр изображения")
+                .id(egui::Id::new("image_viewer"))
+                .open(&mut open).resizable(true).default_width(860.0)
+                .show(ctx, |ui| {
+                    if self.image_view_loading {
+                        ui.horizontal(|ui| { ui.spinner(); ui.label("Загружаем оригинал…"); });
+                    }
+                    let texture = self.image_view_texture.as_ref()
+                        .filter(|(id, _)| id == &self.image_view_id)
+                        .map(|(_, texture)| texture)
+                        .or_else(|| self.previews.get(&self.image_view_id));
+                    if let Some(texture) = texture {
+                        egui::ScrollArea::both().max_height(760.0).show(ui, |ui| {
+                            let size = texture.size_vec2();
+                            let scale = (ui.available_width().max(180.0).min(1050.0)
+                                / size.x.max(1.0)).min(1.0);
+                            ui.image((texture.id(), size * scale));
+                        });
+                    }
+                    if self.image_view_failed {
+                        ui.small("Оригинал недоступен. Показана миниатюра, если она загружена.");
+                    }
+                });
+            if !open {
+                self.image_view_id.clear();
+                self.image_view_texture = None;
+                self.image_view_loading = false;
+                self.image_view_failed = false;
+            }
+        }
         if self.schedule_compose_open {
             let mut open = true;
             egui::Window::new(if self.schedule_edit_post.is_some() {
@@ -4183,10 +4420,10 @@ impl LiteApp {
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                             for emoji in page_items.iter().take(60) {
                                 ui.horizontal(|ui| {
-                                    if let Some(texture) = self.emoji_images.get(&emoji.id) {
+                                    if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
                                         ui.image((texture.id(), egui::vec2(29.0, 29.0)));
-                                    } else if self.emoji_image_requested.len() + load_ids.len() < 50
-                                        && !self.emoji_image_requested.contains(&emoji.id) {
+                                    } else if self.emoji_image_requested.len() + load_ids.len() < 32
+                                        && self.emoji_needs_asset(&emoji.id) {
                                         load_ids.push(emoji.id.clone());
                                     }
                                     if ui.button(format!(":{}:", emoji.name)).clicked() {
@@ -4202,9 +4439,7 @@ impl LiteApp {
                         });
                     }
                     for id in load_ids {
-                        if self.emoji_image_requested.insert(id.clone()) {
-                            self.command(Command::LoadEmojiImage(id));
-                        }
+                        self.queue_emoji_asset(id);
                     }
                     if let Some(name) = selected {
                         self.command(Command::React { post_id: post_id.clone(), emoji: name });
@@ -4924,6 +5159,15 @@ mod tests {
     }
 
     #[test]
+    fn toast_excerpt_truncates_multiline_and_protects_empty_message() {
+        assert_eq!(super::toast_excerpt("Привет!\n\tВажный вопрос"),
+            "Привет! Важный вопрос");
+        assert_eq!(super::toast_excerpt("   "),
+            "Новое сообщение (без текста или с вложением)");
+        assert!(super::toast_excerpt(&"а".repeat(300)).chars().count() <= 180);
+    }
+
+    #[test]
     fn notification_rules_respect_mentions_direct_channels_and_dnd() {
         assert!(!super::may_notify("none", true, true, false));
         assert!(!super::may_notify("mention", false, false, false));
@@ -5003,11 +5247,48 @@ mod tests {
         let channels = vec![make("recent", now - 1000),
             make("old", now - 70 * 86_400_000)];
         let unread = ["old".to_string()].into_iter().collect();
-        let filtered = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &unread, "", 20, now);
+        let filtered = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &std::collections::HashSet::new(), &unread, "", 20, now);
         assert_eq!(filtered.len(), 2);
-        let hidden = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &std::collections::HashSet::new(), "", 20, now);
+        let hidden = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &std::collections::HashSet::new(), &std::collections::HashSet::new(), "", 20, now);
         assert_eq!(hidden.len(), 1);
         assert!(hidden.contains("recent"));
+    }
+
+    #[test]
+    fn category_assigned_dms_ignore_recency_limit() {
+        let old = 1_796_000_000_000 - 100 * 86_400_000;
+        let make = |id: &str, kind: &str| Channel {
+            id: id.into(), name: String::new(), display_name: String::new(),
+            team_id: String::new(), total_msg_count: 0, last_post_at: old,
+            header: String::new(), purpose: String::new(), kind: kind.into()
+        };
+        let channels = vec![make("assigned", "D"), make("grouped", "G"),
+            make("other", "D")];
+        let grouped = ["assigned".to_string(), "grouped".to_string()]
+            .into_iter().collect();
+        let ids = super::visible_dm_ids(&channels, &Default::default(),
+            &grouped, &Default::default(), "", 0, 1_796_000_000_000);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains("assigned"));
+        assert!(ids.contains("grouped"));
+        assert!(!ids.contains("other"));
+    }
+
+    #[test]
+    fn grouped_conversations_do_not_consume_recent_slots() {
+        let now = 1_796_000_000_000i64;
+        let mk = |id: &str| Channel {
+            id: id.into(), name: String::new(), display_name: String::new(),
+            team_id: String::new(), total_msg_count: 0, last_post_at: now - 1_000,
+            header: String::new(), purpose: String::new(), kind: "D".into()
+        };
+        let channels = vec![mk("assigned1"), mk("assigned2"), mk("recent")];
+        let grouped = ["assigned1".into(), "assigned2".into()]
+            .into_iter().collect();
+        let ids = super::visible_dm_ids(&channels, &Default::default(),
+            &grouped, &Default::default(), "", 1, now);
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains("recent"));
     }
 
     #[test]

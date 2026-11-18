@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.27 status |
+| Area | Current v0.28 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -146,3 +146,16 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Reject attempts to move channels out of managed or unsupported categories, or to unknown destinations.
 - Tests cover channel movement, unknown property preservation, order, missing categories and managed-source protection.
 - Still pending: drag-and-drop rearrangement, custom category sort control and DM rearrangement.
+
+## v0.28 — user-requested fixes
+- DMs assigned to a user-created sidebar category stay visible regardless of the 10/20/40/100 recent DM limit; test covers ancient DMs and group chats.
+- Click a message image to open a native large-image dialog. Original authenticated image is fetched on the file worker and resized to max 1200x900 with 12 MiB and 24 MP source limits; GIFs use a static frame.
+- Windows notifications show the sender and a bounded plaintext excerpt by default, with a privacy toggle to hide text; no credentials or full messages are logged.
+- While Lite is running, clicking an OS toast navigates to its original post/thread and restores the window from tray, using bounded notification waiter threads.
+- Windows OS policy may suppress banners or activation; notifications after app exit require separate COM cold-start registration.
+
+### v0.28 custom emoji reliability and color
+- Emoji image requests now retire on success and failure, with retry cooldown instead of exhausted permanent queue slots.
+- Image/GIF caches evict old entries instead of permanently rejecting uncached corporate emoji after the first several dozen.
+- Corporate emoji referenced only in reactions are resolved and downloaded; gallery/picker render the same animated thumbnails used in messages.
+- Additional popular standard emoji use native colored vector fallback icons. Rare and complex Unicode emoji still depend on OS/toolkit font color rendering.
