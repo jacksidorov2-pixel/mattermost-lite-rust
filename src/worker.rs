@@ -26,6 +26,9 @@ pub enum Command {
     PatchChannel { channel_id: String, title: String, purpose: String, header: String, kind: String },
     SetChannelNotify { channel_id: String, desktop: String },
     LoadUserProfile(String),
+    LoadMyProfile,
+    SaveMyProfile { nickname: String, position: String },
+    SaveMyNotifications { desktop: String, email: String, push: String },
     SetMyStatus(String),
     SetCustomStatus { text: String, emoji: String, duration: String },
     ClearCustomStatus,
@@ -110,6 +113,10 @@ pub enum Event {
     ChannelEdited(Channel),
     ChannelNotifyUpdated { channel_id: String, desktop: String },
     UserProfile { user: User, status: String },
+    MyProfile(User),
+    MyNotificationsSaved(User),
+    MyProfileSaved(User),
+    MySettingsError(String),
     MyStatus(String),
     CustomStatusChanged { text: String, emoji: String },
     PinnedPosts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
@@ -261,6 +268,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             )));
                         }
                         let _ = events.send(Event::Connected { username: connected.me.label(), user_id: connected.me.id.clone(), handle: connected.me.username.clone() });
+                        let _ = events.send(Event::MyProfile(connected.me.clone()));
                         match connected.channels() {
                             Ok(channels) => { let _ = events.send(Event::Channels { channels, users: connected.user_labels() }); }
                             Err(err) => { let _ = events.send(Event::Error(format!("Каналы: {err}"))); }
@@ -748,6 +756,47 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                         Err(err) => {
                             let _ = events.send(Event::Error(format!("Уведомления канала: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::LoadMyProfile) => {
+                if let Some(api) = api.as_ref() {
+                    match api.my_profile() {
+                        Ok(user) => {
+                            let _ = events.send(Event::MyProfile(user));
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::MySettingsError(
+                                format!("Не удалось получить настройки аккаунта: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::SaveMyNotifications { desktop, email, push }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.set_my_notifications(&desktop, &email, &push) {
+                        Ok(user) => {
+                            api.me = user.clone();
+                            let _ = events.send(Event::MyNotificationsSaved(user));
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::MySettingsError(
+                                format!("Сохранение уведомлений: {err}")));
+                        }
+                    }
+                }
+            }
+            Ok(Command::SaveMyProfile { nickname, position }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.patch_my_profile(&nickname, &position) {
+                        Ok(user) => {
+                            api.me = user.clone();
+                            let _ = events.send(Event::MyProfileSaved(user));
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::MySettingsError(
+                                format!("Сохранение профиля: {err}")));
                         }
                     }
                 }
