@@ -3,7 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -71,6 +71,7 @@ pub struct LiteApp {
     bookmark_name: String, bookmark_link: String,
     bookmark_edit_id: Option<String>, bookmark_delete_confirm: Option<(String, String)>,
     mention_users: Vec<User>, mention_query: String,
+    mention_active: bool, mention_context: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
@@ -115,6 +116,7 @@ pub struct LiteApp {
     file_requests: HashSet<String>,
     missing_files: HashSet<String>,
     markdown_cache: CommonMarkCache,
+    color_emojis: ColoredEmojiCache,
     notifications_enabled: bool,
     notifications_show_previews: bool,
     notification_click_tx: std::sync::mpsc::Sender<ToastTarget>,
@@ -199,6 +201,7 @@ impl Default for LiteApp {
             bookmark_name: String::new(), bookmark_link: String::new(),
             bookmark_edit_id: None, bookmark_delete_confirm: None,
             mention_users: vec![], mention_query: String::new(),
+            mention_active: false, mention_context: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
@@ -241,6 +244,7 @@ impl Default for LiteApp {
             file_infos: HashMap::new(), file_requests: HashSet::new(),
             missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
+            color_emojis: ColoredEmojiCache::default(),
             notifications_enabled: preferences.notifications_enabled,
             notifications_show_previews: preferences.notifications_show_previews,
             notification_click_tx, notification_click_rx,
@@ -582,15 +586,31 @@ fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, 
 }
 
 fn active_mention(text: &str) -> Option<String> {
+    // A single '@' must already show channel users; don't wait for a
+    // second character. The prefix is read only from the last token.
     if text.chars().last().is_some_and(char::is_whitespace) { return None; }
     let word = text.rsplit(char::is_whitespace).next()?;
     let name = word.strip_prefix('@')?;
-    if (2..=32).contains(&name.len()) &&
-        name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
+    if name.chars().count() <= 32
+        && name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
         Some(name.to_owned())
     } else {
         None
     }
+}
+
+/// Replace only the active mention token; do not truncate other draft text.
+fn insert_mention(draft: &mut String, username: &str) -> bool {
+    if username.is_empty() || username.chars().count() > 64
+        || !username.chars().all(|c| c.is_ascii_alphanumeric()
+            || c == '.' || c == '_' || c == '-') {
+        return false;
+    }
+    if active_mention(draft).is_none() { return false; }
+    if let Some(idx) = draft.rfind('@') {
+        draft.replace_range(idx.., &format!("@{username} "));
+        true
+    } else { false }
 }
 
 fn emoji_symbol(name: &str) -> String {
@@ -1322,8 +1342,11 @@ impl LiteApp {
                         "Обсуждение отслеживается".into()
                     } else { "Отслеживание прекращено".into() };
                 }
-                Event::MentionsFound(users) => {
-                    self.mention_users = users;
+                Event::MentionsFound { term, channel_id, users } => {
+                    if self.mention_active && self.mention_query == term
+                        && self.channel_id == channel_id {
+                        self.mention_users = users;
+                    }
                 }
                 Event::JumpedThread { channel_id, root_id, target_id, roots, replies, users } => {
                     if self.channel_id != channel_id {
@@ -1757,6 +1780,7 @@ impl LiteApp {
                     self.followed_has_more = false; self.followed_loading = false;
                     self.followed_unread_only = false;
                     self.mention_users.clear(); self.mention_query.clear();
+                    self.mention_active = false; self.mention_context.clear();
                     self.avatars.clear(); self.previews.clear();
                     self.image_view_id.clear(); self.image_view_loading = false;
                     self.image_view_texture = None; self.image_view_failed = false;
