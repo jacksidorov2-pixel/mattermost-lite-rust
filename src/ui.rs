@@ -1371,6 +1371,7 @@ impl LiteApp {
                     }
                 }
                 Event::JumpedThread { channel_id, root_id, target_id, roots, replies, users } => {
+                    self.reset_history_state();
                     if self.channel_id != channel_id {
                         if !self.channel_id.is_empty() && !self.draft.trim().is_empty() {
                             self.drafts.insert(self.channel_id.clone(), self.draft.clone());
@@ -1388,6 +1389,7 @@ impl LiteApp {
                     self.search_open = false;
                 }
                 Event::Jumped { channel_id, post_id, posts, users } => {
+                    self.reset_history_state();
                     if self.channel_id != channel_id {
                         if !self.channel_id.is_empty() && !self.draft.is_empty() {
                             self.drafts.insert(self.channel_id.clone(), self.draft.clone());
@@ -1764,6 +1766,8 @@ impl LiteApp {
                     self.mfa_phase = false;
                     self.password.clear(); self.otp.clear(); self.token.clear();
                     self.channel_id.clear(); self.thread_id.clear();
+                    self.reset_history_state();
+                    self.user_settings_open = false;
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
