@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.32 status |
+| Area | Current v0.33 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -188,3 +188,11 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Preview recovery: 90-second cooldown retries, manual retry, visible attachment scheduling and server-original fallback for valid PNG/JPEG/GIF/WebP raster images up to 6 MiB.
 - New user settings dialog: Profile, Notifications, Display, Sidebar, Desktop, Security. Additional local preferences for compact rendering, avatars, image preview, system event display and 24-hour timestamps; persisted across restarts.
 - Full official settings parity remains open: server-managed advanced controls and enterprise/account-specific features have not been implemented or validated. See PARITY_V032.md.
+
+## v0.33 — personal, no-admin Mattermost account settings
+- Authenticated `/users/me` and `PUT /users/{my_id}/patch` for the user's own notification props (desktop/email/push), preserving unrelated server-managed keys in `notify_props`. Always re-fetch server state after save, report 403/unsupported endpoints without pretending success.
+- Self-service profile editing (nickname and position) only; username, email, roles, passwords and admin configuration are not touched.
+- Expanded per-channel notifications under the authenticated channel member: desktop, email, push, ignore @channel/@all/@here. Preserve other per-channel properties such as `mark_unread`; re-fetch after saving.
+- Native Windows notifications respect the server's **global** desktop preference when the channel override is `default`, in addition to the local master toggle and DND.
+- None of these changes require system-administration access or direct access to the host server: everything is from the account's regular authenticated REST session. Enterprise policy can reject a change; surface that rejection.
+- Outstanding: full official client parity (per-user advanced push timings, reactions/emoji accessibility, unimplemented desktop features), plus live-server validation.

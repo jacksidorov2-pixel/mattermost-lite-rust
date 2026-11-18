@@ -16,6 +16,10 @@ pub struct User {
     pub position: String,
     #[serde(default)]
     pub email: String,
+    /// Server-side notification preferences exposed only to the authenticated
+    /// user. Never persisted to the global local UI-preferences file.
+    #[serde(default)]
+    pub notify_props: HashMap<String, String>,
 }
 
 impl User {
@@ -484,8 +488,19 @@ mod tests {
 
     #[test]
     fn user_display_name() {
-        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into(), nickname: String::new(), position: String::new(), email: String::new() };
+        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into(), nickname: String::new(), position: String::new(), email: String::new(), notify_props: HashMap::new() };
         assert_eq!(u.label(), "Alice A");
+    }
+
+    #[test]
+    fn current_user_notification_properties_are_deserialized() {
+        let user: User = serde_json::from_str(
+            r#"{"id":"current","username":"me","notify_props":{"desktop":"mention","email":"true","push":"all","mention_keys":"private-keywords"}}"#).unwrap();
+        assert_eq!(user.notify_props.get("desktop").map(String::as_str), Some("mention"));
+        assert_eq!(user.notify_props.get("mention_keys").map(String::as_str),
+            Some("private-keywords"));
+        let older: User = serde_json::from_str(r#"{"id":"older"}"#).unwrap();
+        assert!(older.notify_props.is_empty());
     }
 
     #[test]

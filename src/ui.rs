@@ -65,7 +65,8 @@ pub struct LiteApp {
     followed_loading: bool, followed_unread_only: bool,
     settings_open: bool, settings_id: String, settings_title: String,
     settings_purpose: String, settings_header: String, settings_kind: String,
-    settings_desktop: String,
+    settings_desktop: String, settings_email: String,
+    settings_push: String, settings_ignore_mentions: String,
     bookmarks: Vec<ChannelBookmark>, bookmarks_channel: String,
     bookmarks_open: bool, bookmarks_error: String,
     bookmark_name: String, bookmark_link: String,
@@ -108,6 +109,11 @@ pub struct LiteApp {
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
     user_settings_open: bool, user_settings_tab: usize,
+    account_user: Option<crate::model::User>,
+    account_loading: bool, account_saving: bool,
+    account_error: String, account_notice: String,
+    account_desktop: String, account_email: String, account_push: String,
+    account_nickname: String, account_position: String,
     compact_messages: bool, show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -202,6 +208,9 @@ impl Default for LiteApp {
             settings_title: String::new(), settings_purpose: String::new(),
             settings_header: String::new(), settings_kind: String::new(),
             settings_desktop: "default".into(),
+            settings_email: "default".into(),
+            settings_push: "default".into(),
+            settings_ignore_mentions: "default".into(),
             bookmarks: vec![], bookmarks_channel: String::new(),
             bookmarks_open: false, bookmarks_error: String::new(),
             bookmark_name: String::new(), bookmark_link: String::new(),
@@ -246,6 +255,11 @@ impl Default for LiteApp {
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: preferences.dark,
             user_settings_open: false, user_settings_tab: 0,
+            account_user: None, account_loading: false,
+            account_saving: false, account_error: String::new(), account_notice: String::new(),
+            account_desktop: "all".into(), account_email: "true".into(),
+            account_push: "mention".into(),
+            account_nickname: String::new(), account_position: String::new(),
             compact_messages: preferences.compact_messages,
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
@@ -532,8 +546,38 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     draft.push_str(snippet);
 }
 
-fn may_notify(mode: &str, mentioned: bool, direct: bool, dnd: bool) -> bool {
+/// A channel can override the user's default desktop notification level.
+/// Local Windows toasts follow the same rule; the local master toggle and DND
+/// are applied separately, without modifying Mattermost server preferences.
+/// Minimal, user-shareable diagnostics without tokens, server URLs, user IDs,
+/// file paths, message bodies, usernames or any account details. Never logged.
+fn safe_diagnostic_report(connected: bool, channels: usize, channel_posts: usize,
+    thread_posts: usize, preview_textures: usize, preview_inflight: usize,
+    preview_failed: usize, history_loading: bool, history_browsing: bool) -> String {
+    format!(concat!(
+        "Mattermost Lite {}\n",
+        "Session active: {}\n",
+        "Channel count: {}\n",
+        "Loaded channel posts: {}\n",
+        "Loaded thread posts: {}\n",
+        "Image previews cached: {}\n",
+        "Image previews loading: {}\n",
+        "Image preview retry cooldowns: {}\n",
+        "History loading: {}\n",
+        "Reading older history: {}\n",
+        "No server address, user identity, post text, attachment paths or credentials."
+    ),
+        env!("CARGO_PKG_VERSION"), connected, channels, channel_posts,
+        thread_posts, preview_textures, preview_inflight, preview_failed,
+        history_loading, history_browsing)
+}
+
+fn may_notify(channel_mode: &str, account_mode: &str,
+    mentioned: bool, direct: bool, dnd: bool) -> bool {
     if dnd { return false; }
+    let mode = if matches!(channel_mode, "all" | "mention" | "none") {
+        channel_mode
+    } else { account_mode };
     match mode {
         "none" => false,
         "mention" => mentioned || direct,
@@ -1038,17 +1082,71 @@ impl LiteApp {
         }
     }
 
+    fn apply_account_user(&mut self, user: crate::model::User) {
+        self.account_desktop = user.notify_props.get("desktop")
+            .filter(|x| matches!(x.as_str(), "all" | "mention" | "none"))
+            .cloned().unwrap_or_else(|| "all".into());
+        self.account_email = user.notify_props.get("email")
+            .filter(|x| matches!(x.as_str(), "true" | "false"))
+            .cloned().unwrap_or_else(|| "true".into());
+        self.account_push = user.notify_props.get("push")
+            .filter(|x| matches!(x.as_str(), "all" | "mention" | "none"))
+            .cloned().unwrap_or_else(|| "mention".into());
+        self.account_nickname = user.nickname.clone();
+        self.account_position = user.position.clone();
+        self.account_user = Some(user);
+        self.account_loading = false;
+        self.account_saving = false;
+        self.account_error.clear();
+    }
+
+    fn open_user_settings(&mut self) {
+        self.user_settings_open = true;
+        self.user_settings_tab = 0;
+        self.account_loading = true;
+        self.account_error.clear();
+        self.account_notice.clear();
+        self.command(Command::LoadMyProfile);
+    }
+
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
 
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
+                Event::MyProfile(user) => {
+                    if self.connected && user.id == self.my_id {
+                        self.apply_account_user(user);
+                    }
+                }
+                Event::MyNotificationsSaved(user) => {
+                    if self.connected && user.id == self.my_id {
+                        self.apply_account_user(user);
+                        self.account_notice = "Настройки уведомлений сохранены на сервере".into();
+                    }
+                }
+                Event::MyProfileSaved(user) => {
+                    if self.connected && user.id == self.my_id {
+                        self.me = user.label();
+                        self.users.insert(user.id.clone(), user.label());
+                        self.apply_account_user(user);
+                        self.account_notice = "Профиль обновлён в Mattermost".into();
+                    }
+                }
+                Event::MySettingsError(message) => {
+                    self.account_error = message;
+                    self.account_loading = false;
+                    self.account_saving = false;
+                }
                 Event::Connected { username, user_id, handle } => {
                     self.connected = true; self.connecting = false;
                     self.mfa_phase = false;
                     self.password.clear(); self.otp.clear(); self.token.clear();
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
+                    self.account_user = None; self.account_error.clear();
+                    self.account_saving = false; self.account_loading = false;
+                    self.account_notice.clear();
                     self.draft_scope = format!("{}|{}", self.server.trim_end_matches('/').to_lowercase(), self.my_id);
                     self.draft_ready = false;
                     self.draft_restoring = true;
@@ -1076,7 +1174,10 @@ impl LiteApp {
                         ch.id == channel_id && (ch.kind == "D" || ch.kind == "G"));
                     let mention_worthy = mentioned || direct;
                     if self.notifications_enabled
-                        && may_notify(mode, mentioned, direct, self.my_status == "dnd")
+                        && may_notify(mode, self.account_user.as_ref()
+                            .and_then(|u| u.notify_props.get("desktop"))
+                            .map(String::as_str).unwrap_or("all"),
+                            mentioned, direct, self.my_status == "dnd")
                         && self.last_notification.elapsed() >= Duration::from_secs(3) {
                         self.last_notification = Instant::now();
                         self.last_alert_channel = Some(channel_id.clone());
@@ -1301,11 +1402,11 @@ impl LiteApp {
                         self.notice = "Закладки обновлены".into();
                     }
                 }
-                Event::ChannelNotifyUpdated { channel_id, desktop } => {
+                Event::ChannelNotifyUpdated { channel_id, props } => {
                     if let Some(member) = self.membership.get_mut(&channel_id) {
-                        member.notify_props.insert("desktop".into(), desktop);
+                        member.notify_props = props;
                     }
-                    self.notice = "Уведомления канала обновлены".into();
+                    self.notice = "Уведомления канала обновлены на сервере".into();
                 }
                 Event::UserProfile { user, status } => {
                     self.profile = Some((user, status));
@@ -1778,6 +1879,9 @@ impl LiteApp {
                     self.channel_id.clear(); self.thread_id.clear();
                     self.reset_history_state();
                     self.user_settings_open = false;
+                    self.account_user = None; self.account_loading = false;
+                    self.account_saving = false; self.account_error.clear();
+                    self.account_notice.clear();
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
@@ -2733,8 +2837,7 @@ impl LiteApp {
                         ui.colored_label(status_color, "●").on_hover_text(status_name);
                         ui.menu_button(format!("{display_name}"), |ui| {
                             if ui.button("Настройки пользователя…").clicked() {
-                                self.user_settings_open = true;
-                                self.user_settings_tab = 0;
+                                self.open_user_settings();
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -3976,9 +4079,14 @@ impl LiteApp {
                     self.settings_header = header.clone();
                     self.settings_purpose = purpose;
                     self.settings_kind = channel_kind;
-                    self.settings_desktop = self.membership.get(&self.settings_id)
-                        .and_then(|m| m.notify_props.get("desktop"))
+                    let props = self.membership.get(&self.settings_id)
+                        .map(|member| &member.notify_props);
+                    let value = |key: &str| props.and_then(|p| p.get(key))
                         .cloned().unwrap_or_else(|| "default".into());
+                    self.settings_desktop = value("desktop");
+                    self.settings_email = value("email");
+                    self.settings_push = value("push");
+                    self.settings_ignore_mentions = value("ignore_channel_mentions");
                     self.settings_open = true;
                 }
                 if open_members {
@@ -4391,6 +4499,20 @@ impl LiteApp {
                     }
                 });
                 ui.separator();
+                if self.account_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Считываем персональные настройки с Mattermost…");
+                    });
+                }
+                if !self.account_error.is_empty() {
+                    ui.colored_label(theme_color(self.dark, MUTED),
+                        format!("Настройки сервера: {}", self.account_error));
+                    ui.weak("Это может быть ограничение корпоративной политики или временная ошибка сети.");
+                }
+                if !self.account_notice.is_empty() {
+                    ui.label(&self.account_notice);
+                }
                 egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
                     match self.user_settings_tab {
                         0 => {
@@ -4421,7 +4543,32 @@ impl LiteApp {
                             if ui.button("Задать пользовательский статус…").clicked() {
                                 self.custom_open = true;
                             }
-                            ui.weak("Изменение пароля и корпоративной учётной записи подчинено правилам сервера.");
+                            ui.separator();
+                            ui.heading("Редактирование моего профиля");
+                            ui.weak("Изменения отправляются только от твоей учётной записи. Доступность полей зависит от политики Mattermost.");
+                            ui.add_enabled_ui(self.account_user.is_some()
+                                && !self.account_loading && !self.account_saving, |ui| {
+                                ui.label("Псевдоним");
+                                ui.add(egui::TextEdit::singleline(&mut self.account_nickname)
+                                    .desired_width(320.0));
+                                ui.label("Должность");
+                                ui.add(egui::TextEdit::singleline(&mut self.account_position)
+                                    .desired_width(320.0));
+                                let changed = self.account_user.as_ref().is_some_and(|user|
+                                    user.nickname != self.account_nickname
+                                        || user.position != self.account_position);
+                                if ui.add_enabled(changed,
+                                    egui::Button::new("Сохранить профиль на сервере")).clicked() {
+                                    self.account_saving = true;
+                                    self.account_error.clear();
+                                    self.account_notice.clear();
+                                    self.command(Command::SaveMyProfile {
+                                        nickname: self.account_nickname.clone(),
+                                        position: self.account_position.clone(),
+                                    });
+                                }
+                            });
+                            ui.weak("Имя входа, пароль, email, права и MFA здесь не изменяются.");
                         }
                         1 => {
                             ui.heading("Уведомления");
@@ -4438,7 +4585,77 @@ impl LiteApp {
                                     "Тест уведомлений Windows".into(), None, true);
                             }
                             ui.separator();
-                            ui.weak("Уведомления отдельных каналов настраиваются в меню канала. Глобальные push, мобильные и email-настройки управляются сервером Mattermost.");
+                            ui.heading("Персональные уведомления Mattermost");
+                            ui.weak("Читаются и сохраняются через API под текущим пользователем. Административный доступ не требуется; сервер может запрещать некоторые изменения.");
+                            ui.add_enabled_ui(self.account_user.is_some()
+                                && !self.account_loading && !self.account_saving, |ui| {
+                                ui.label("Настольные уведомления (общее правило)");
+                                egui::ComboBox::from_id_salt("account_global_desktop")
+                                    .selected_text(match self.account_desktop.as_str() {
+                                        "mention" => "Только упоминания и личные сообщения",
+                                        "none" => "Выключены",
+                                        _ => "Все сообщения",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.account_desktop,
+                                            "all".into(), "Все сообщения");
+                                        ui.selectable_value(&mut self.account_desktop,
+                                            "mention".into(), "Только упоминания и ЛС");
+                                        ui.selectable_value(&mut self.account_desktop,
+                                            "none".into(), "Выключены");
+                                    });
+                                ui.label("Письма на почту (если разрешены администратором)");
+                                egui::ComboBox::from_id_salt("account_global_email")
+                                    .selected_text(if self.account_email == "true" {
+                                        "Разрешены"
+                                    } else { "Выключены" })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.account_email,
+                                            "true".into(), "Разрешены");
+                                        ui.selectable_value(&mut self.account_email,
+                                            "false".into(), "Выключены");
+                                    });
+                                ui.label("Мобильные push-уведомления (если подключено приложение)");
+                                egui::ComboBox::from_id_salt("account_global_push")
+                                    .selected_text(match self.account_push.as_str() {
+                                        "all" => "Все сообщения",
+                                        "none" => "Выключены",
+                                        _ => "Только упоминания и ЛС",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.account_push,
+                                            "all".into(), "Все сообщения");
+                                        ui.selectable_value(&mut self.account_push,
+                                            "mention".into(), "Только упоминания и ЛС");
+                                        ui.selectable_value(&mut self.account_push,
+                                            "none".into(), "Выключены");
+                                    });
+                                let changed = self.account_user.as_ref().is_some_and(|user|
+                                    user.notify_props.get("desktop").map(String::as_str)
+                                        != Some(self.account_desktop.as_str())
+                                    || user.notify_props.get("email").map(String::as_str)
+                                        != Some(self.account_email.as_str())
+                                    || user.notify_props.get("push").map(String::as_str)
+                                        != Some(self.account_push.as_str()));
+                                if ui.add_enabled(changed,
+                                    egui::Button::new("Сохранить уведомления на сервере")).clicked() {
+                                    self.account_saving = true;
+                                    self.account_error.clear();
+                                    self.account_notice.clear();
+                                    self.command(Command::SaveMyNotifications {
+                                        desktop: self.account_desktop.clone(),
+                                        email: self.account_email.clone(),
+                                        push: self.account_push.clone(),
+                                    });
+                                }
+                            });
+                            if ui.button("Перечитать настройки с сервера").clicked() {
+                                self.account_loading = true;
+                                self.account_error.clear();
+                                self.account_notice.clear();
+                                self.command(Command::LoadMyProfile);
+                            }
+                            ui.weak("Уведомления отдельных каналов настраиваются в меню канала. Настройка локальных Windows-уведомлений выше действует только в Mattermost Lite.");
                         }
                         2 => {
                             ui.heading("Отображение сообщений");
@@ -4512,6 +4729,18 @@ impl LiteApp {
                             ui.label("Пароль и одноразовый код MFA не сохраняются.");
                             ui.label("Сессия и черновики защищены Windows DPAPI.");
                             ui.label("Настройки интерфейса хранятся локально без токенов и текстов переписок.");
+                            ui.separator();
+                            ui.heading("Диагностика без доступа к серверу");
+                            ui.weak("Если что-то не загружается, скопируй краткий отчёт о состоянии клиента. Он не содержит сообщений, файлов, адрес сервера или учётных данных.");
+                            if ui.button("Скопировать безопасный диагностический отчёт").clicked() {
+                                let report = safe_diagnostic_report(
+                                    self.connected, self.channels.len(), self.posts.len(),
+                                    self.thread_posts.len(), self.previews.len(),
+                                    self.preview_requests.len(), self.preview_failures.len(),
+                                    self.history_loading, self.history_browsing);
+                                ui.ctx().copy_text(report);
+                                self.account_notice = "Отчёт без персональных данных скопирован".into();
+                            }
                             ui.separator();
                             if ui.button("Отключиться от сервера и завершить сеанс").clicked() {
                                 self.command(Command::Disconnect);
@@ -5199,13 +5428,54 @@ impl LiteApp {
                             ui.selectable_value(&mut self.settings_desktop, "mention".into(), "Только упоминания");
                             ui.selectable_value(&mut self.settings_desktop, "none".into(), "Отключены");
                         });
-                    if ui.button("Применить уведомления").clicked() {
+                    ui.separator();
+                    ui.label("Почтовые уведомления канала");
+                    egui::ComboBox::from_id_salt("channel_email_notifications")
+                        .selected_text(match self.settings_email.as_str() {
+                            "true" => "Включены", "false" => "Выключены",
+                            _ => "Как в настройках аккаунта"
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_email, "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_email, "true".into(), "Включены");
+                            ui.selectable_value(&mut self.settings_email, "false".into(), "Выключены");
+                        });
+                    ui.label("Мобильные push-уведомления канала");
+                    egui::ComboBox::from_id_salt("channel_push_notifications")
+                        .selected_text(match self.settings_push.as_str() {
+                            "all" => "Все", "mention" => "Упоминания и ЛС",
+                            "none" => "Выключены",
+                            _ => "Как в настройках аккаунта"
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_push, "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_push, "all".into(), "Все");
+                            ui.selectable_value(&mut self.settings_push, "mention".into(), "Упоминания и ЛС");
+                            ui.selectable_value(&mut self.settings_push, "none".into(), "Выключены");
+                        });
+                    ui.label("Упоминания всего канала (@channel / @all / @here)");
+                    egui::ComboBox::from_id_salt("channel_ignore_mentions")
+                        .selected_text(match self.settings_ignore_mentions.as_str() {
+                            "true" => "Игнорировать упоминания канала",
+                            "false" => "Не игнорировать",
+                            _ => "Как в настройках аккаунта"
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings_ignore_mentions,
+                                "default".into(), "По умолчанию");
+                            ui.selectable_value(&mut self.settings_ignore_mentions,
+                                "true".into(), "Игнорировать");
+                            ui.selectable_value(&mut self.settings_ignore_mentions,
+                                "false".into(), "Не игнорировать");
+                        });
+                    if ui.button("Сохранить уведомления канала").clicked() {
                         self.command(Command::SetChannelNotify {
                             channel_id: self.settings_id.clone(),
                             desktop: self.settings_desktop.clone(),
+                            email: self.settings_email.clone(),
+                            push: self.settings_push.clone(),
+                            ignore_mentions: self.settings_ignore_mentions.clone(),
                         });
                     }
-                    ui.small("Дополнительные локальные уведомления Lite включаются кнопкой колокольчика.");
+                    ui.small("Изменяются только твои уведомления в этом канале. Если сервер запрещает изменение, появится ошибка.");
+                    ui.small("Локальные Windows-уведомления Lite отдельно включаются кнопкой колокольчика.");
                 });
             self.settings_open = opened;
         }
@@ -5773,13 +6043,27 @@ mod tests {
     }
 
     #[test]
-    fn notification_rules_respect_mentions_direct_channels_and_dnd() {
-        assert!(!super::may_notify("none", true, true, false));
-        assert!(!super::may_notify("mention", false, false, false));
-        assert!(super::may_notify("mention", true, false, false));
-        assert!(super::may_notify("mention", false, true, false));
-        assert!(super::may_notify("all", false, false, false));
-        assert!(!super::may_notify("all", true, true, true));
+    fn diagnostics_include_counts_without_addresses_ids_or_user_data() {
+        let report = super::safe_diagnostic_report(
+            true, 7, 22, 3, 4, 2, 1, false, true);
+        assert!(report.contains(env!("CARGO_PKG_VERSION")));
+        assert!(report.contains("Channel count: 7"));
+        assert!(report.contains("Image previews cached: 4"));
+        assert!(!report.contains("https://"));
+        assert!(!report.contains("token="));
+        assert!(report.len() < 1000);
+    }
+
+    #[test]
+    fn notification_rules_respect_account_channel_overrides_and_dnd() {
+        assert!(!super::may_notify("none", "all", true, true, false));
+        assert!(!super::may_notify("default", "none", true, true, false));
+        assert!(!super::may_notify("default", "mention", false, false, false));
+        assert!(super::may_notify("default", "mention", true, false, false));
+        assert!(super::may_notify("default", "mention", false, true, false));
+        assert!(super::may_notify("all", "none", false, false, false));
+        assert!(super::may_notify("mention", "none", false, true, false));
+        assert!(!super::may_notify("all", "all", true, true, true));
     }
 
     #[test]
