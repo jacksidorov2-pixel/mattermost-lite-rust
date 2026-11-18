@@ -58,6 +58,7 @@ pub enum Command {
     RenameSidebarCategory { team_id: String, category_id: String, title: String },
     DeleteSidebarCategory { team_id: String, category_id: String },
     MoveSidebarChannel { team_id: String, channel_id: String, category_id: String },
+    ReorderSidebarCategory { team_id: String, category_id: String, direction: i8 },
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
@@ -1164,6 +1165,25 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Err(err) => {
                             let _ = events.send(Event::SidebarChannelMoveFailed {
                                 team_id, message: format!("Перемещение канала: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::ReorderSidebarCategory { team_id, category_id, direction }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.reorder_sidebar_category(&team_id, &category_id, direction) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarCategoryActionDone {
+                                team_id: team_id.clone(), action: "Порядок категорий сохранён".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarCategoryActionFailed {
+                                team_id, message: format!("Изменение порядка категорий: {err}")
                             });
                         }
                     }

@@ -72,6 +72,37 @@ fn sidebar_move_body(current: &serde_json::Value, channel_id: &str,
     Ok(categories)
 }
 
+/// Mattermost's order endpoint requires every category ID, including built-ins.
+/// Only user-owned categories may be moved; preserve all other IDs verbatim.
+fn sidebar_reordered_ids(ordered: &OrderedSidebarCategories, id: &str,
+    offset: i8) -> Result<Vec<String>> {
+    if !matches!(offset, -1 | 1) { bail!("Неверное направление перемещения"); }
+    if ordered.categories.is_empty() || ordered.categories.len() > 256 {
+        bail!("Некорректный список категорий");
+    }
+    if !ordered.categories.iter().any(|cat| cat.id == id && cat.kind == "custom") {
+        bail!("Перемещать можно только личную категорию");
+    }
+    let ids: HashSet<&str> = ordered.categories.iter().map(|c| c.id.as_str()).collect();
+    let mut seen = HashSet::<String>::new();
+    let mut order = Vec::new();
+    for category_id in &ordered.order {
+        if ids.contains(category_id.as_str()) && seen.insert(category_id.clone()) {
+            order.push(category_id.clone());
+        }
+    }
+    for category in &ordered.categories {
+        if seen.insert(category.id.clone()) { order.push(category.id.clone()); }
+    }
+    let index = order.iter().position(|cat| cat == id)
+        .ok_or_else(|| anyhow!("Категория отсутствует в порядке разделов"))?;
+    let neighbor = if offset < 0 { index.checked_sub(1) }
+        else { index.checked_add(1).filter(|pos| *pos < order.len()) }
+        .ok_or_else(|| anyhow!("Категория уже находится на границе списка"))?;
+    order.swap(index, neighbor);
+    Ok(order)
+}
+
 fn valid_category_title(title: &str) -> Result<&str> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 64
@@ -954,6 +985,20 @@ impl Api {
         Ok(())
     }
 
+    pub fn reorder_sidebar_category(&self, team_id: &str,
+        category_id: &str, direction: i8) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(category_id)?;
+        let base = format!("/users/{}/teams/{team_id}/channels/categories", self.me.id);
+        // Read server-current categories/order immediately before writing.
+        let current: OrderedSidebarCategories = self.get(&base)?;
+        let order = sidebar_reordered_ids(&current, category_id, direction)?;
+        response_ok(self.client.put(self.url(&format!("{base}/order")))
+            .bearer_auth(&self.token).json(&order).send()
+            .context("Не удалось изменить порядок категорий")?)?;
+        Ok(())
+    }
+
     pub fn create_sidebar_category(&self, team_id: &str, title: &str) -> Result<()> {
         safe_file_id(team_id)?;
         let title = valid_category_title(title)?;
@@ -1192,6 +1237,28 @@ mod tests {
         assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
         assert!(super::scheduled_edit_body(&post, "", at).is_err());
         assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
+
+    #[test]
+    fn reorders_only_custom_sidebar_categories_and_keeps_all_ids() {
+        let category = |id: &str, kind: &str| crate::model::SidebarCategory {
+            id: id.into(), display_name: id.into(), kind: kind.into(),
+            channel_ids: vec![], collapsed: false
+        };
+        let original = crate::model::OrderedSidebarCategories {
+            categories: vec![category("favorites", "favorites"),
+                category("custom_a", "custom"), category("channels", "channels"),
+                category("custom_b", "custom")],
+            order: vec!["favorites".into(), "custom_a".into(), "channels".into()],
+        };
+        let order = super::sidebar_reordered_ids(&original, "custom_a", 1).unwrap();
+        assert_eq!(order, ["favorites", "channels", "custom_a", "custom_b"]);
+        assert_eq!(super::sidebar_reordered_ids(&original, "custom_b", -1)
+            .unwrap(), ["favorites", "custom_a", "custom_b", "channels"]);
+        assert!(super::sidebar_reordered_ids(&original, "channels", 1).is_err());
+        assert!(super::sidebar_reordered_ids(&original, "custom_a", 0).is_err());
+        assert!(super::sidebar_reordered_ids(&original, "custom_b", 1).is_err());
+        assert_eq!(original.order.len(), 3); // Inputs were not mutated.
     }
 
     #[test]

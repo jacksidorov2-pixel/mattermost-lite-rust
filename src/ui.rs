@@ -104,7 +104,7 @@ pub struct LiteApp {
     notice: String, dark: bool,
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
-    image_view_id: String, image_view_loading: bool,
+    image_view_id: String, image_view_zoom: f32, image_view_loading: bool,
     image_view_texture: Option<(String, egui::TextureHandle)>, image_view_failed: bool,
     avatar_requests: HashSet<String>,
     avatar_failures: HashMap<String, Instant>,
@@ -230,7 +230,7 @@ impl Default for LiteApp {
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
             avatars: HashMap::new(), previews: HashMap::new(),
-            image_view_id: String::new(), image_view_loading: false,
+            image_view_id: String::new(), image_view_zoom: 1.0, image_view_loading: false,
             image_view_texture: None, image_view_failed: false,
             avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
             preview_requests: HashSet::new(), preview_failures: HashSet::new(),
@@ -471,6 +471,28 @@ fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursor
         range.secondary.index += count;
     }
     true
+}
+
+/// Compose-only picker targets cannot collide with Mattermost post IDs
+/// (post IDs never contain the @ delimiter).
+fn composer_emoji_target(channel_id: &str, thread_id: &str) -> String {
+    format!("compose@{channel_id}@{thread_id}")
+}
+
+fn picker_target_thread(target: &str, current_channel: &str,
+    current_thread: &str) -> Option<bool> {
+    let rest = target.strip_prefix("compose@")?;
+    let (channel, root) = rest.split_once('@')?;
+    if channel.is_empty() || channel != current_channel ||
+        (!root.is_empty() && root != current_thread) {
+        return None;
+    }
+    Some(!root.is_empty())
+}
+
+fn emoji_for_message(name: &str) -> String {
+    emojis::get_by_shortcode(name).map(|emoji| emoji.as_str().to_owned())
+        .unwrap_or_else(|| format!(":{name}:"))
 }
 
 fn append_markdown_snippet(draft: &mut String, snippet: &str) {
@@ -2362,6 +2384,7 @@ impl LiteApp {
             Action::OpenImage(file_id) => {
                 self.image_view_id = file_id.clone();
                 self.image_view_loading = true;
+                self.image_view_zoom = 1.0;
                 self.image_view_failed = false;
                 self.image_view_texture = None;
                 self.command(Command::LoadImageViewer(file_id));
@@ -2894,9 +2917,10 @@ impl LiteApp {
                 let mut toggle_category: Option<(String, bool)> = None;
                 let mut rename_category: Option<(String, String)> = None;
                 let mut delete_category: Option<(String, String)> = None;
+                let mut reorder_category: Option<(String, i8)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
-                        for category in &self.sidebar_categories {
+                        for (category_index, category) in self.sidebar_categories.iter().enumerate() {
                             let collapsed = self.category_collapsed.get(&category.id)
                                 .copied().unwrap_or(category.collapsed);
                             let title = match category.kind.as_str() {
@@ -2916,6 +2940,17 @@ impl LiteApp {
                                 }
                                 if category.kind == "custom" {
                                     ui.menu_button("⋯", |ui| {
+                                        if ui.add_enabled(category_index > 0,
+                                            egui::Button::new("Переместить выше")).clicked() {
+                                            reorder_category = Some((category.id.clone(), -1));
+                                            ui.close_menu();
+                                        }
+                                        if ui.add_enabled(category_index + 1 < self.sidebar_categories.len(),
+                                            egui::Button::new("Переместить ниже")).clicked() {
+                                            reorder_category = Some((category.id.clone(), 1));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
                                         if ui.button("Переименовать").clicked() {
                                             rename_category = Some((category.id.clone(),
                                                 category.display_name.clone()));
@@ -3039,6 +3074,11 @@ impl LiteApp {
                     }
                 });
                 self.sections = sections;
+                if let Some((id, direction)) = reorder_category {
+                    self.command(Command::ReorderSidebarCategory {
+                        team_id: self.team_id.clone(), category_id: id, direction
+                    });
+                }
                 if let Some((id, title)) = rename_category {
                     self.category_edit_open = true;
                     self.category_edit_team = self.team_id.clone();
@@ -3339,6 +3379,16 @@ impl LiteApp {
         action
     }
 
+    fn insert_composer_emoji(&mut self, target: &str, name: &str) -> bool {
+        let Some(thread) = picker_target_thread(target, &self.channel_id, &self.thread_id)
+            else { return false };
+        let symbol = emoji_for_message(name);
+        let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+        append_markdown_snippet(draft, &symbol);
+        self.persist_drafts(true);
+        true
+    }
+
     fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
         let pending = if thread { self.sending_thread } else { self.sending };
         let context = self.attachment_key(thread);
@@ -3361,6 +3411,7 @@ impl LiteApp {
         let mut send = false;
         let mut schedule = false;
         let mut attach = false;
+        let mut open_emoji = false;
         let mut active = false;
         let mut edited = false;
         let mut insert: Option<&'static str> = None;
@@ -3404,6 +3455,10 @@ impl LiteApp {
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
+                        .on_hover_text("Вставить эмодзи в сообщение").clicked() {
+                        open_emoji = true;
+                    }
                     if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty(),
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
                         schedule = true;
@@ -3539,6 +3594,12 @@ impl LiteApp {
             send = true;
         }
         if schedule { self.open_schedule_composer(thread); }
+        if open_emoji && !self.channel_id.is_empty() {
+            let root = if thread { self.thread_id.as_str() } else { "" };
+            self.act(Action::EmojiPicker(
+                composer_emoji_target(&self.channel_id, root)
+            ));
+        }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
             if let Some(paths) = rfd::FileDialog::new().pick_files() {
@@ -3996,6 +4057,24 @@ impl LiteApp {
                 .id(egui::Id::new("image_viewer"))
                 .open(&mut open).resizable(true).default_width(860.0)
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Масштаб от размера окна:");
+                        if ui.small_button("−").on_hover_text("Уменьшить").clicked() {
+                            self.image_view_zoom = (self.image_view_zoom / 1.25).max(0.5);
+                        }
+                        ui.add(egui::Slider::new(&mut self.image_view_zoom, 0.5..=4.0)
+                            .step_by(0.25).show_value(false));
+                        ui.label(format!("{}%", (self.image_view_zoom * 100.0).round() as i32));
+                        if ui.small_button("100%").on_hover_text("Вписать изображение по ширине").clicked() {
+                            self.image_view_zoom = 1.0;
+                        }
+                        if ui.small_button("+").on_hover_text("Увеличить").clicked() {
+                            self.image_view_zoom = (self.image_view_zoom * 1.25).min(4.0);
+                        }
+                        if ui.small_button("Скачать").clicked() {
+                            self.command(Command::FileName(self.image_view_id.clone()));
+                        }
+                    });
                     if self.image_view_loading {
                         ui.horizontal(|ui| { ui.spinner(); ui.label("Загружаем оригинал…"); });
                     }
@@ -4008,7 +4087,7 @@ impl LiteApp {
                             let size = texture.size_vec2();
                             let scale = (ui.available_width().max(180.0).min(1050.0)
                                 / size.x.max(1.0)).min(1.0);
-                            ui.image((texture.id(), size * scale));
+                            ui.image((texture.id(), size * scale * self.image_view_zoom));
                         });
                     }
                     if self.image_view_failed {
@@ -4442,7 +4521,13 @@ impl LiteApp {
                         self.queue_emoji_asset(id);
                     }
                     if let Some(name) = selected {
-                        self.command(Command::React { post_id: post_id.clone(), emoji: name });
+                        if post_id.starts_with("compose@") {
+                            if !self.insert_composer_emoji(&post_id, &name) {
+                                self.notice = "Переписка изменилась: выбери эмодзи заново".into();
+                            }
+                        } else {
+                            self.command(Command::React { post_id: post_id.clone(), emoji: name });
+                        }
                         self.emoji_picker_post = None;
                     }
                 });
@@ -5165,6 +5250,19 @@ mod tests {
         assert_eq!(super::toast_excerpt("   "),
             "Новое сообщение (без текста или с вложением)");
         assert!(super::toast_excerpt(&"а".repeat(300)).chars().count() <= 180);
+    }
+
+    #[test]
+    fn emoji_picker_inserts_into_correct_draft_scope() {
+        let channel = super::composer_emoji_target("channel", "");
+        assert_eq!(super::picker_target_thread(&channel, "channel", ""), Some(false));
+        let reply = super::composer_emoji_target("channel", "root");
+        assert_eq!(super::picker_target_thread(&reply, "channel", "root"), Some(true));
+        assert_eq!(super::picker_target_thread(&reply, "channel", "other"), None);
+        assert_eq!(super::picker_target_thread(&channel, "other", ""), None);
+        assert_eq!(super::picker_target_thread("post123", "channel", ""), None);
+        assert_eq!(super::emoji_for_message("rocket"), "🚀");
+        assert_eq!(super::emoji_for_message("corp_custom"), ":corp_custom:");
     }
 
     #[test]
