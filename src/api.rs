@@ -1365,6 +1365,7 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::{normalize_base, emoji_name};
+    use std::collections::HashMap;
 
     #[test]
     fn per_channel_notifications_preserve_unknown_fields_and_reject_invalid() {
