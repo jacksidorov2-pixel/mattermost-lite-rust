@@ -1321,21 +1321,26 @@ impl LiteApp {
 
     fn refresh_dm_identities(&mut self, force: bool) {
         if !self.connected { return; }
-        if !force && self.last_presence_refresh.elapsed() < Duration::from_secs(75) {
-            return;
+        let refresh_status = force || self.last_presence_refresh.elapsed() >= Duration::from_secs(75);
+        let mut ids = Vec::new();
+        if let Some(ch) = self.channels.iter().find(|c| c.id == self.channel_id) {
+            if let Some(peer) = direct_peer_id(ch, &self.my_id) {
+                ids.push(peer.to_owned());
+            }
         }
-        self.last_presence_refresh = Instant::now();
-        let mut ids = direct_peer_ids(&self.channels, &self.my_id, 30);
-        for post in self.posts.iter().rev().take(14)
-            .chain(self.thread_posts.iter().rev().take(6)) {
+        for post in self.posts.iter().rev().take(18)
+            .chain(self.thread_posts.iter().rev().take(8)) {
             if !post.user_id.is_empty() { ids.push(post.user_id.clone()); }
         }
-        ids.sort(); ids.dedup(); ids.truncate(48);
-        for id in &ids {
-            self.request_avatar(id);
-        }
-        if !ids.is_empty() {
-            self.command(Command::LoadStatuses(ids));
+        ids.extend(direct_peer_ids(&self.channels, &self.my_id, 200));
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        // Image work can continue while the presence status refresh is throttled.
+        for id in ids.iter().take(200) { self.request_avatar(id); }
+        if refresh_status {
+            self.last_presence_refresh = Instant::now();
+            ids.truncate(48);
+            if !ids.is_empty() { self.command(Command::LoadStatuses(ids)); }
         }
     }
 
