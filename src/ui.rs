@@ -5087,8 +5087,8 @@ mod tests {
 
     #[test]
     fn toast_excerpt_truncates_multiline_and_protects_empty_message() {
-        assert_eq!(super::toast_excerpt("Привет!\\n\tВажный вопрос"),
-            "Привет!\\n Важный вопрос");
+        assert_eq!(super::toast_excerpt("Привет!\n\tВажный вопрос"),
+            "Привет! Важный вопрос");
         assert_eq!(super::toast_excerpt("   "),
             "Новое сообщение (без текста или с вложением)");
         assert!(super::toast_excerpt(&"а".repeat(300)).chars().count() <= 180);
@@ -5184,14 +5184,13 @@ mod tests {
     #[test]
     fn category_assigned_dms_ignore_recency_limit() {
         let old = 1_796_000_000_000 - 100 * 86_400_000;
-        let channels = vec![
-            Channel { id: "assigned".into(), kind: "D".into(), last_post_at: old,
-                ..Channel::default() },
-            Channel { id: "grouped".into(), kind: "G".into(), last_post_at: old,
-                ..Channel::default() },
-            Channel { id: "other".into(), kind: "D".into(), last_post_at: old,
-                ..Channel::default() }
-        ];
+        let make = |id: &str, kind: &str| Channel {
+            id: id.into(), name: String::new(), display_name: String::new(),
+            team_id: String::new(), total_msg_count: 0, last_post_at: old,
+            header: String::new(), purpose: String::new(), kind: kind.into()
+        };
+        let channels = vec![make("assigned", "D"), make("grouped", "G"),
+            make("other", "D")];
         let grouped = ["assigned".to_string(), "grouped".to_string()]
             .into_iter().collect();
         let ids = super::visible_dm_ids(&channels, &Default::default(),
