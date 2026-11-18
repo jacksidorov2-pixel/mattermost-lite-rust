@@ -542,8 +542,15 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
     draft.push_str(snippet);
 }
 
-fn may_notify(mode: &str, mentioned: bool, direct: bool, dnd: bool) -> bool {
+/// A channel can override the user's default desktop notification level.
+/// Local Windows toasts follow the same rule; the local master toggle and DND
+/// are applied separately, without modifying Mattermost server preferences.
+fn may_notify(channel_mode: &str, account_mode: &str,
+    mentioned: bool, direct: bool, dnd: bool) -> bool {
     if dnd { return false; }
+    let mode = if matches!(channel_mode, "all" | "mention" | "none") {
+        channel_mode
+    } else { account_mode };
     match mode {
         "none" => false,
         "mention" => mentioned || direct,
@@ -1140,7 +1147,10 @@ impl LiteApp {
                         ch.id == channel_id && (ch.kind == "D" || ch.kind == "G"));
                     let mention_worthy = mentioned || direct;
                     if self.notifications_enabled
-                        && may_notify(mode, mentioned, direct, self.my_status == "dnd")
+                        && may_notify(mode, self.account_user.as_ref()
+                            .and_then(|u| u.notify_props.get("desktop"))
+                            .map(String::as_str).unwrap_or("all"),
+                            mentioned, direct, self.my_status == "dnd")
                         && self.last_notification.elapsed() >= Duration::from_secs(3) {
                         self.last_notification = Instant::now();
                         self.last_alert_channel = Some(channel_id.clone());
@@ -5948,13 +5958,15 @@ mod tests {
     }
 
     #[test]
-    fn notification_rules_respect_mentions_direct_channels_and_dnd() {
-        assert!(!super::may_notify("none", true, true, false));
-        assert!(!super::may_notify("mention", false, false, false));
-        assert!(super::may_notify("mention", true, false, false));
-        assert!(super::may_notify("mention", false, true, false));
-        assert!(super::may_notify("all", false, false, false));
-        assert!(!super::may_notify("all", true, true, true));
+    fn notification_rules_respect_account_channel_overrides_and_dnd() {
+        assert!(!super::may_notify("none", "all", true, true, false));
+        assert!(!super::may_notify("default", "none", true, true, false));
+        assert!(!super::may_notify("default", "mention", false, false, false));
+        assert!(super::may_notify("default", "mention", true, false, false));
+        assert!(super::may_notify("default", "mention", false, true, false));
+        assert!(super::may_notify("all", "none", false, false, false));
+        assert!(super::may_notify("mention", "none", false, true, false));
+        assert!(!super::may_notify("all", "all", true, true, true));
     }
 
     #[test]
