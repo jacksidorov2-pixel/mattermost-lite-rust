@@ -4649,9 +4649,9 @@ mod tests {
         let channels = vec![make("recent", now - 1000),
             make("old", now - 70 * 86_400_000)];
         let unread = ["old".to_string()].into_iter().collect();
-        let filtered = super::visible_dm_ids(&channels, &HashSet::new(), &unread, "", 20, now);
+        let filtered = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &unread, "", 20, now);
         assert_eq!(filtered.len(), 2);
-        let hidden = super::visible_dm_ids(&channels, &HashSet::new(), &HashSet::new(), "", 20, now);
+        let hidden = super::visible_dm_ids(&channels, &std::collections::HashSet::new(), &std::collections::HashSet::new(), "", 20, now);
         assert_eq!(hidden.len(), 1);
         assert!(hidden.contains("recent"));
     }

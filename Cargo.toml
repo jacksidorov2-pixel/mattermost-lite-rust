@@ -23,7 +23,7 @@ unicode-segmentation = "1.12"
 [target.'cfg(windows)'.dependencies]
 windows-dpapi = "=0.2.0"
 tray-icon = { version = "=0.21.3", default-features = false }
-windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
 [profile.release]
 opt-level = 3
