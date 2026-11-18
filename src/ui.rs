@@ -2699,13 +2699,11 @@ impl LiteApp {
                 self.sections = sections;
                 if let Some((id, state)) = toggle_category {
                     self.category_collapsed.insert(id.clone(), state);
-                    if self.sidebar_team == self.team_id {
-                        if let Some(category) = self.sidebar_categories.iter()
-                            .find(|category| category.id == id).cloned() {
-                            self.command(Command::SetSidebarCategoryCollapsed {
-                                team_id: self.team_id.clone(), category, collapsed: state
-                            });
-                        }
+                    if self.sidebar_team == self.team_id
+                        && self.sidebar_categories.iter().any(|category| category.id == id) {
+                        self.command(Command::SetSidebarCategoryCollapsed {
+                            team_id: self.team_id.clone(), category_id: id, collapsed: state
+                        });
                     }
                 }
                 if let Some(id) = open_channel { self.open_channel(id); }
