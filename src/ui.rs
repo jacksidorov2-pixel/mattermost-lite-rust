@@ -554,17 +554,19 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
 fn safe_diagnostic_report(connected: bool, channels: usize, channel_posts: usize,
     thread_posts: usize, preview_textures: usize, preview_inflight: usize,
     preview_failed: usize, history_loading: bool, history_browsing: bool) -> String {
-    format!("Mattermost Lite {}\\n\\
-Session active: {}\\n\\
-Channel count: {}\\n\\
-Loaded channel posts: {}\\n\\
-Loaded thread posts: {}\\n\\
-Image previews cached: {}\\n\\
-Image previews loading: {}\\n\\
-Image preview retry cooldowns: {}\\n\\
-History loading: {}\\n\\
-Reading older history: {}\\n\\
-No server address, user identity, post text, attachment paths or credentials.",
+    format!(concat!(
+        "Mattermost Lite {}\n",
+        "Session active: {}\n",
+        "Channel count: {}\n",
+        "Loaded channel posts: {}\n",
+        "Loaded thread posts: {}\n",
+        "Image previews cached: {}\n",
+        "Image previews loading: {}\n",
+        "Image preview retry cooldowns: {}\n",
+        "History loading: {}\n",
+        "Reading older history: {}\n",
+        "No server address, user identity, post text, attachment paths or credentials."
+    ),
         env!("CARGO_PKG_VERSION"), connected, channels, channel_posts,
         thread_posts, preview_textures, preview_inflight, preview_failed,
         history_loading, history_browsing)
