@@ -2,11 +2,11 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.25 status |
+| Area | Current v0.26 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
-| Sidebar: channels, DMs, favorites, unread filter | Implemented; server category order fetched per team, expand/collapse synced through official category PUT; session-local fallback if server update is unsupported |
+| Sidebar: channels, DMs, favorites, unread filter | Implemented; server categories can be created, renamed and deleted when custom, with confirmation; collapsed state synced, server order retained, older-server fallback |
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
@@ -132,3 +132,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Preview textures are limited to 12 small images (160×112 max); removed/sent files evict associated decoded textures.
 - The composer shows a spinner while attachments are being uploaded. File upload percentage/cancel controls are still pending.
 - Local file paths remain session-only; no disk thumbnail cache or local file contents are transmitted before clicking Send.
+
+## v0.26 — custom sidebar categories
+- Create new user-specific category via Mattermost official POST endpoint.
+- Rename custom category using freshly fetched server state, preserving its current channel membership/order.
+- Delete only custom categories, with confirmation. Never delete system or managed categories.
+- On server error keep modal and show a readable error; refresh categories after successful changes.
+- Channel assignment and ordering UI are pending; actual server privileges govern operations.

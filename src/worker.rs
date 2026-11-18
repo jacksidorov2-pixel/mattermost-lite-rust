@@ -54,6 +54,9 @@ pub enum Command {
     RefreshChannels,
     LoadSidebarCategories(String),
     SetSidebarCategoryCollapsed { team_id: String, category_id: String, collapsed: bool },
+    CreateSidebarCategory { team_id: String, title: String },
+    RenameSidebarCategory { team_id: String, category_id: String, title: String },
+    DeleteSidebarCategory { team_id: String, category_id: String },
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
@@ -77,6 +80,8 @@ pub enum Event {
     SidebarCategories { team_id: String, categories: Vec<SidebarCategory> },
     SidebarCategoryCollapseSaved { team_id: String, category_id: String, collapsed: bool },
     SidebarCategoryCollapseFailed { team_id: String, category_id: String, message: String },
+    SidebarCategoryActionDone { team_id: String, action: String },
+    SidebarCategoryActionFailed { team_id: String, message: String },
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
@@ -1057,6 +1062,63 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             let _ = events.send(Event::SidebarCategoryCollapseFailed {
                                 team_id, category_id,
                                 message: format!("Состояние раздела не сохранено на сервере: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::CreateSidebarCategory { team_id, title }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.create_sidebar_category(&team_id, &title) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarCategoryActionDone {
+                                team_id: team_id.clone(), action: "Категория создана".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarCategoryActionFailed {
+                                team_id, message: format!("Создание категории: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::RenameSidebarCategory { team_id, category_id, title }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.rename_sidebar_category(&team_id, &category_id, &title) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarCategoryActionDone {
+                                team_id: team_id.clone(), action: "Категория переименована".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarCategoryActionFailed {
+                                team_id, message: format!("Переименование категории: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::DeleteSidebarCategory { team_id, category_id }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.delete_sidebar_category(&team_id, &category_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarCategoryActionDone {
+                                team_id: team_id.clone(), action: "Категория удалена".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarCategoryActionFailed {
+                                team_id, message: format!("Удаление категории: {err}")
                             });
                         }
                     }
