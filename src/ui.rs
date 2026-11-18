@@ -108,6 +108,11 @@ pub struct LiteApp {
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
     user_settings_open: bool, user_settings_tab: usize,
+    account_user: Option<crate::model::User>,
+    account_loading: bool, account_saving: bool,
+    account_error: String, account_notice: String,
+    account_desktop: String, account_email: String, account_push: String,
+    account_nickname: String, account_position: String,
     compact_messages: bool, show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -246,6 +251,11 @@ impl Default for LiteApp {
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: preferences.dark,
             user_settings_open: false, user_settings_tab: 0,
+            account_user: None, account_loading: false,
+            account_saving: false, account_error: String::new(), account_notice: String::new(),
+            account_desktop: "all".into(), account_email: "true".into(),
+            account_push: "mention".into(),
+            account_nickname: String::new(), account_position: String::new(),
             compact_messages: preferences.compact_messages,
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
@@ -1038,17 +1048,71 @@ impl LiteApp {
         }
     }
 
+    fn apply_account_user(&mut self, user: crate::model::User) {
+        self.account_desktop = user.notify_props.get("desktop")
+            .filter(|x| matches!(x.as_str(), "all" | "mention" | "none"))
+            .cloned().unwrap_or_else(|| "all".into());
+        self.account_email = user.notify_props.get("email")
+            .filter(|x| matches!(x.as_str(), "true" | "false"))
+            .cloned().unwrap_or_else(|| "true".into());
+        self.account_push = user.notify_props.get("push")
+            .filter(|x| matches!(x.as_str(), "all" | "mention" | "none"))
+            .cloned().unwrap_or_else(|| "mention".into());
+        self.account_nickname = user.nickname.clone();
+        self.account_position = user.position.clone();
+        self.account_user = Some(user);
+        self.account_loading = false;
+        self.account_saving = false;
+        self.account_error.clear();
+    }
+
+    fn open_user_settings(&mut self) {
+        self.user_settings_open = true;
+        self.user_settings_tab = 0;
+        self.account_loading = true;
+        self.account_error.clear();
+        self.account_notice.clear();
+        self.command(Command::LoadMyProfile);
+    }
+
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
 
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
+                Event::MyProfile(user) => {
+                    if self.connected && user.id == self.my_id {
+                        self.apply_account_user(user);
+                    }
+                }
+                Event::MyNotificationsSaved(user) => {
+                    if self.connected && user.id == self.my_id {
+                        self.apply_account_user(user);
+                        self.account_notice = "Настройки уведомлений сохранены на сервере".into();
+                    }
+                }
+                Event::MyProfileSaved(user) => {
+                    if self.connected && user.id == self.my_id {
+                        self.me = user.label();
+                        self.users.insert(user.id.clone(), user.label());
+                        self.apply_account_user(user);
+                        self.account_notice = "Профиль обновлён в Mattermost".into();
+                    }
+                }
+                Event::MySettingsError(message) => {
+                    self.account_error = message;
+                    self.account_loading = false;
+                    self.account_saving = false;
+                }
                 Event::Connected { username, user_id, handle } => {
                     self.connected = true; self.connecting = false;
                     self.mfa_phase = false;
                     self.password.clear(); self.otp.clear(); self.token.clear();
                     self.me = username; self.my_id = user_id;
                     self.my_handle = handle; self.notice.clear();
+                    self.account_user = None; self.account_error.clear();
+                    self.account_saving = false; self.account_loading = false;
+                    self.account_notice.clear();
                     self.draft_scope = format!("{}|{}", self.server.trim_end_matches('/').to_lowercase(), self.my_id);
                     self.draft_ready = false;
                     self.draft_restoring = true;
@@ -1778,6 +1842,9 @@ impl LiteApp {
                     self.channel_id.clear(); self.thread_id.clear();
                     self.reset_history_state();
                     self.user_settings_open = false;
+                    self.account_user = None; self.account_loading = false;
+                    self.account_saving = false; self.account_error.clear();
+                    self.account_notice.clear();
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
@@ -2733,8 +2800,7 @@ impl LiteApp {
                         ui.colored_label(status_color, "●").on_hover_text(status_name);
                         ui.menu_button(format!("{display_name}"), |ui| {
                             if ui.button("Настройки пользователя…").clicked() {
-                                self.user_settings_open = true;
-                                self.user_settings_tab = 0;
+                                self.open_user_settings();
                                 ui.close_menu();
                             }
                             ui.separator();
