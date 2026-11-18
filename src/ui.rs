@@ -3493,7 +3493,7 @@ impl LiteApp {
                         }
                     }
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (label, tooltip, snippet) in [
                         ("B", "Вставить жирный Markdown", "**жирный текст**"),
                         ("I", "Вставить курсив", "*курсив*"),
@@ -3516,10 +3516,19 @@ impl LiteApp {
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
                         schedule = true;
                     }
+                });
+                // Keep the primary action outside the wrapping formatting row.
+                // A narrow split-pane never pushes Send beyond the right edge.
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
-                            egui::Button::new("Отправить").fill(theme_color(self.dark, ACTIVE)))
-                            .on_hover_text("Отправить").clicked() { send = true; }
+                        let available = ui.available_width().max(78.0);
+                        if ui.add_sized([available.min(112.0), 29.0],
+                            egui::Button::new("Отправить")
+                                .fill(theme_color(self.dark, ACTIVE)))
+                            .on_hover_text("Отправить сообщение (Ctrl+Enter)")
+                            .clicked() && !pending && (!draft.trim().is_empty() || has_files) {
+                            send = true;
+                        }
                     });
                 });
             });
@@ -3592,38 +3601,51 @@ impl LiteApp {
             ui.colored_label(Color32::YELLOW,
                 "Черновик длиннее 32 КиБ: текст останется в редакторе, но не сохранится между запусками");
         }
-        if active {
+        let mention_context = self.attachment_key(thread);
+        if active && !pending {
             let text = if thread { &self.thread_draft } else { &self.draft };
-            let current = active_mention(text).unwrap_or_default();
-            if current != self.mention_query {
-                self.mention_query = current.clone();
-                self.mention_users.clear();
-                if !current.is_empty() {
-                    self.command(Command::SearchMentions(current));
+            if let Some(prefix) = active_mention(text) {
+                if !self.mention_active || self.mention_query != prefix
+                    || self.mention_context != mention_context {
+                    self.mention_active = true;
+                    self.mention_query = prefix.clone();
+                    self.mention_context = mention_context.clone();
+                    self.mention_users.clear();
+                    self.command(Command::SearchMentions {
+                        term: prefix, channel_id: self.channel_id.clone()
+                    });
                 }
+            } else {
+                self.mention_active = false;
+                self.mention_query.clear();
+                self.mention_users.clear();
             }
-            let fragment = self.mention_query.to_lowercase();
-            if !fragment.is_empty() {
-                let mut selected: Option<String> = None;
-                ui.horizontal_wrapped(|ui| {
-                    for user in self.mention_users.iter().take(8) {
-                        if user.username.to_lowercase().contains(&fragment) {
-                            if ui.small_button(format!("@{}", user.username)).clicked() {
-                                selected = Some(user.username.clone());
-                            }
-                        }
+        }
+        // Editor focus moves to the suggestion button before the click is
+        // handled. Keep the list visible long enough to accept that click.
+        if self.mention_active && self.mention_context == mention_context && !pending {
+            let prefix = self.mention_query.to_lowercase();
+            let mut chosen: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Упомянуть:");
+                for user in self.mention_users.iter().filter(|u| {
+                    prefix.is_empty() || u.username.to_lowercase().contains(&prefix)
+                        || u.label().to_lowercase().contains(&prefix)
+                }).take(8) {
+                    if ui.small_button(format!("@{}", user.username))
+                        .on_hover_text(user.label()).clicked() {
+                        chosen = Some(user.username.clone());
                     }
-                });
-                if let Some(username) = selected {
-                    let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-                    if let Some(index) = draft.rfind('@') {
-                        draft.truncate(index);
-                        draft.push('@');
-                        draft.push_str(&username);
-                        draft.push(' ');
-                    }
+                }
+            });
+            if let Some(username) = chosen {
+                let text = if thread { &mut self.thread_draft } else { &mut self.draft };
+                if insert_mention(text, &username) {
+                    self.mention_active = false;
+                    self.mention_context.clear();
                     self.mention_query.clear();
                     self.mention_users.clear();
+                    self.persist_drafts(true);
                 }
             }
         }
