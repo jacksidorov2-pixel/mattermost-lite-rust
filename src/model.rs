@@ -489,8 +489,8 @@ mod tests {
 
     #[test]
     fn post_order_is_chronological() {
-        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
-        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
+        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), kind: String::new(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
+        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), kind: String::new(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
         let page = PostsPage { order: vec!["2".into(), "1".into()], posts: HashMap::from([("1".into(), p1), ("2".into(), p2)]) };
         assert_eq!(page.chronological()[0].id, "1");
     }
