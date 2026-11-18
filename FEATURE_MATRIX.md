@@ -2,11 +2,11 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.26 status |
+| Area | Current v0.27 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
-| Sidebar: channels, DMs, favorites, unread filter | Implemented; server categories can be created, renamed and deleted when custom, with confirmation; collapsed state synced, server order retained, older-server fallback |
+| Sidebar: channels, DMs, favorites, unread filter | Server custom categories support create/rename/delete and channel moves via right-click menu; preserve category ordering, metadata, collapse and unrelated channel assignments |
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
@@ -139,3 +139,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Delete only custom categories, with confirmation. Never delete system or managed categories.
 - On server error keep modal and show a readable error; refresh categories after successful changes.
 - Channel assignment and ordering UI are pending; actual server privileges govern operations.
+
+## v0.27 — move a channel into a personal category
+- Right-click any public/private channel in a server-provided sidebar category and select a new destination among personal categories or default Channels.
+- Fetch the latest ordered categories and send an atomic bulk category PUT, preserving unknown server properties and current category order.
+- Reject attempts to move channels out of managed or unsupported categories, or to unknown destinations.
+- Tests cover channel movement, unknown property preservation, order, missing categories and managed-source protection.
+- Still pending: drag-and-drop rearrangement, custom category sort control and DM rearrangement.

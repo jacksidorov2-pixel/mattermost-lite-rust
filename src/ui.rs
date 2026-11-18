@@ -1255,6 +1255,16 @@ impl LiteApp {
                         self.notice = message;
                     }
                 }
+                Event::SidebarChannelMoved { team_id } => {
+                    if team_id == self.team_id {
+                        self.notice = "Канал перемещён в категорию".into();
+                    }
+                }
+                Event::SidebarChannelMoveFailed { team_id, message } => {
+                    if team_id == self.team_id {
+                        self.notice = message;
+                    }
+                }
                 Event::Teams(teams) => {
                     if self.team_id.is_empty() {
                         self.team_id = teams.first().map(|t| t.id.clone()).unwrap_or_default();
@@ -2668,6 +2678,14 @@ impl LiteApp {
                     self.category_title_input.clear();
                     self.category_edit_busy = false;
                 }
+                let move_targets: Vec<(String, String)> = if self.sidebar_team == self.team_id {
+                    self.sidebar_categories.iter().filter_map(|cat| match cat.kind.as_str() {
+                        "custom" => Some((cat.id.clone(), cat.display_name.clone())),
+                        "channels" => Some((cat.id.clone(), "Каналы".into())),
+                        _ => None,
+                    }).collect()
+                } else { Vec::new() };
+                let mut move_action: Option<(String, String)> = None;
                 let mut open_channel = None;
                 let mut sections = self.sections;
                 let mut toggle_category: Option<(String, bool)> = None;
@@ -2737,8 +2755,21 @@ impl LiteApp {
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
                                         .fill(if selected { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, NAV) }).frame(selected);
                                     let width = (ui.available_width() - 23.0).max(64.0);
-                                    if ui.add_sized([width, 23.0], btn).clicked() {
+                                    let response = ui.add_sized([width, 23.0], btn);
+                                    if response.clicked() {
                                         open_channel = Some(ch.id.clone());
+                                    }
+                                    if matches!(ch.kind.as_str(), "O" | "P") {
+                                        response.context_menu(|ui| {
+                                            ui.strong("Переместить в категорию");
+                                            for (target_id, target_name) in &move_targets {
+                                                if target_id == &category.id { continue; }
+                                                if ui.button(target_name).clicked() {
+                                                    move_action = Some((ch.id.clone(), target_id.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
                                     }
                                     if mention > 0 {
                                         ui.label(RichText::new(mention.to_string())
@@ -2825,6 +2856,11 @@ impl LiteApp {
                             team_id: self.team_id.clone(), category_id: id, collapsed: state
                         });
                     }
+                }
+                if let Some((channel_id, category_id)) = move_action {
+                    self.command(Command::MoveSidebarChannel {
+                        team_id: self.team_id.clone(), channel_id, category_id
+                    });
                 }
                 if let Some(id) = open_channel { self.open_channel(id); }
                 ui.separator();
