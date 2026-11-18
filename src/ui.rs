@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}, path::PathBuf};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -75,6 +75,7 @@ pub struct LiteApp {
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     thread_drafts: HashMap<String, String>,
+    pending_attachments: HashMap<String, Vec<PathBuf>>,
     draft_store: DraftStore,
     draft_scope: String, draft_restoring: bool, draft_ready: bool,
     last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
@@ -179,7 +180,8 @@ impl Default for LiteApp {
             search_has_files: false, active_search_query: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
-            thread_drafts: HashMap::new(), draft_store: DraftStore::start(),
+            thread_drafts: HashMap::new(), pending_attachments: HashMap::new(),
+            draft_store: DraftStore::start(),
             draft_scope: String::new(), draft_restoring: false, draft_ready: false,
             last_draft_scan: Instant::now() - Duration::from_secs(5),
             last_draft_snapshot: HashMap::new(), draft_browser_open: false,
@@ -264,6 +266,20 @@ fn next_unread_id(order: &[String], current: &str,
         }
     }
     None
+}
+
+/// Paths are per-context and contain no file data or credentials.
+fn attachment_context(channel_id: &str, root_id: Option<&str>) -> String {
+    match root_id.filter(|root| !root.is_empty()) {
+        Some(root) => format!("t:{channel_id}:{root}"),
+        None => format!("c:{channel_id}"),
+    }
+}
+
+fn attachment_display_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 { format!("{:.1} МБ", bytes as f64 / 1_048_576.0) }
+    else if bytes >= 1_024 { format!("{:.1} КБ", bytes as f64 / 1_024.0) }
+    else { format!("{bytes} Б") }
 }
 
 fn remember_channel(history: &mut Vec<String>, channel: &str) {
@@ -1263,17 +1279,38 @@ impl LiteApp {
                     else { self.scheduled_loading = false; }
                     self.schedule_error = message.chars().take(300).collect();
                 }
-                Event::Sent { in_thread } => {
-                    if in_thread {
-                        self.thread_drafts.remove(&self.thread_draft_key());
-                        self.thread_draft.clear();
-                        self.sending_thread = false;
+                Event::Sent { channel_id, root_id, message, paths } => {
+                    let is_thread = root_id.as_deref().is_some_and(|root| !root.is_empty());
+                    let key = attachment_context(&channel_id, root_id.as_deref());
+                    // Never wipe a draft switched or modified during the async upload.
+                    let unchanged_paths = self.pending_attachments.get(&key)
+                        .map_or(paths.is_empty(), |pending| pending == &paths);
+                    if unchanged_paths {
+                        self.pending_attachments.remove(&key);
+                        if is_thread {
+                            let root = root_id.as_deref().unwrap_or_default();
+                            let draft_key = format!("{channel_id}:{root}");
+                            if self.channel_id == channel_id && self.thread_id == root
+                                && self.thread_draft.trim() == message {
+                                self.thread_draft.clear();
+                            }
+                            if self.thread_drafts.get(&draft_key)
+                                .is_some_and(|text| text.trim() == message) {
+                                self.thread_drafts.remove(&draft_key);
+                            }
+                        } else {
+                            if self.channel_id == channel_id && self.draft.trim() == message {
+                                self.draft.clear();
+                            }
+                            if self.drafts.get(&channel_id)
+                                .is_some_and(|text| text.trim() == message) {
+                                self.drafts.remove(&channel_id);
+                            }
+                        }
                     }
-                    else {
-                        self.draft.clear();
-                        self.drafts.remove(&self.channel_id);
-                        self.sending = false;
-                    }
+                    if is_thread { self.sending_thread = false; }
+                    else { self.sending = false; }
+                    self.persist_drafts(true);
                     self.notice.clear();
                 }
                 Event::OperationDone(message) => {
@@ -1296,7 +1333,8 @@ impl LiteApp {
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
-                    self.thread_drafts.clear(); self.draft_scope.clear();
+                    self.thread_drafts.clear(); self.pending_attachments.clear();
+                    self.draft_scope.clear();
                     self.draft_restoring = false; self.draft_ready = false;
                     self.draft_browser_open = false; self.last_draft_snapshot.clear();
                     self.schedule_compose_open = false; self.schedule_list_open = false;
@@ -1810,13 +1848,47 @@ impl LiteApp {
         self.command(Command::LoadScheduledPosts(team));
     }
 
+    fn attachment_key(&self, thread: bool) -> String {
+        attachment_context(&self.channel_id,
+            if thread { Some(&self.thread_id) } else { None })
+    }
+
+    fn queue_attachments(&mut self, thread: bool, paths: Vec<PathBuf>) {
+        if !self.connected || self.channel_id.is_empty() { return; }
+        let key = self.attachment_key(thread);
+        if !self.pending_attachments.contains_key(&key)
+            && self.pending_attachments.len() >= 24 {
+            self.notice = "Слишком много каналов с ожидающими вложениями".into();
+            return;
+        }
+        let pending = self.pending_attachments.entry(key).or_default();
+        let mut errors = 0usize;
+        for path in paths.into_iter().take(10) {
+            if pending.len() >= 5 { errors += 1; continue; }
+            if pending.contains(&path) { continue; }
+            let valid = std::fs::metadata(&path).ok()
+                .is_some_and(|meta| meta.is_file()
+                    && meta.len() > 0 && meta.len() <= 200 * 1024 * 1024);
+            if valid { pending.push(path); } else { errors += 1; }
+        }
+        if errors > 0 {
+            self.notice = format!("Не добавлено файлов: {errors}. До 5 вложений по 200 МиБ каждое.");
+        } else if !pending.is_empty() {
+            self.notice = "Файлы прикреплены к черновику. Для отправки нажми «Отправить».".into();
+        }
+    }
+
     fn send(&mut self, thread: bool) {
         let text = if thread { &self.thread_draft } else { &self.draft };
         let pending = if thread { self.sending_thread } else { self.sending };
-        if text.trim().is_empty() || pending || self.channel_id.is_empty() { return; }
+        let key = self.attachment_key(thread);
+        let paths = self.pending_attachments.get(&key).cloned().unwrap_or_default();
+        if (text.trim().is_empty() && paths.is_empty()) || pending
+            || self.channel_id.is_empty() { return; }
         self.command(Command::Send {
             channel_id: self.channel_id.clone(), message: text.trim().to_owned(),
-            root_id: if thread { Some(self.thread_id.clone()) } else { None }
+            root_id: if thread { Some(self.thread_id.clone()) } else { None },
+            paths
         });
         if thread { self.sending_thread = true; } else { self.sending = true; }
     }
@@ -2717,6 +2789,10 @@ impl LiteApp {
 
     fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
         let pending = if thread { self.sending_thread } else { self.sending };
+        let context = self.attachment_key(thread);
+        let attachments = self.pending_attachments.get(&context)
+            .cloned().unwrap_or_default();
+        let has_files = !attachments.is_empty();
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let mut send = false;
         let mut schedule = false;
@@ -2764,17 +2840,47 @@ impl LiteApp {
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
-                    if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                    if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty(),
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
                         schedule = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                        if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
                             egui::Button::new("Отправить").fill(theme_color(self.dark, ACTIVE)))
                             .on_hover_text("Отправить").clicked() { send = true; }
                     });
                 });
             });
+        // One preview row per file, without reading file contents into UI memory.
+        let mut remove_attachment = None;
+        if !attachments.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("Вложения ({}/5):", attachments.len()));
+                for (index, path) in attachments.iter().enumerate() {
+                    let name = path.file_name().and_then(|value| value.to_str())
+                        .unwrap_or("Файл");
+                    let size = std::fs::metadata(path).ok()
+                        .map(|info| attachment_display_size(info.len()))
+                        .unwrap_or_else(|| "недоступен".into());
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} · {}", name.chars().take(50).collect::<String>(), size));
+                            if ui.add_enabled(!pending, egui::Button::new("Удалить"))
+                                .on_hover_text("Убрать вложение из черновика").clicked() {
+                                remove_attachment = Some(index);
+                            }
+                        });
+                    });
+                }
+            });
+            ui.small("Файлы будут отправлены вместе с текстом одним сообщением. До 5 файлов.");
+        }
+        if let Some(index) = remove_attachment {
+            if let Some(files) = self.pending_attachments.get_mut(&context) {
+                if index < files.len() { files.remove(index); }
+                if files.is_empty() { self.pending_attachments.remove(&context); }
+            }
+        }
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
             let mut formatted = false;
@@ -2855,12 +2961,8 @@ impl LiteApp {
         if schedule { self.open_schedule_composer(thread); }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
-            if let Some(path) = rfd::FileDialog::new().pick_file() {
-                self.command(Command::UploadFile {
-                    channel_id: self.channel_id.clone(), path,
-                    root_id: if thread { Some(self.thread_id.clone()) } else { None }
-                });
-                self.notice = "Загрузка файла…".into();
+            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                self.queue_attachments(thread, paths);
             }
         }
     }
@@ -4100,21 +4202,12 @@ impl eframe::App for LiteApp {
         self.persist_drafts(false);
         if self.connected { self.refresh_dm_identities(false); }
         if self.connected && !self.channel_id.is_empty() {
-            // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
-            let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
+            // Drag-and-drop queues paths in the current channel; it never posts automatically.
+            let dropped: Vec<PathBuf> = ctx.input(|input| {
                 input.raw.dropped_files.iter()
                     .filter_map(|file| file.path.clone()).take(10).collect()
             });
-            if !dropped.is_empty() {
-                for path in dropped {
-                    self.command(Command::UploadFile {
-                        channel_id: self.channel_id.clone(),
-                        path,
-                        root_id: None,
-                    });
-                }
-                self.notice = "Загрузка вложений…".into();
-            }
+            if !dropped.is_empty() { self.queue_attachments(false, dropped); }
         }
         if self.connected {
             let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
@@ -4419,6 +4512,14 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn attachment_context_is_separate_for_channel_and_thread() {
+        assert_eq!(super::attachment_context("channel", None), "c:channel");
+        assert_eq!(super::attachment_context("channel", Some("")), "c:channel");
+        assert_eq!(super::attachment_context("channel", Some("root")), "t:channel:root");
+        assert_eq!(super::attachment_display_size(1024), "1.0 КБ");
     }
 
     #[test]

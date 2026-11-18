@@ -45,7 +45,7 @@ pub enum Command {
     MarkThreadUnread { team_id: String, root_id: String, post_id: String },
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
-    Send { channel_id: String, message: String, root_id: Option<String> },
+    Send { channel_id: String, message: String, root_id: Option<String>, paths: Vec<PathBuf> },
     CreateScheduledPost { channel_id: String, message: String, root_id: Option<String>, at: i64 },
     UpdateScheduledPost { post: ScheduledPost, message: String, at: i64 },
     LoadScheduledPosts(String),
@@ -122,7 +122,7 @@ pub enum Event {
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     FollowedThreads { team_id: String, threads: Vec<FollowedThread> },
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
-    Sent { in_thread: bool },
+    Sent { channel_id: String, root_id: Option<String>, message: String, paths: Vec<PathBuf> },
     ScheduledCreated { channel_id: String, root_id: String, message: String },
     ScheduledUpdated(String),
     ScheduledPosts { team_id: String, posts: Vec<ScheduledPost> },
@@ -916,11 +916,14 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::Send { channel_id, message, root_id }) => {
+            Ok(Command::Send { channel_id, message, root_id, paths }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.send_post(&channel_id, &message, root_id.as_deref()) {
+                    match api.send_post_with_files(&channel_id, &message, root_id.as_deref(), &paths) {
                         Ok(()) => {
-                            let _ = events.send(Event::Sent { in_thread: root_id.as_ref().is_some_and(|root| !root.is_empty()) });
+                            let _ = events.send(Event::Sent {
+                                channel_id: channel_id.clone(), root_id: root_id.clone(),
+                                message, paths
+                            });
                             if channel_id == channel {
                                 last_posts.clear();
                                 let _ = emit_posts(api, &channel, &events, &mut last_posts);

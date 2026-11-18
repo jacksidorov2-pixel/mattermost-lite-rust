@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.20 status |
+| Area | Current v0.21 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -22,7 +22,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 
 | @mention autocomplete | Native user suggestions (limited to basic usernames) |
-| File upload/download | Implemented via native OS dialogs, streaming HTTP | 
+| File upload/download | v0.21: up to five attachments are staged in channel/thread composer (native multi-file dialog or drag-and-drop), removable before send, streamed as one message with text; authenticated streaming downloads remain | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
 | Channel member list, invites and user profiles | Profile displays copyable Mattermost user ID, roles/creator metadata where API permits; channel members and permission-controlled management | 
@@ -92,3 +92,13 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Editing is intentionally limited to own, one-time plain text scheduled messages (no attachments, recurrence or special post types). The server validates permissions and schedule bounds.
 - The schedule editing form accepts the user's Windows-local date/time, rejects DST ambiguities, and displays API failures without closing or deleting the original post.
 - Next/previous unread navigation uses existing API membership counters and team sidebar order, and does not force background history downloads.
+
+## v0.21 — attachment composer
+- Existing behavior attached a file by immediately creating a separate empty-text post. This is replaced with per-channel/thread queued paths, visible attachment chips and removal before sending.
+- Multi-file picker and window drag/drop; file-only and text-plus-files messages supported.
+- Single /files upload with multiple files, then single /posts containing all returned file IDs and typed message. No embedding file bytes in RAM or logging file paths.
+- Reject over five files, duplicate paths, empty/non-regular files and any file above 200 MiB. The Mattermost server can set a stricter upload limit.
+- On failed upload/post, keep local draft and staged paths for manual retry. On success, clear only an unchanged matching draft/attachment snapshot; switching channels mid-send does not wipe unrelated text.
+- Staged file **paths are session-only**. They are intentionally excluded from encrypted persistent draft storage to avoid restoring stale file references or storing local paths.
+- Drag-and-drop targets the active channel draft; the attach picker in a thread targets that thread.
+- Visual pre-send image thumbnails, clipboard-image paste, upload progress and cancelling uploads remain pending.
