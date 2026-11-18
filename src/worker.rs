@@ -129,7 +129,7 @@ pub enum Event {
     UserStatuses(Vec<UserStatus>),
     AvatarBytes { user_id: String, bytes: Vec<u8> },
     AvatarMissing(String),
-    ThumbnailBytes { file_id: String, bytes: Vec<u8> },
+    ThumbnailReady { file_id: String, image: crate::local_preview::PreviewPixels },
     ThumbnailMissing(String),
     ImageViewerReady { file_id: String, image: crate::local_preview::PreviewPixels },
     ImageViewerUnavailable(String),
@@ -339,12 +339,15 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                     name: id, emoji: found
                                                 });
                                             },
-                                            _ => match asset_client.thumbnail_bytes(&id) {
-                                                Ok(bytes) => {
-                                                    let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
-                                                }
-                                                Err(_) => {
-                                                    let _ = asset_events.send(Event::ThumbnailMissing(id));
+                                            _ => {
+                                                let decoded = asset_client.thumbnail_bytes(&id).ok()
+                                                    .and_then(|bytes|
+                                                        crate::local_preview::decode_remote_thumbnail(&bytes));
+                                                match decoded {
+                                                    Some(image) => {
+                                                        let _ = asset_events.send(Event::ThumbnailReady { file_id: id, image });
+                                                    }
+                                                    None => { let _ = asset_events.send(Event::ThumbnailMissing(id)); }
                                                 }
                                             },
                                         }
@@ -382,9 +385,16 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                             }
                                         }
                                     }
-                                    Ok((0, id)) => match file_client.thumbnail_bytes(&id) {
-                                        Ok(bytes) => { let _ = file_events.send(Event::ThumbnailBytes { file_id: id, bytes }); }
-                                        Err(_) => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
+                                    Ok((0, id)) => {
+                                        let decoded = file_client.thumbnail_bytes(&id).ok()
+                                            .and_then(|bytes|
+                                                crate::local_preview::decode_remote_thumbnail(&bytes));
+                                        match decoded {
+                                            Some(image) => {
+                                                let _ = file_events.send(Event::ThumbnailReady { file_id: id, image });
+                                            }
+                                            None => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
+                                        }
                                     },
                                     Ok(_) => {},
                                     Err(RecvTimeoutError::Timeout) => {},
