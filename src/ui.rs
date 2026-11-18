@@ -99,6 +99,8 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
+    notification_feedback_tx: std::sync::mpsc::Sender<(bool, Result<(), String>)>,
+    notification_feedback_rx: std::sync::mpsc::Receiver<(bool, Result<(), String>)>,
     tray: Option<SystemTray>,
     tray_attempted: bool,
     tray_hidden: bool,
@@ -128,6 +130,7 @@ pub struct LiteApp {
 
 impl Default for LiteApp {
     fn default() -> Self {
+        let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
         Self {
             worker: Worker::start(),
             zoom_factor: 1.0, font_status: String::new(),
@@ -193,8 +196,9 @@ impl Default for LiteApp {
             file_infos: HashMap::new(), file_requests: HashSet::new(),
             missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
-            notifications_enabled: false,
+            notifications_enabled: true,
             last_notification: Instant::now() - Duration::from_secs(30),
+            notification_feedback_tx, notification_feedback_rx,
             tray: None, tray_attempted: false, tray_hidden: false,
             close_to_tray: true, start_hidden: false, tray_quitting: false,
             last_alert_channel: None,
@@ -721,6 +725,16 @@ fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
 }
 
 impl LiteApp {
+    fn send_windows_notification(&self, message: &'static str, is_test: bool) {
+        let tx = self.notification_feedback_tx.clone();
+        std::thread::spawn(move || {
+            let result = notify_rust::Notification::new()
+                .summary("Mattermost Lite").body(message)
+                .show().map(|_| ()).map_err(|e| e.to_string());
+            let _ = tx.send((is_test, result));
+        });
+    }
+
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
 
     fn events(&mut self, ctx: &egui::Context) {
@@ -745,20 +759,17 @@ impl LiteApp {
                     let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
                         .map(String::as_str).unwrap_or("default");
+                    let direct = direct || self.channels.iter().any(|ch|
+                        ch.id == channel_id && (ch.kind == "D" || ch.kind == "G"));
                     let mention_worthy = mentioned || direct;
                     if self.notifications_enabled
                         && may_notify(mode, mentioned, direct, self.my_status == "dnd")
-                        && self.last_notification.elapsed() >= Duration::from_secs(10) {
+                        && self.last_notification.elapsed() >= Duration::from_secs(3) {
                         self.last_notification = Instant::now();
-                        // Store only the channel ID, never message text or sender details.
                         self.last_alert_channel = Some(channel_id.clone());
                         let text = if mention_worthy { "Новое упоминание или личное сообщение" }
                             else { "Новое сообщение" };
-                        // Never send message body, channel title or sender identity to the OS.
-                        std::thread::spawn(move || {
-                            let _ = notify_rust::Notification::new()
-                                .summary("Mattermost Lite").body(text).show();
-                        });
+                        self.send_windows_notification(text, false);
                     }
                 }
                 Event::CustomEmojis { page, emojis, creators } => {
@@ -1278,6 +1289,19 @@ impl LiteApp {
                     self.notice = e; self.connecting = false;
                     self.sending = false; self.sending_thread = false; self.search_loading = false;
                 }
+            }
+        }
+        for _ in 0..6 {
+            match self.notification_feedback_rx.try_recv() {
+                Ok((true, Ok(()))) => {
+                    self.notice = "Windows принял тестовое уведомление. Если его не видно — проверь настройки уведомлений Windows.".into();
+                }
+                Ok((false, Ok(()))) => {}
+                Ok((_, Err(err))) => {
+                    self.notice = format!("Не удалось показать уведомление Windows: {}",
+                        err.chars().take(140).collect::<String>());
+                }
+                Err(_) => break,
             }
         }
     }
@@ -1882,6 +1906,14 @@ impl LiteApp {
                         ui.menu_button(format!("{display_name}"), |ui| {
                             ui.checkbox(&mut self.send_typing_enabled,
                                 "Показывать другим, когда я печатаю");
+                            ui.checkbox(&mut self.notifications_enabled,
+                                "Уведомления Windows");
+                            if ui.button("Проверить уведомления").clicked() {
+                                self.send_windows_notification("Проверка системных уведомлений", true);
+                                self.notice = "Проверяем системное уведомление Windows…".into();
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             for (status, title) in [
                                 ("online", "В сети"),
                                 ("away", "Отошёл"),
