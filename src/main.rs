@@ -13,6 +13,7 @@ mod windows_identity;
 mod system_tray;
 mod local_preview;
 mod ui_preferences;
+mod color_emoji;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
