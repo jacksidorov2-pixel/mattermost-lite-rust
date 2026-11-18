@@ -2894,9 +2894,10 @@ impl LiteApp {
                 let mut toggle_category: Option<(String, bool)> = None;
                 let mut rename_category: Option<(String, String)> = None;
                 let mut delete_category: Option<(String, String)> = None;
+                let mut reorder_category: Option<(String, i8)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
-                        for category in &self.sidebar_categories {
+                        for (category_index, category) in self.sidebar_categories.iter().enumerate() {
                             let collapsed = self.category_collapsed.get(&category.id)
                                 .copied().unwrap_or(category.collapsed);
                             let title = match category.kind.as_str() {
@@ -2916,6 +2917,17 @@ impl LiteApp {
                                 }
                                 if category.kind == "custom" {
                                     ui.menu_button("⋯", |ui| {
+                                        if ui.add_enabled(category_index > 0,
+                                            egui::Button::new("Переместить выше")).clicked() {
+                                            reorder_category = Some((category.id.clone(), -1));
+                                            ui.close_menu();
+                                        }
+                                        if ui.add_enabled(category_index + 1 < self.sidebar_categories.len(),
+                                            egui::Button::new("Переместить ниже")).clicked() {
+                                            reorder_category = Some((category.id.clone(), 1));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
                                         if ui.button("Переименовать").clicked() {
                                             rename_category = Some((category.id.clone(),
                                                 category.display_name.clone()));
@@ -3039,6 +3051,11 @@ impl LiteApp {
                     }
                 });
                 self.sections = sections;
+                if let Some((id, direction)) = reorder_category {
+                    self.command(Command::ReorderSidebarCategory {
+                        team_id: self.team_id.clone(), category_id: id, direction
+                    });
+                }
                 if let Some((id, title)) = rename_category {
                     self.category_edit_open = true;
                     self.category_edit_team = self.team_id.clone();
