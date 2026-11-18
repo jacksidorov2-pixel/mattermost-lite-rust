@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -90,7 +90,12 @@ pub struct LiteApp {
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
     avatar_requests: HashSet<String>,
+    avatar_failures: HashMap<String, Instant>,
     preview_requests: HashSet<String>,
+    preview_failures: HashSet<String>,
+    file_infos: HashMap<String, FileInfo>,
+    file_requests: HashSet<String>,
+    missing_files: HashSet<String>,
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
@@ -183,7 +188,10 @@ impl Default for LiteApp {
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
             avatars: HashMap::new(), previews: HashMap::new(),
-            avatar_requests: HashSet::new(), preview_requests: HashSet::new(),
+            avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
+            preview_requests: HashSet::new(), preview_failures: HashSet::new(),
+            file_infos: HashMap::new(), file_requests: HashSet::new(),
+            missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
@@ -234,9 +242,10 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
 }
 
 fn initials(text: &str) -> String {
-    text.split_whitespace()
-        .filter_map(|word| word.chars().next())
-        .take(2).collect::<String>().to_uppercase()
+    text.trim_start_matches('@').trim().chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Parse a user-entered local wall-clock time. Reject DST gaps and ambiguous hours
@@ -661,6 +670,7 @@ fn presence_color(status: &str) -> Color32 {
 fn paint_sidebar_identity(
     ui: &mut egui::Ui, ch: &Channel, my_id: &str,
     avatars: &HashMap<String, egui::TextureHandle>,
+    users: &HashMap<String, String>,
     statuses: &HashMap<String, String>, dark: bool
 ) {
     let (rect, _response) = ui.allocate_exact_size(
@@ -683,8 +693,8 @@ fn paint_sidebar_identity(
             ];
             p.circle_filled(avatar_rect.center(), 8.2, palette[hash % palette.len()]);
             p.text(avatar_rect.center(), egui::Align2::CENTER_CENTER,
-                peer.chars().next().unwrap_or('U').to_ascii_uppercase().to_string(),
-                egui::FontId::proportional(9.0), Color32::WHITE);
+                users.get(peer).map(|name| initials(name)).unwrap_or_else(|| "?".into()),
+                egui::FontId::proportional(11.0), Color32::WHITE);
         }
         let status = statuses.get(peer).map(String::as_str).unwrap_or("offline");
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 4.0,
@@ -1080,18 +1090,60 @@ impl LiteApp {
                     }
                 }
                 Event::AvatarBytes { user_id, bytes } => {
-                    if self.avatars.len() < 50 {
-                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
-                            self.avatars.insert(user_id, texture);
+                    self.avatar_requests.remove(&user_id);
+                    if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
+                        if self.avatars.len() >= 50 && !self.avatars.contains_key(&user_id) {
+                            if let Some(old) = self.avatars.keys().next().cloned() {
+                                self.avatars.remove(&old);
+                            }
                         }
+                        self.avatars.insert(user_id.clone(), texture);
+                        self.avatar_failures.remove(&user_id);
+                    } else {
+                        self.avatar_failures.insert(user_id, Instant::now());
                     }
                 }
-                Event::ThumbnailBytes { file_id, bytes } => {
-                    if self.previews.len() < 15 {
-                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
-                            self.previews.insert(file_id, texture);
+                Event::AvatarMissing(user_id) => {
+                    self.avatar_requests.remove(&user_id);
+                    if self.avatar_failures.len() >= 75 { self.avatar_failures.clear(); }
+                    self.avatar_failures.insert(user_id, Instant::now());
+                }
+                Event::FileInfoLoaded(info) => {
+                    self.file_requests.remove(&info.id);
+                    if self.file_infos.len() >= 60 && !self.file_infos.contains_key(&info.id) {
+                        if let Some(old) = self.file_infos.keys().next().cloned() {
+                            self.file_infos.remove(&old);
                         }
                     }
+                    if info.previewable() && !self.previews.contains_key(&info.id)
+                        && !self.preview_failures.contains(&info.id)
+                        && self.preview_requests.len() < 15
+                        && self.preview_requests.insert(info.id.clone()) {
+                        self.command(Command::LoadThumbnail(info.id.clone()));
+                    }
+                    self.file_infos.insert(info.id.clone(), info);
+                }
+                Event::FileInfoMissing(id) => {
+                    self.file_requests.remove(&id);
+                    if self.missing_files.len() >= 60 { self.missing_files.clear(); }
+                    self.missing_files.insert(id);
+                }
+                Event::ThumbnailBytes { file_id, bytes } => {
+                    self.preview_requests.remove(&file_id);
+                    if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
+                        if self.previews.len() >= 15 && !self.previews.contains_key(&file_id) {
+                            if let Some(old) = self.previews.keys().next().cloned() {
+                                self.previews.remove(&old);
+                            }
+                        }
+                        self.previews.insert(file_id, texture);
+                    } else {
+                        self.preview_failures.insert(file_id);
+                    }
+                }
+                Event::ThumbnailMissing(id) => {
+                    self.preview_requests.remove(&id);
+                    self.preview_failures.insert(id);
                 }
                 Event::FileName { file_id, name } => {
                     let suggested = std::path::Path::new(&name).file_name()
@@ -1177,6 +1229,8 @@ impl LiteApp {
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.avatar_failures.clear(); self.file_infos.clear(); self.file_requests.clear();
+                    self.missing_files.clear(); self.preview_failures.clear();
                     self.typing_users.clear(); self.last_typing_context.clear();
                     self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
@@ -1216,7 +1270,9 @@ impl LiteApp {
                     self.followed_threads.clear(); self.followed_roots.clear();
                     self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
-                    self.avatar_requests.clear(); self.preview_requests.clear();
+                    self.avatar_requests.clear(); self.avatar_failures.clear();
+                    self.preview_requests.clear(); self.preview_failures.clear();
+                    self.file_infos.clear(); self.file_requests.clear(); self.missing_files.clear();
                 }
                 Event::Error(e) => {
                     self.notice = e; self.connecting = false;
@@ -1224,6 +1280,19 @@ impl LiteApp {
                 }
             }
         }
+    }
+
+    fn request_avatar(&mut self, id: &str) {
+        if id.is_empty() || self.avatars.contains_key(id)
+            || self.avatar_requests.contains(id) || self.avatar_requests.len() >= 30 {
+            return;
+        }
+        if self.avatar_failures.get(id).is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+            return;
+        }
+        self.avatar_failures.remove(id);
+        self.avatar_requests.insert(id.to_owned());
+        self.command(Command::LoadAvatar(id.to_owned()));
     }
 
     fn refresh_dm_identities(&mut self, force: bool) {
@@ -1239,10 +1308,7 @@ impl LiteApp {
         }
         ids.sort(); ids.dedup(); ids.truncate(48);
         for id in &ids {
-            if self.avatar_requests.len() < 48 &&
-                self.avatar_requests.insert(id.clone()) {
-                self.command(Command::LoadAvatar(id.clone()));
-            }
+            self.request_avatar(id);
         }
         if !ids.is_empty() {
             self.command(Command::LoadStatuses(ids));
@@ -1270,15 +1336,13 @@ impl LiteApp {
             self.command(Command::ResolveInlineEmojis(chunk.to_vec()));
         }
         for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
-        for post in posts {
-            if self.avatar_requests.len() < 48
-                && self.avatar_requests.insert(post.user_id.clone()) {
-                self.command(Command::LoadAvatar(post.user_id.clone()));
-            }
+        for post in posts.iter().rev().take(90) {
+            self.request_avatar(&post.user_id);
             for id in &post.file_ids {
-                if self.preview_requests.len() >= 14 { break; }
-                if self.preview_requests.insert(id.clone()) {
-                    self.command(Command::LoadThumbnail(id.clone()));
+                if self.file_requests.len() >= 32 { break; }
+                if !self.file_infos.contains_key(id) && !self.missing_files.contains(id)
+                    && self.file_requests.insert(id.clone()) {
+                    self.command(Command::LoadFileInfo(id.clone()));
                 }
             }
         }
@@ -2115,7 +2179,7 @@ impl LiteApp {
                                 ui.horizontal(|ui| {
                                     let fg = if selected || mention > 0 || unread > 0 { theme_color(self.dark, WHITE) } else { theme_color(self.dark, MUTED) };
                                     paint_sidebar_identity(ui, ch, &self.my_id,
-                                        &self.avatars, &self.user_statuses, self.dark);
+                                        &self.avatars, &self.users, &self.user_statuses, self.dark);
                                     let text = RichText::new(label.clone())
                                         .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
@@ -2166,7 +2230,7 @@ impl LiteApp {
                             ui.horizontal(|ui| {
                                 let fg = if selected || mention > 0 || unread > 0 { theme_color(self.dark, WHITE) } else { theme_color(self.dark, MUTED) };
                                 paint_sidebar_identity(ui, ch, &self.my_id,
-                                    &self.avatars, &self.user_statuses, self.dark);
+                                    &self.avatars, &self.users, &self.user_statuses, self.dark);
                                 let label = RichText::new(text.clone())
                                     .color(fg).size(13.0);
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
@@ -2269,7 +2333,7 @@ impl LiteApp {
                         ui.add_space(7.0);
                     }
                 }
-                let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "Участник".into());
+                let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
                     if let Some(avatar) = self.avatars.get(&post.user_id) {
@@ -4106,6 +4170,15 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn avatar_uses_first_character_of_actual_display_name() {
+        assert_eq!(super::initials("Александр Смирнов"), "А");
+        assert_eq!(super::initials("@павел"), "П");
+        assert_eq!(super::initials("Sidorov"), "S");
+        assert_eq!(super::initials(""), "?");
+        assert_eq!(super::initials("!!"), "?");
     }
 
     #[test]
