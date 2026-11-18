@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.19 status |
+| Area | Current v0.20 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -10,14 +10,14 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
-| Scheduled messages | New in v0.18: schedule a channel post or thread reply using local date/time, list up to 80 pending per team including DMs, cancel with confirmation. Server 10.3+ and availability dependent on server settings/license. |
+| Scheduled messages | Schedule posts/replies, list up to 80 per team, edit simple one-time text post and time via official PUT endpoint, cancel with confirmation. Server 10.3+ and availability dependent on server settings/license. |
 | Thread replies in right panel | Thread replies filtered from channel timeline, reply search result opens matching thread |
 | Followed threads and follow/unfollow | Server-backed first page (up to 60) with thread open and follow/unfollow; pagination pending |
 | Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
 | Edit / delete own messages | Implemented; server permissions apply |
 | Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
 | Native Markdown rendering | CommonMark viewer with tables, links, code, lists and formatting; proprietary post types incomplete |
-| Unread counts | API-based where supported; periodically refreshed |
+| Unread counts | API-based where supported; periodically refreshed; native next/previous unread channel navigation (Alt+Shift+Down/Up) |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 
@@ -27,7 +27,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
 | Channel member list, invites and user profiles | Profile displays copyable Mattermost user ID, roles/creator metadata where API permits; channel members and permission-controlled management | 
 | Channel properties and desktop notifications | Native edit dialog with server authorization; user notification mode stored by channel |
-| Search highlighting | Planned | 
+| Search highlighting | Basic plain-text search-match highlights in bounded snippets; full Markdown-highlight fidelity is not yet implemented | 
 | Jump to a specific search/saved post | Implemented with bounded before/after context and scrolling |
 | Mark individual post unread | Implemented via server API |
 | Desktop notifications | Opt-in generic Windows toasts for background messages, exact server mention recipient IDs and direct/group channels; per-channel notification preferences and DND honoured, no body/channel in toast |
@@ -86,3 +86,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Windows alerts on by default, opt-out remains in toolbar/tray; diagnostic test via profile menu and visible error when the OS rejects a toast. No message content in OS notifications.
 - Per-session back/forward navigation between channels with Alt+Left / Alt+Right, a max 32-item history.
 - No SSO or corporate-specific server details. Desktop notification visibility, real-server previews, and memory must still be checked on a workstation.
+
+## v0.20 — scheduled edits and unread navigation
+- Scheduled messages from Mattermost 10.3+ can be edited from the pending-message list. A complete server-provided ScheduledPost is round-tripped on PUT so message properties and thread target remain intact.
+- Editing is intentionally limited to own, one-time plain text scheduled messages (no attachments, recurrence or special post types). The server validates permissions and schedule bounds.
+- The schedule editing form accepts the user's Windows-local date/time, rejects DST ambiguities, and displays API failures without closing or deleting the original post.
+- Next/previous unread navigation uses existing API membership counters and team sidebar order, and does not force background history downloads.
