@@ -555,7 +555,7 @@ impl Api {
 
     pub fn search_users(&self, term: &str) -> Result<Vec<User>> {
         let term = term.trim();
-        if term.chars().count() < 2 { return Ok(Vec::new()); }
+        if term.chars().count() < 1 { return Ok(Vec::new()); }
         let mut matches: Vec<User> = self.post_json("/users/search", &json!({
             "term": term, "allow_inactive": false
         }))?;
