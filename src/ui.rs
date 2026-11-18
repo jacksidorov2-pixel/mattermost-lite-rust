@@ -140,8 +140,10 @@ pub struct LiteApp {
     custom_gallery_open: bool, custom_emoji_page: usize,
     custom_emojis: Vec<CustomEmoji>, emoji_creators: HashMap<String, String>,
     emoji_images: HashMap<String, egui::TextureHandle>, emoji_image_requested: HashSet<String>,
+    emoji_image_failed: HashMap<String, Instant>,
     emoji_animations: HashMap<String, EmojiAnimation>,
     inline_emoji: HashMap<String, String>, inline_emoji_requested: HashSet<String>,
+    inline_emoji_failed: HashMap<String, Instant>,
     emoji_upload_name: String, emoji_delete_confirm: Option<(String, String)>,
     branding_started: bool,
     branding_rx: Option<std::sync::mpsc::Receiver<(bool, Vec<u8>)>>,
@@ -255,8 +257,9 @@ impl Default for LiteApp {
             custom_gallery_open: false, custom_emoji_page: 0,
             custom_emojis: vec![], emoji_creators: HashMap::new(),
             emoji_images: HashMap::new(), emoji_image_requested: HashSet::new(),
-            emoji_animations: HashMap::new(),
+            emoji_image_failed: HashMap::new(), emoji_animations: HashMap::new(),
             inline_emoji: HashMap::new(), inline_emoji_requested: HashSet::new(),
+            inline_emoji_failed: HashMap::new(),
             emoji_upload_name: String::new(), emoji_delete_confirm: None,
             branding_started: false, branding_rx: None,
             branding_robot: None, branding_logo: None,
@@ -998,7 +1001,8 @@ impl LiteApp {
                         self.custom_emojis = emojis;
                         self.emoji_creators = creators;
                         for emoji in &self.custom_emojis {
-                            if self.inline_emoji.len() < 120 {
+                            if self.inline_emoji.len() < 400 ||
+                                self.inline_emoji.contains_key(&emoji.name) {
                                 self.inline_emoji.insert(emoji.name.clone(), emoji.id.clone());
                             }
                         }
@@ -1015,6 +1019,8 @@ impl LiteApp {
                     self.custom_emojis.retain(|emoji| emoji.id != emoji_id);
                     self.emoji_images.remove(&emoji_id);
                     self.emoji_animations.remove(&emoji_id);
+                    self.emoji_image_failed.remove(&emoji_id);
+                    self.emoji_image_requested.remove(&emoji_id);
                     self.inline_emoji.retain(|_, id| id != &emoji_id);
                     self.emoji_delete_confirm = None;
                     self.notice = "Корпоративный эмодзи удалён".into();
@@ -1636,6 +1642,7 @@ impl LiteApp {
                     self.emoji_images.clear();
                     self.emoji_animations.clear(); self.inline_emoji.clear();
                     self.inline_emoji_requested.clear(); self.emoji_image_requested.clear();
+                    self.inline_emoji_failed.clear(); self.emoji_image_failed.clear();
                     self.emoji_creators.clear(); self.emoji_upload_name.clear();
                     self.emoji_delete_confirm = None;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
