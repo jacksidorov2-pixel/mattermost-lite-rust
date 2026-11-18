@@ -9,7 +9,7 @@ This uses the official OrderedSidebarCategories payload (categories and order), 
 On servers where the endpoint is inaccessible or unavailable, the existing favorite/channel/DM grouping remains as a fallback.
 
 Known limitations:
-- Collapsed/expanded state modifications are not written back to the server.
+- Collapsed/expanded state is synchronized via the official single-category PUT endpoint where permitted; older/restricted servers keep a session-local state and show an error.
 - Category creation, rename, sorting and cross-category drag-and-drop are not yet implemented.
 - Not pixel-identical to the official desktop app.
 - Server and memory integration tests remain pending.

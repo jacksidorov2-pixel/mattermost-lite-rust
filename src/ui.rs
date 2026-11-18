@@ -1196,9 +1196,32 @@ impl LiteApp {
                     self.search_open = true;
                 }
                 Event::SidebarCategories { team_id, categories } => {
+                    if self.sidebar_team != team_id {
+                        self.category_collapsed.clear();
+                    }
                     self.sidebar_team = team_id;
-                    self.category_collapsed.clear();
                     self.sidebar_categories = categories;
+                    self.category_collapsed.retain(|id, _|
+                        self.sidebar_categories.iter().any(|category| category.id == *id));
+                }
+                Event::SidebarCategoryCollapseSaved { team_id, category_id, collapsed } => {
+                    if team_id == self.sidebar_team {
+                        if let Some(category) = self.sidebar_categories.iter_mut()
+                            .find(|category| category.id == category_id) {
+                            category.collapsed = collapsed;
+                        }
+                        if self.category_collapsed.get(&category_id).copied() == Some(collapsed) {
+                            self.category_collapsed.remove(&category_id);
+                        }
+                    }
+                }
+                Event::SidebarCategoryCollapseFailed { team_id, category_id, message } => {
+                    if team_id == self.sidebar_team
+                        && self.category_collapsed.contains_key(&category_id) {
+                        // Server may be older or restrict this endpoint. Keep the
+                        // user's state for the current session and show the failure.
+                        self.notice = message;
+                    }
                 }
                 Event::Teams(teams) => {
                     if self.team_id.is_empty() {
@@ -2675,7 +2698,13 @@ impl LiteApp {
                 });
                 self.sections = sections;
                 if let Some((id, state)) = toggle_category {
-                    self.category_collapsed.insert(id, state);
+                    self.category_collapsed.insert(id.clone(), state);
+                    if self.sidebar_team == self.team_id
+                        && self.sidebar_categories.iter().any(|category| category.id == id) {
+                        self.command(Command::SetSidebarCategoryCollapsed {
+                            team_id: self.team_id.clone(), category_id: id, collapsed: state
+                        });
+                    }
                 }
                 if let Some(id) = open_channel { self.open_channel(id); }
                 ui.separator();

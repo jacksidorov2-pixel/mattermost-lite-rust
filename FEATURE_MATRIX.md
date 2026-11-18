@@ -2,11 +2,11 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.23 status |
+| Area | Current v0.24 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
-| Sidebar: channels, DMs, favorites, unread filter | Implemented; favorites and server-defined categories fetched per team, fallback grouping for unsupported servers |
+| Sidebar: channels, DMs, favorites, unread filter | Implemented; server category order fetched per team, expand/collapse synced through official category PUT; session-local fallback if server update is unsupported |
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
@@ -119,3 +119,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Enforces 6-page (240 thread) session RAM limit, deduplicates repeated IDs and ignores stale page events.
 - Refresh and follow/unfollow/update-unread reload page zero; no local or remote thread content is deleted.
 - Actual account-specific server ordering and large-account pagination still need integration tests.
+
+## v0.24 — server-synced sidebar collapse
+- Expanding/collapsing Mattermost sidebar categories updates the current user's category on the server, preserving full channel IDs and order.
+- Failed writes leave the local UI usable, show an error and do not silently erase the choice.
+- Successful update removes the optimistic override; a different team's state is not applied to this team.
+- Next steps: custom category create/rename/reorder and channel reorganization.

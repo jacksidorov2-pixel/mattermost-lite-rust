@@ -53,6 +53,7 @@ pub enum Command {
     Typing { channel_id: String, root_id: String },
     RefreshChannels,
     LoadSidebarCategories(String),
+    SetSidebarCategoryCollapsed { team_id: String, category_id: String, collapsed: bool },
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
@@ -74,6 +75,8 @@ pub enum Event {
     Channels { channels: Vec<Channel>, users: HashMap<String, String> },
     Teams(Vec<Team>),
     SidebarCategories { team_id: String, categories: Vec<SidebarCategory> },
+    SidebarCategoryCollapseSaved { team_id: String, category_id: String, collapsed: bool },
+    SidebarCategoryCollapseFailed { team_id: String, category_id: String, message: String },
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
@@ -1039,6 +1042,23 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     // The UI retains its built-in fallback grouping.
                     if let Ok(categories) = api.sidebar_categories(&team_id) {
                         let _ = events.send(Event::SidebarCategories { team_id, categories });
+                    }
+                }
+            }
+            Ok(Command::SetSidebarCategoryCollapsed { team_id, category_id, collapsed }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.set_sidebar_collapsed(&team_id, &category_id, collapsed) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarCategoryCollapseSaved {
+                                team_id, category_id, collapsed
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarCategoryCollapseFailed {
+                                team_id, category_id,
+                                message: format!("Состояние раздела не сохранено на сервере: {err}")
+                            });
+                        }
                     }
                 }
             }
