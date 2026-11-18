@@ -149,8 +149,8 @@ mod tests {
         assert!(!bytes.contains("token"));
         assert!(!bytes.contains("password"));
         assert!(!bytes.contains("server"));
-        assert!(!bytes.contains("\\"message\\":"));
-        assert!(!bytes.contains("\\"content\\":"));
+        assert!(!bytes.contains(r#""message":"#));
+        assert!(!bytes.contains(r#""content":"#));
         assert!(!bytes.contains("user_id"));
         let restored = UiPreferences::from_bytes(bytes.as_bytes()).unwrap();
         assert_eq!(restored, UiPreferences::default());
