@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, time::Duration, path::Path, io::Read};
+use std::{collections::{HashMap, HashSet}, time::Duration, path::{Path, PathBuf}, io::Read};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
@@ -68,6 +68,25 @@ fn scheduled_edit_body(post: &ScheduledPost, message: &str, scheduled_at: i64)
     payload["message"] = serde_json::Value::String(message.to_owned());
     payload["scheduled_at"] = serde_json::json!(scheduled_at);
     Ok(payload)
+}
+
+const MAX_FILES_PER_POST: usize = 5;
+const MAX_FILE_SIZE: u64 = 200 * 1024 * 1024;
+
+fn validate_attachment_paths(paths: &[PathBuf]) -> Result<()> {
+    if paths.is_empty() || paths.len() > MAX_FILES_PER_POST {
+        bail!("Для одного сообщения выбери от 1 до 5 вложений");
+    }
+    let mut unique = HashSet::new();
+    for path in paths {
+        if !unique.insert(path) { bail!("Один файл нельзя прикрепить дважды"); }
+        let meta = std::fs::metadata(path)
+            .context("Не удалось прочитать сведения о вложении")?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_SIZE {
+            bail!("Вложение должно быть непустым файлом размером до 200 МиБ");
+        }
+    }
+    Ok(())
 }
 
 fn safe_file_id(id: &str) -> Result<()> {
@@ -822,20 +841,40 @@ impl Api {
 
 
     pub fn upload_file(&self, channel_id: &str, source: &Path, root_id: Option<&str>) -> Result<()> {
-        if !source.is_file() { bail!("Файл не найден"); }
-        let form = reqwest::blocking::multipart::Form::new()
-            .text("channel_id", channel_id.to_owned())
-            .file("files", source).context("Не удалось открыть файл")?;
+        self.send_post_with_files(channel_id, "", root_id, &[source.to_path_buf()])
+    }
+
+    /// Upload files together, then create ONE post containing the files and draft text.
+    /// reqwest blocking multipart streams opened files; no file bytes are cached in the UI.
+    pub fn send_post_with_files(&self, channel_id: &str, message: &str,
+        root_id: Option<&str>, paths: &[PathBuf]) -> Result<()> {
+        safe_file_id(channel_id)?;
+        if let Some(root) = root_id { safe_file_id(root)?; }
+        if paths.is_empty() {
+            return self.send_post(channel_id, message, root_id);
+        }
+        validate_attachment_paths(paths)?;
+        if message.len() > 16 * 1024 {
+            bail!("Текст сообщения должен быть не длиннее 16 КиБ");
+        }
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .text("channel_id", channel_id.to_owned());
+        for path in paths {
+            form = form.file("files", path)
+                .context("Не удалось подготовить вложение")?;
+        }
         let upload: UploadResponse = response_ok(self.client.post(self.url("/files"))
             .bearer_auth(&self.token).multipart(form)
             .timeout(Duration::from_secs(240))
-            .send().context("Ошибка при загрузке вложения")?)?
-            .json().context("Не удалось прочитать ответ на загрузку")?;
+            .send().context("Ошибка загрузки вложений")?)?
+            .json().context("Некорректный ответ сервера при загрузке")?;
         let ids: Vec<String> = upload.file_infos.into_iter().map(|f| f.id).collect();
-        if ids.is_empty() { bail!("Сервер не вернул идентификатор файла"); }
+        if ids.len() != paths.len() || ids.iter().any(|id| safe_file_id(id).is_err()) {
+            bail!("Сервер вернул неверное количество идентификаторов файлов");
+        }
         let _: Post = self.post_json("/posts",
-            &json!({"channel_id": channel_id, "message": "", "file_ids": ids,
-                "root_id": root_id.unwrap_or("")}))?;
+            &json!({"channel_id":channel_id, "message":message, "file_ids":ids,
+                "root_id":root_id.unwrap_or("")}))?;
         Ok(())
     }
 
@@ -922,6 +961,13 @@ mod tests {
         assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
         assert!(super::scheduled_edit_body(&post, "", at).is_err());
         assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
+
+    #[test]
+    fn attachment_validation_rejects_empty_and_too_many() {
+        assert!(super::validate_attachment_paths(&[]).is_err());
+        let too_many = vec![std::path::PathBuf::from("arbitrary"); 6];
+        assert!(super::validate_attachment_paths(&too_many).is_err());
     }
 
     #[test]
