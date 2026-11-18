@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.31 status |
+| Area | Current v0.32 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -181,3 +181,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Plain HTTP/HTTPS URLs in posts are made clickable through CommonMark autolinks without changing inline/fenced code or accepting javascript:/ftp: destinations.
 - Send action moved to an independent right-aligned row outside wrapping toolbar so it remains visible in narrower windows and thread panels.
 - Some complex Markdown with embedded emoji may still depend on font fallback until rich-text inline image composition is extended; other native Mattermost features remain separate work.
+
+## v0.32 — requested functionality
+- Automatic older-history pagination when scrolling upward near the top; viewport anchor, loading/end indicators, bounded 360-post historical reading window and explicit jump to latest. Periodic refresh is paused while browsing old messages to prevent jumps.
+- Gray, smaller, centered Mattermost system events based on the server `type` field; no user avatar, reactions or post controls. Optional hide events.
+- Preview recovery: 90-second cooldown retries, manual retry, visible attachment scheduling and server-original fallback for valid PNG/JPEG/GIF/WebP raster images up to 6 MiB.
+- New user settings dialog: Profile, Notifications, Display, Sidebar, Desktop, Security. Additional local preferences for compact rendering, avatars, image preview, system event display and 24-hour timestamps; persisted across restarts.
+- Full official settings parity remains open: server-managed advanced controls and enterprise/account-specific features have not been implemented or validated. See PARITY_V032.md.
