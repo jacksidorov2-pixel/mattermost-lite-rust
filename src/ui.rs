@@ -812,8 +812,10 @@ fn paint_sidebar_identity(
                 p.line_segment([center + egui::vec2(2.0, 6.0),
                     center + egui::vec2(8.0, 6.0)], stroke);
             }
-            _ => p.text(center, egui::Align2::CENTER_CENTER,
-                "#", egui::FontId::proportional(15.0), foreground),
+            _ => {
+                p.text(center, egui::Align2::CENTER_CENTER,
+                    "#", egui::FontId::proportional(15.0), foreground);
+            }
         };
     }
 }
