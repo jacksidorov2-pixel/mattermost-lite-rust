@@ -47,6 +47,7 @@ pub enum Command {
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
     CreateScheduledPost { channel_id: String, message: String, root_id: Option<String>, at: i64 },
+    UpdateScheduledPost { post: ScheduledPost, message: String, at: i64 },
     LoadScheduledPosts(String),
     DeleteScheduledPost(String),
     Typing { channel_id: String, root_id: String },
@@ -123,6 +124,7 @@ pub enum Event {
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
     Sent { in_thread: bool },
     ScheduledCreated { channel_id: String, root_id: String, message: String },
+    ScheduledUpdated(String),
     ScheduledPosts { team_id: String, posts: Vec<ScheduledPost> },
     ScheduledDeleted(String),
     ScheduledError { is_create: bool, message: String },
@@ -945,6 +947,20 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Err(err) => {
                             let _ = events.send(Event::ScheduledError {
                                 is_create: true, message: format!("Отложенная отправка: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::UpdateScheduledPost { post, message, at }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.update_scheduled_post(&post, &message, at) {
+                        Ok(()) => {
+                            let _ = events.send(Event::ScheduledUpdated(post.id.clone()));
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::ScheduledError {
+                                is_create: true, message: format!("Изменение отложенного сообщения: {err}")
                             });
                         }
                     }
