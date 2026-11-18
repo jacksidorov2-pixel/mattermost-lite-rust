@@ -2789,6 +2789,10 @@ impl LiteApp {
 
     fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
         let pending = if thread { self.sending_thread } else { self.sending };
+        let context = self.attachment_key(thread);
+        let attachments = self.pending_attachments.get(&context)
+            .cloned().unwrap_or_default();
+        let has_files = !attachments.is_empty();
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let mut send = false;
         let mut schedule = false;
@@ -2836,17 +2840,47 @@ impl LiteApp {
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
-                    if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                    if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty(),
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
                         schedule = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                        if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
                             egui::Button::new("Отправить").fill(theme_color(self.dark, ACTIVE)))
                             .on_hover_text("Отправить").clicked() { send = true; }
                     });
                 });
             });
+        // One preview row per file, without reading file contents into UI memory.
+        let mut remove_attachment = None;
+        if !attachments.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("Вложения ({}/5):", attachments.len()));
+                for (index, path) in attachments.iter().enumerate() {
+                    let name = path.file_name().and_then(|value| value.to_str())
+                        .unwrap_or("Файл");
+                    let size = std::fs::metadata(path).ok()
+                        .map(|info| attachment_display_size(info.len()))
+                        .unwrap_or_else(|| "недоступен".into());
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} · {}", name.chars().take(50).collect::<String>(), size));
+                            if ui.add_enabled(!pending, egui::Button::new("Удалить"))
+                                .on_hover_text("Убрать вложение из черновика").clicked() {
+                                remove_attachment = Some(index);
+                            }
+                        });
+                    });
+                }
+            });
+            ui.small("Файлы будут отправлены вместе с текстом одним сообщением. До 5 файлов.");
+        }
+        if let Some(index) = remove_attachment {
+            if let Some(files) = self.pending_attachments.get_mut(&context) {
+                if index < files.len() { files.remove(index); }
+                if files.is_empty() { self.pending_attachments.remove(&context); }
+            }
+        }
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
             let mut formatted = false;
@@ -2927,12 +2961,8 @@ impl LiteApp {
         if schedule { self.open_schedule_composer(thread); }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
-            if let Some(path) = rfd::FileDialog::new().pick_file() {
-                self.command(Command::UploadFile {
-                    channel_id: self.channel_id.clone(), path,
-                    root_id: if thread { Some(self.thread_id.clone()) } else { None }
-                });
-                self.notice = "Загрузка файла…".into();
+            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                self.queue_attachments(thread, paths);
             }
         }
     }
@@ -4172,21 +4202,12 @@ impl eframe::App for LiteApp {
         self.persist_drafts(false);
         if self.connected { self.refresh_dm_identities(false); }
         if self.connected && !self.channel_id.is_empty() {
-            // Preserve only filesystem paths; do not copy dropped file bytes into RAM.
-            let dropped: Vec<std::path::PathBuf> = ctx.input(|input| {
+            // Drag-and-drop queues paths in the current channel; it never posts automatically.
+            let dropped: Vec<PathBuf> = ctx.input(|input| {
                 input.raw.dropped_files.iter()
                     .filter_map(|file| file.path.clone()).take(10).collect()
             });
-            if !dropped.is_empty() {
-                for path in dropped {
-                    self.command(Command::UploadFile {
-                        channel_id: self.channel_id.clone(),
-                        path,
-                        root_id: None,
-                    });
-                }
-                self.notice = "Загрузка вложений…".into();
-            }
+            if !dropped.is_empty() { self.queue_attachments(false, dropped); }
         }
         if self.connected {
             let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
@@ -4491,6 +4512,14 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn attachment_context_is_separate_for_channel_and_thread() {
+        assert_eq!(super::attachment_context("channel", None), "c:channel");
+        assert_eq!(super::attachment_context("channel", Some("")), "c:channel");
+        assert_eq!(super::attachment_context("channel", Some("root")), "t:channel:root");
+        assert_eq!(super::attachment_display_size(1024), "1.0 КБ");
     }
 
     #[test]
