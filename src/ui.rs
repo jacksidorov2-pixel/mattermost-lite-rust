@@ -1,8 +1,8 @@
 use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -79,6 +79,11 @@ pub struct LiteApp {
     last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
     draft_browser_open: bool, draft_delete_confirm: bool,
     shortcuts_open: bool,
+    schedule_compose_open: bool, schedule_list_open: bool,
+    schedule_channel: String, schedule_root: String, schedule_message: String,
+    schedule_date: String, schedule_time: String, schedule_error: String,
+    schedule_creating: bool, scheduled_team: String, scheduled_loading: bool,
+    scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
@@ -167,6 +172,13 @@ impl Default for LiteApp {
             last_draft_scan: Instant::now() - Duration::from_secs(5),
             last_draft_snapshot: HashMap::new(), draft_browser_open: false,
             draft_delete_confirm: false, shortcuts_open: false,
+            schedule_compose_open: false, schedule_list_open: false,
+            schedule_channel: String::new(), schedule_root: String::new(),
+            schedule_message: String::new(), schedule_date: String::new(),
+            schedule_time: String::new(), schedule_error: String::new(),
+            schedule_creating: false, scheduled_team: String::new(),
+            scheduled_loading: false, scheduled_posts: Vec::new(),
+            scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -225,6 +237,22 @@ fn initials(text: &str) -> String {
     text.split_whitespace()
         .filter_map(|word| word.chars().next())
         .take(2).collect::<String>().to_uppercase()
+}
+
+/// Parse a user-entered local wall-clock time. Reject DST gaps and ambiguous hours
+/// instead of silently scheduling on the wrong side of a clock change.
+fn parse_schedule_local(date: &str, clock: &str, now_ms: i64) -> Result<i64, &'static str> {
+    let day = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+        .map_err(|_| "Дата должна быть в формате ГГГГ-ММ-ДД")?;
+    let time = NaiveTime::parse_from_str(clock.trim(), "%H:%M")
+        .map_err(|_| "Время должно быть в формате ЧЧ:ММ")?;
+    let local = Local.from_local_datetime(&day.and_time(time)).single()
+        .ok_or("Неоднозначное или несуществующее местное время: выбери другой час")?;
+    let at = local.timestamp_millis();
+    if at < now_ms + 60_000 || at > now_ms + 365_i64 * 86_400_000 {
+        return Err("Укажи время минимум через минуту и не более чем через год");
+    }
+    Ok(at)
 }
 
 fn time_label(timestamp: i64) -> String {
@@ -1077,6 +1105,53 @@ impl LiteApp {
                         m.msg_count = self.channels.iter().find(|c| c.id == id).map(|c| c.total_msg_count).unwrap_or(m.msg_count); m.mention_count = 0;
                     }
                 }
+                Event::ScheduledCreated { channel_id, root_id, message } => {
+                    self.schedule_creating = false;
+                    self.schedule_compose_open = false;
+                    self.schedule_error.clear();
+                    // Clear only the exact draft that was scheduled. New edits made while
+                    // the HTTP request was pending are never discarded.
+                    if root_id.is_empty() {
+                        if self.channel_id == channel_id && self.draft.trim() == message.trim() {
+                            self.draft.clear();
+                        }
+                        if self.drafts.get(&channel_id).is_some_and(|d| d.trim() == message.trim()) {
+                            self.drafts.remove(&channel_id);
+                        }
+                    } else {
+                        let key = format!("{channel_id}:{root_id}");
+                        if self.channel_id == channel_id && self.thread_id == root_id
+                            && self.thread_draft.trim() == message.trim() {
+                            self.thread_draft.clear();
+                        }
+                        if self.thread_drafts.get(&key).is_some_and(|d| d.trim() == message.trim()) {
+                            self.thread_drafts.remove(&key);
+                        }
+                    }
+                    self.schedule_message.clear();
+                    self.notice = "Отложенное сообщение создано на сервере".into();
+                    self.persist_drafts(true);
+                    if self.schedule_list_open && !self.scheduled_team.is_empty() {
+                        self.command(Command::LoadScheduledPosts(self.scheduled_team.clone()));
+                    }
+                }
+                Event::ScheduledPosts { team_id, posts } => {
+                    if team_id == self.scheduled_team {
+                        self.scheduled_loading = false;
+                        self.scheduled_posts = posts;
+                        self.schedule_error.clear();
+                    }
+                }
+                Event::ScheduledDeleted(id) => {
+                    self.scheduled_posts.retain(|item| item.id != id);
+                    self.scheduled_delete_confirm = None;
+                    self.notice = "Отложенное сообщение отменено на сервере".into();
+                }
+                Event::ScheduledError { is_create, message } => {
+                    if is_create { self.schedule_creating = false; }
+                    else { self.scheduled_loading = false; }
+                    self.schedule_error = message.chars().take(300).collect();
+                }
                 Event::Sent { in_thread } => {
                     if in_thread {
                         self.thread_drafts.remove(&self.thread_draft_key());
@@ -1110,6 +1185,12 @@ impl LiteApp {
                     self.thread_drafts.clear(); self.draft_scope.clear();
                     self.draft_restoring = false; self.draft_ready = false;
                     self.draft_browser_open = false; self.last_draft_snapshot.clear();
+                    self.schedule_compose_open = false; self.schedule_list_open = false;
+                    self.schedule_creating = false; self.scheduled_loading = false;
+                    self.schedule_message.clear(); self.schedule_channel.clear();
+                    self.schedule_root.clear(); self.schedule_error.clear();
+                    self.scheduled_posts.clear(); self.scheduled_team.clear();
+                    self.scheduled_delete_confirm = None;
                     self.my_handle.clear(); self.emoji_picker_post = None;
                     self.emoji_results.clear(); self.search_filters_open = false;
                     self.custom_gallery_open = false; self.custom_emojis.clear();
@@ -1464,6 +1545,35 @@ impl LiteApp {
         self.search_open = true; self.search_loading = true;
         self.switch_thread(String::new());
         self.command(Command::Search(terms));
+    }
+
+    fn open_schedule_composer(&mut self, thread: bool) {
+        let text = if thread { &self.thread_draft } else { &self.draft };
+        if text.trim().is_empty() || self.channel_id.is_empty() { return; }
+        let local = Local::now() + chrono::Duration::hours(1);
+        self.schedule_date = local.format("%Y-%m-%d").to_string();
+        self.schedule_time = local.format("%H:%M").to_string();
+        self.schedule_channel = self.channel_id.clone();
+        self.schedule_root = if thread { self.thread_id.clone() } else { String::new() };
+        self.schedule_message = text.clone();
+        self.schedule_error.clear();
+        self.schedule_creating = false;
+        self.schedule_compose_open = true;
+    }
+
+    fn open_scheduled_list(&mut self) {
+        let team = if self.team_id.is_empty() {
+            self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+        } else { self.team_id.clone() };
+        if team.is_empty() {
+            self.notice = "Сначала выбери команду".into();
+            return;
+        }
+        self.scheduled_team = team.clone();
+        self.scheduled_posts.clear();
+        self.scheduled_loading = true;
+        self.schedule_list_open = true;
+        self.command(Command::LoadScheduledPosts(team));
     }
 
     fn send(&mut self, thread: bool) {
@@ -1909,6 +2019,9 @@ impl LiteApp {
                         self.command(Command::LoadFollowedThreads(team_id));
                     } else { self.notice = "Сначала выбери команду".into(); }
                 }
+                if ui.small_button("Отложенные сообщения").on_hover_text("Отправка по расписанию на сервере").clicked() {
+                    self.open_scheduled_list();
+                }
                 ui.horizontal(|ui| {
                     if ui.small_button("+ Новый диалог").clicked() {
                         self.new_dm = !self.new_dm;
@@ -2325,6 +2438,7 @@ impl LiteApp {
         let pending = if thread { self.sending_thread } else { self.sending };
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let mut send = false;
+        let mut schedule = false;
         let mut attach = false;
         let mut active = false;
         let mut edited = false;
@@ -2369,6 +2483,10 @@ impl LiteApp {
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    if ui.add_enabled(!pending && !draft.trim().is_empty(),
+                        egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
+                        schedule = true;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(!pending && !draft.trim().is_empty(),
                             egui::Button::new("Отправить").fill(theme_color(self.dark, ACTIVE)))
@@ -2453,6 +2571,7 @@ impl LiteApp {
         if active && !pending && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
             send = true;
         }
+        if schedule { self.open_schedule_composer(thread); }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
@@ -2903,6 +3022,141 @@ impl LiteApp {
 
     fn overlays(&mut self, ctx: &egui::Context) {
         self.draft_browser(ctx);
+        if self.schedule_compose_open {
+            let mut open = true;
+            egui::Window::new("Запланировать отправку")
+                .open(&mut open).default_width(480.0).show(ctx, |ui| {
+                    let destination = self.channels.iter()
+                        .find(|ch| ch.id == self.schedule_channel)
+                        .map(|ch| ch.label(&self.users, &self.my_id))
+                        .unwrap_or_else(|| "Выбранный канал".to_owned());
+                    ui.label(format!("Куда: {destination}"));
+                    if !self.schedule_root.is_empty() {
+                        ui.weak("Ответ в треде");
+                    }
+                    ui.label("Текст сообщения");
+                    ui.add_enabled(!self.schedule_creating,
+                        egui::TextEdit::multiline(&mut self.schedule_message)
+                            .desired_rows(5).desired_width(f32::INFINITY));
+                    ui.horizontal(|ui| {
+                        ui.label("Дата");
+                        ui.add_enabled(!self.schedule_creating,
+                            egui::TextEdit::singleline(&mut self.schedule_date)
+                                .hint_text("ГГГГ-ММ-ДД").desired_width(120.0));
+                        ui.label("Время");
+                        ui.add_enabled(!self.schedule_creating,
+                            egui::TextEdit::singleline(&mut self.schedule_time)
+                                .hint_text("ЧЧ:ММ").desired_width(72.0));
+                    });
+                    ui.small("Используется местный часовой пояс Windows. После создания отправкой управляет Mattermost.");
+                    if !self.schedule_error.is_empty() {
+                        ui.colored_label(Color32::YELLOW, &self.schedule_error);
+                    }
+                    if self.schedule_creating { ui.spinner(); }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!self.schedule_creating && !self.schedule_message.trim().is_empty(),
+                            egui::Button::new("Запланировать")).clicked() {
+                            match parse_schedule_local(&self.schedule_date, &self.schedule_time,
+                                Utc::now().timestamp_millis()) {
+                                Ok(at) => {
+                                    self.schedule_error.clear();
+                                    self.schedule_creating = true;
+                                    self.command(Command::CreateScheduledPost {
+                                        channel_id: self.schedule_channel.clone(),
+                                        message: self.schedule_message.trim().to_owned(),
+                                        root_id: if self.schedule_root.is_empty() {
+                                            None
+                                        } else { Some(self.schedule_root.clone()) },
+                                        at
+                                    });
+                                }
+                                Err(err) => { self.schedule_error = err.to_owned(); }
+                            }
+                        }
+                        if ui.add_enabled(!self.schedule_creating, egui::Button::new("Отмена")).clicked() {
+                            self.schedule_compose_open = false;
+                        }
+                    });
+                    ui.weak("Возможность зависит от версии Mattermost (10.3+), настроек и лицензии сервера.");
+                });
+            if !open && !self.schedule_creating { self.schedule_compose_open = false; }
+        }
+        if self.schedule_list_open {
+            let mut open = true;
+            egui::Window::new("Отложенные сообщения")
+                .open(&mut open).default_width(570.0).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("Запланировано: {}", self.scheduled_posts.len()));
+                        if ui.small_button("Обновить").clicked() {
+                            self.scheduled_loading = true;
+                            self.schedule_error.clear();
+                            self.command(Command::LoadScheduledPosts(self.scheduled_team.clone()));
+                        }
+                    });
+                    if self.scheduled_loading { ui.spinner(); }
+                    if !self.schedule_error.is_empty() {
+                        ui.colored_label(Color32::YELLOW, &self.schedule_error);
+                    }
+                    let mut cancel = None;
+                    let mut go = None;
+                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                        if self.scheduled_posts.is_empty() && !self.scheduled_loading {
+                            ui.weak("Нет ожидающих сообщений или список недоступен на сервере.");
+                        }
+                        for item in &self.scheduled_posts {
+                            let label = self.channels.iter().find(|ch| ch.id == item.channel_id)
+                                .map(|ch| ch.label(&self.users, &self.my_id))
+                                .unwrap_or_else(|| "Канал".to_owned());
+                            let time = DateTime::<Utc>::from_timestamp_millis(item.scheduled_at)
+                                .map(|at| at.with_timezone(&Local)
+                                    .format("%d.%m.%Y %H:%M").to_string())
+                                .unwrap_or_else(|| "Время неизвестно".into());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(format!("{label} · {time}"));
+                                if !item.root_id.is_empty() { ui.weak("Тред"); }
+                            });
+                            ui.label(item.message.chars().take(200).collect::<String>());
+                            if !item.error_code.is_empty() {
+                                ui.colored_label(Color32::YELLOW, "Сообщение требует внимания на сервере");
+                            }
+                            ui.horizontal(|ui| {
+                                if self.channels.iter().any(|ch| ch.id == item.channel_id)
+                                    && ui.small_button("К каналу").clicked() {
+                                    go = Some(item.channel_id.clone());
+                                }
+                                if ui.small_button("Отменить отправку").clicked() {
+                                    cancel = Some((item.id.clone(),
+                                        item.message.chars().take(80).collect::<String>()));
+                                }
+                            });
+                            ui.separator();
+                        }
+                    });
+                    if let Some(id) = go { self.open_channel(id); }
+                    if let Some(item) = cancel { self.scheduled_delete_confirm = Some(item); }
+                    ui.small("Показаны первые 80 сообщений; история не хранится в оперативной памяти клиента.");
+                });
+            self.schedule_list_open = open;
+        }
+        if let Some((id, preview)) = self.scheduled_delete_confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Отменить запланированное сообщение?")
+                .open(&mut open).collapsible(false).show(ctx, |ui| {
+                    ui.label("Сообщение не будет отправлено в запланированное время:");
+                    ui.label(preview);
+                    ui.horizontal(|ui| {
+                        if ui.button("Отменить отправку").clicked() {
+                            self.command(Command::DeleteScheduledPost(id.clone()));
+                            self.scheduled_delete_confirm = None;
+                        }
+                        if ui.button("Назад").clicked() {
+                            self.scheduled_delete_confirm = None;
+                        }
+                    });
+                });
+            if !open { self.scheduled_delete_confirm = None; }
+        }
+
         if self.shortcuts_open {
             let mut open = true;
             egui::Window::new("Горячие клавиши")
@@ -3733,6 +3987,24 @@ mod tests {
         assert_eq!(super::next_zoom(1.0, 1), 1.1);
         assert_eq!(super::next_zoom(0.8, -1), 0.8);
         assert_eq!(super::next_zoom(1.6, 1), 1.6);
+    }
+
+    #[test]
+    fn schedule_parser_rejects_invalid_local_date_or_clock() {
+        let now = chrono::Local::now().timestamp_millis();
+        assert!(super::parse_schedule_local("not-a-date", "12:00", now).is_err());
+        assert!(super::parse_schedule_local("2026-13-55", "12:00", now).is_err());
+        assert!(super::parse_schedule_local("2026-12-01", "25:99", now).is_err());
+    }
+
+    #[test]
+    fn schedule_parser_accepts_local_time_in_two_days() {
+        let now = chrono::Local::now();
+        let day = now.date_naive() + chrono::Days::new(2);
+        let date = day.format("%Y-%m-%d").to_string();
+        let scheduled = super::parse_schedule_local(&date, "12:00", now.timestamp_millis())
+            .expect("local noon in two days should exist");
+        assert!(scheduled > now.timestamp_millis() + 60_000);
     }
 
     #[test]

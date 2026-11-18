@@ -1,9 +1,9 @@
-use std::{collections::{HashMap, HashSet}, time::Duration, path::Path};
+use std::{collections::{HashMap, HashSet}, time::Duration, path::Path, io::Read};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -211,6 +211,63 @@ impl Api {
     }
 
     pub fn user_labels(&self) -> HashMap<String, String> { self.user_cache.clone() }
+
+    /// Server-owned scheduling (Mattermost 10.3+, subject to server permissions/license).
+    /// No client timer, stored auth credentials or background retry loop.
+    pub fn create_scheduled_post(
+        &self, channel_id: &str, message: &str, root_id: Option<&str>, scheduled_at: i64
+    ) -> Result<()> {
+        safe_file_id(channel_id)?;
+        if let Some(root) = root_id { safe_file_id(root)?; }
+        let message = message.trim();
+        if message.is_empty() || message.len() > 16 * 1024 {
+            bail!("Запланированное сообщение должно содержать от 1 до 16 КиБ");
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        if scheduled_at < now + 60_000 || scheduled_at > now + 365_i64 * 86_400_000 {
+            bail!("Выберите время минимум через минуту и не более чем через год");
+        }
+        let _: ScheduledPost = self.post_json("/posts/schedule", &json!({
+            "channel_id": channel_id,
+            "message": message,
+            "root_id": root_id.unwrap_or(""),
+            "scheduled_at": scheduled_at
+        }))?;
+        Ok(())
+    }
+
+    pub fn scheduled_posts(&self, team_id: &str) -> Result<Vec<ScheduledPost>> {
+        safe_file_id(team_id)?;
+        // The endpoint returns a map of channel -> posts without pagination.
+        // Hard-cap response to 2 MiB before JSON deserialization to bound RAM.
+        const MAX_BYTES: u64 = 2 * 1024 * 1024;
+        let response = response_ok(self.client.get(self.url(&format!(
+            "/posts/scheduled/team/{team_id}?includeDirectChannels=true"
+        ))).bearer_auth(&self.token).send()
+            .context("Не удалось получить отложенные сообщения")?)?;
+        let mut bytes = Vec::new();
+        response.take(MAX_BYTES + 1).read_to_end(&mut bytes)
+            .context("Не удалось прочитать список отложенных сообщений")?;
+        if bytes.len() as u64 > MAX_BYTES {
+            bail!("Список отложенных сообщений слишком большой для Lite");
+        }
+        let grouped: HashMap<String, Vec<ScheduledPost>> =
+            serde_json::from_slice(&bytes).context("Некорректный ответ со списком сообщений")?;
+        let mut results: Vec<ScheduledPost> = grouped.into_values()
+            .flatten().filter(|post| !post.id.is_empty() && post.scheduled_at > 0)
+            .collect();
+        results.sort_by_key(|post| (post.scheduled_at, post.id.clone()));
+        results.truncate(80);
+        Ok(results)
+    }
+
+    pub fn delete_scheduled_post(&self, scheduled_id: &str) -> Result<()> {
+        safe_file_id(scheduled_id)?;
+        response_ok(self.client.delete(self.url(&format!("/posts/schedule/{scheduled_id}")))
+            .bearer_auth(&self.token).send()
+            .context("Не удалось отменить отложенное сообщение")?)?;
+        Ok(())
+    }
 
     pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
         let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
