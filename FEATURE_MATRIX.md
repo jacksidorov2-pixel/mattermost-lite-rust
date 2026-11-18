@@ -153,3 +153,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Windows notifications show the sender and a bounded plaintext excerpt by default, with a privacy toggle to hide text; no credentials or full messages are logged.
 - While Lite is running, clicking an OS toast navigates to its original post/thread and restores the window from tray, using bounded notification waiter threads.
 - Windows OS policy may suppress banners or activation; notifications after app exit require separate COM cold-start registration.
+
+### v0.28 custom emoji reliability and color
+- Emoji image requests now retire on success and failure, with retry cooldown instead of exhausted permanent queue slots.
+- Image/GIF caches evict old entries instead of permanently rejecting uncached corporate emoji after the first several dozen.
+- Corporate emoji referenced only in reactions are resolved and downloaded; gallery/picker render the same animated thumbnails used in messages.
+- Additional popular standard emoji use native colored vector fallback icons. Rare and complex Unicode emoji still depend on OS/toolkit font color rendering.
