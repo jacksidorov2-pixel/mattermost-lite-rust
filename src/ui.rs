@@ -250,6 +250,22 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
     }
 }
 
+fn next_unread_id(order: &[String], current: &str,
+    unread: &HashSet<String>, reverse: bool) -> Option<String> {
+    if order.is_empty() { return None; }
+    let len = order.len();
+    let start = order.iter().position(|id| id == current)
+        .unwrap_or(if reverse { 0 } else { len - 1 });
+    for step in 1..=len {
+        let index = if reverse { (start + len - (step % len)) % len }
+            else { (start + step) % len };
+        if order[index] != current && unread.contains(&order[index]) {
+            return Some(order[index].clone());
+        }
+    }
+    None
+}
+
 fn remember_channel(history: &mut Vec<String>, channel: &str) {
     if channel.is_empty() || history.last().is_some_and(|id| id == channel) {
         return;
@@ -1656,6 +1672,37 @@ impl LiteApp {
         }
     }
 
+    fn jump_unread_channel(&mut self, reverse: bool) {
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        if self.sidebar_team == self.team_id {
+            for category in &self.sidebar_categories {
+                for id in &category.channel_ids {
+                    if self.channels.iter().any(|ch| ch.id == *id
+                        && is_visible(ch, &self.team_id, "", false, false, &self.users, &self.my_id))
+                        && seen.insert(id.clone()) {
+                        order.push(id.clone());
+                    }
+                }
+            }
+        }
+        for ch in &self.channels {
+            if is_visible(ch, &self.team_id, "", false, false, &self.users, &self.my_id)
+                && seen.insert(ch.id.clone()) {
+                order.push(ch.id.clone());
+            }
+        }
+        let unread: HashSet<String> = self.channels.iter().filter(|ch|
+            self.membership.get(&ch.id).is_some_and(|m|
+                ch.total_msg_count > m.msg_count || m.mention_count > 0)
+        ).map(|ch| ch.id.clone()).collect();
+        if let Some(id) = next_unread_id(&order, &self.channel_id, &unread, reverse) {
+            self.open_channel(id);
+        } else {
+            self.notice = "Других непрочитанных каналов нет".into();
+        }
+    }
+
     fn go_back(&mut self) {
         if let Some(id) = self.nav_back.pop() {
             remember_channel(&mut self.nav_forward, &self.channel_id);
@@ -1996,6 +2043,10 @@ impl LiteApp {
                     if ui.add_enabled(!self.nav_forward.is_empty(),
                         egui::Button::new("›")).on_hover_text("Вперёд (Alt+→)").clicked() {
                         self.go_forward();
+                    }
+                    if ui.small_button("Непрочит. ↓")
+                        .on_hover_text("Следующий непрочитанный канал (Alt+Shift+↓)").clicked() {
+                        self.jump_unread_channel(false);
                     }
                     ui.add_space(7.0);
                     ui.add_space(5.0);
@@ -3417,6 +3468,7 @@ impl LiteApp {
                         ("Ctrl+K", "Поиск канала"),
                         ("Ctrl+F", "Поиск сообщений"),
                         ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
+                        ("Alt+Shift+↓ / ↑", "Следующий / предыдущий непрочитанный канал"),
                         ("Ctrl+Tab", "Следующий канал"),
                         ("Ctrl+Shift+Tab", "Предыдущий канал"),
                         ("Ctrl+J", "Открыть черновики"),
@@ -4065,7 +4117,7 @@ impl eframe::App for LiteApp {
             }
         }
         if self.connected {
-            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -4079,10 +4131,14 @@ impl eframe::App for LiteApp {
                     i.key_pressed(egui::Key::F1),
                     i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
                     i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
+                    i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::ArrowDown),
+                    i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::ArrowUp),
                 )
             });
             if back { self.go_back(); }
             if forward { self.go_forward(); }
+            if unread_next { self.jump_unread_channel(false); }
+            if unread_prev { self.jump_unread_channel(true); }
             if next { self.cycle_channel(false); }
             if prev { self.cycle_channel(true); }
             if drafts { self.draft_browser_open = true; }
@@ -4363,6 +4419,20 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn unread_channel_navigation_wraps_and_skips_read_channels() {
+        let order = vec!["alpha".to_string(), "bravo".to_string(),
+            "charlie".to_string(), "delta".to_string()];
+        let unread: std::collections::HashSet<String> =
+            ["bravo".to_string(), "delta".to_string()].into_iter().collect();
+        assert_eq!(super::next_unread_id(&order, "alpha", &unread, false), Some("bravo".into()));
+        assert_eq!(super::next_unread_id(&order, "bravo", &unread, false), Some("delta".into()));
+        assert_eq!(super::next_unread_id(&order, "alpha", &unread, true), Some("delta".into()));
+        assert_eq!(super::next_unread_id(&order, "delta", &unread, false), Some("bravo".into()));
+        assert_eq!(super::next_unread_id(&order, "bravo",
+            &["bravo".to_string()].into_iter().collect(), false), None);
     }
 
     #[test]
