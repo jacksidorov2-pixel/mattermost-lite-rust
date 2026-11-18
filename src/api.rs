@@ -362,16 +362,21 @@ impl Api {
         self.posts_page(channel_id, 0)
     }
 
-    pub fn posts_page(&mut self, channel_id: &str, page_number: usize) -> Result<Vec<Post>> {
-        // Bound the maximum history retrieved in one session.
-        if page_number > 20 { bail!("Превышен лимит страниц истории"); }
+    pub fn posts_page(&mut self, channel_id: &str, page_number: usize)
+        -> Result<(Vec<Post>, bool)> {
+        safe_file_id(channel_id)?;
+        // Bound requests per active channel, not the local in-memory window.
+        if page_number > 100 { bail!("Превышен предел страниц истории"); }
         let page: PostsPage = self.get(
             &format!("/channels/{channel_id}/posts?page={page_number}&per_page=60")
         )?;
+        // Some API pages contain only replies. The worker can advance past
+        // them instead of incorrectly treating them as the beginning of history.
+        let possibly_more = page.order.len() >= 60;
         let result: Vec<Post> = page.chronological().into_iter()
             .filter(Post::is_channel_root).collect();
         self.resolve_post_authors(&result)?;
-        Ok(result)
+        Ok((result, possibly_more))
     }
 
     pub fn posts_around(&mut self, channel_id: &str, post_id: &str) -> Result<Vec<Post>> {
