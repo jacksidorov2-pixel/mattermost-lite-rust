@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.30 status |
+| Area | Current v0.31 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -174,3 +174,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Local per-user JSON preserves theme, DM recent count, notification display/privacy toggles, close-to-tray, typing status and UI zoom between launches.
 - Maximum 4 KiB on read; invalid input falls back to defaults; only changed settings are written (debounced) and a final save happens on graceful exit.
 - Preferences store no credentials, token, server URL, user IDs, message body or attachment paths; authentication and drafts remain DPAPI-protected separately.
+
+## v0.31 — core UX bug fixes
+- Native color Twemoji 17 assets bundled through twemoji-assets (CC BY 4.0; see THIRD_PARTY_EMOJI.md), with fixed-size emoji textures, a 384-item cache and 24 new textures per frame. Replaces low-fidelity vector reaction icons and inconsistent system emoji in the picker/reactions and simple messages.
+- @-mention autocomplete starts at a single @, uses the active channel member list for empty prefix and server search for 1+ typed characters. Suggestions remain clickable when editor loses focus. Results are checked against current channel and query.
+- Plain HTTP/HTTPS URLs in posts are made clickable through CommonMark autolinks without changing inline/fenced code or accepting javascript:/ftp: destinations.
+- Send action moved to an independent right-aligned row outside wrapping toolbar so it remains visible in narrower windows and thread panels.
+- Some complex Markdown with embedded emoji may still depend on font fallback until rich-text inline image composition is extended; other native Mattermost features remain separate work.

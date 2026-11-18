@@ -35,7 +35,7 @@ pub enum Command {
     UpdateLinkBookmark { channel_id: String, bookmark_id: String, name: String, link: String },
     DeleteBookmark { channel_id: String, bookmark_id: String },
     ReorderBookmark { channel_id: String, bookmark_id: String, order: i64 },
-    SearchMentions(String),
+    SearchMentions { term: String, channel_id: String },
     ToggleFavorite { channel_id: String, enabled: bool },
     ToggleSaved { post_id: String, enabled: bool },
     LoadSaved,
@@ -119,7 +119,7 @@ pub enum Event {
     Jumped { channel_id: String, post_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     JumpedThread { channel_id: String, root_id: String, target_id: String,
         roots: Vec<Post>, replies: Vec<Post>, users: HashMap<String, String> },
-    MentionsFound(Vec<User>),
+    MentionsFound { term: String, channel_id: String, users: Vec<User> },
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
@@ -843,11 +843,20 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::SearchMentions(term)) => {
+            Ok(Command::SearchMentions { term, channel_id }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.search_users(&term) {
-                        Ok(users) => { let _ = events.send(Event::MentionsFound(users)); }
-                        Err(err) => { let _ = events.send(Event::Error(format!("Упоминания: {err}"))); }
+                    let result = if term.is_empty() {
+                        api.channel_users(&channel_id)
+                    } else { api.search_users(&term) };
+                    match result {
+                        Ok(users) => {
+                            let _ = events.send(Event::MentionsFound {
+                                term, channel_id, users
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!("Упоминания: {err}")));
+                        }
                     }
                 }
             }

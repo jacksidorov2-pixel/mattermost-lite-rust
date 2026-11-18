@@ -3,7 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -71,6 +71,7 @@ pub struct LiteApp {
     bookmark_name: String, bookmark_link: String,
     bookmark_edit_id: Option<String>, bookmark_delete_confirm: Option<(String, String)>,
     mention_users: Vec<User>, mention_query: String,
+    mention_active: bool, mention_context: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
@@ -115,6 +116,7 @@ pub struct LiteApp {
     file_requests: HashSet<String>,
     missing_files: HashSet<String>,
     markdown_cache: CommonMarkCache,
+    color_emojis: ColoredEmojiCache,
     notifications_enabled: bool,
     notifications_show_previews: bool,
     notification_click_tx: std::sync::mpsc::Sender<ToastTarget>,
@@ -199,6 +201,7 @@ impl Default for LiteApp {
             bookmark_name: String::new(), bookmark_link: String::new(),
             bookmark_edit_id: None, bookmark_delete_confirm: None,
             mention_users: vec![], mention_query: String::new(),
+            mention_active: false, mention_context: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
@@ -241,6 +244,7 @@ impl Default for LiteApp {
             file_infos: HashMap::new(), file_requests: HashSet::new(),
             missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
+            color_emojis: ColoredEmojiCache::default(),
             notifications_enabled: preferences.notifications_enabled,
             notifications_show_previews: preferences.notifications_show_previews,
             notification_click_tx, notification_click_rx,
@@ -582,15 +586,31 @@ fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, 
 }
 
 fn active_mention(text: &str) -> Option<String> {
+    // A single '@' must already show channel users; don't wait for a
+    // second character. The prefix is read only from the last token.
     if text.chars().last().is_some_and(char::is_whitespace) { return None; }
     let word = text.rsplit(char::is_whitespace).next()?;
     let name = word.strip_prefix('@')?;
-    if (2..=32).contains(&name.len()) &&
-        name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
+    if name.chars().count() <= 32
+        && name.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '_' || c == '-') {
         Some(name.to_owned())
     } else {
         None
     }
+}
+
+/// Replace only the active mention token; do not truncate other draft text.
+fn insert_mention(draft: &mut String, username: &str) -> bool {
+    if username.is_empty() || username.chars().count() > 64
+        || !username.chars().all(|c| c.is_ascii_alphanumeric()
+            || c == '.' || c == '_' || c == '-') {
+        return false;
+    }
+    if active_mention(draft).is_none() { return false; }
+    if let Some(idx) = draft.rfind('@') {
+        draft.replace_range(idx.., &format!("@{username} "));
+        true
+    } else { false }
 }
 
 fn emoji_symbol(name: &str) -> String {
@@ -765,9 +785,6 @@ fn paint_reaction_chip(
         painter.image(id, image,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE);
-    } else if native_icons::paint_colored_reaction(painter, emoji,
-        rect.left_center() + egui::vec2(18.0, 0.0)) {
-        // Colored vector emoji fits the same fixed-size chip as a PNG/GIF.
     } else {
         let text = readable_reaction(emoji, ui.ctx());
         let label = if text.chars().count() > 5 {
@@ -1322,8 +1339,11 @@ impl LiteApp {
                         "Обсуждение отслеживается".into()
                     } else { "Отслеживание прекращено".into() };
                 }
-                Event::MentionsFound(users) => {
-                    self.mention_users = users;
+                Event::MentionsFound { term, channel_id, users } => {
+                    if self.mention_active && self.mention_query == term
+                        && self.channel_id == channel_id {
+                        self.mention_users = users;
+                    }
                 }
                 Event::JumpedThread { channel_id, root_id, target_id, roots, replies, users } => {
                     if self.channel_id != channel_id {
@@ -1757,6 +1777,7 @@ impl LiteApp {
                     self.followed_has_more = false; self.followed_loading = false;
                     self.followed_unread_only = false;
                     self.mention_users.clear(); self.mention_query.clear();
+                    self.mention_active = false; self.mention_context.clear();
                     self.avatars.clear(); self.previews.clear();
                     self.image_view_id.clear(); self.image_view_loading = false;
                     self.image_view_texture = None; self.image_view_failed = false;
@@ -2678,6 +2699,10 @@ impl LiteApp {
                                 }
                             });
                             ui.small(&self.font_status);
+                            ui.separator();
+                            ui.small("Цветные эмодзи: Twemoji · CC BY 4.0");
+                            ui.hyperlink_to("Авторы и лицензия Twemoji",
+                                "https://creativecommons.org/licenses/by/4.0/");
                             if self.tray.is_some() {
                                 ui.separator();
                                 ui.checkbox(&mut self.close_to_tray,
@@ -3140,14 +3165,60 @@ impl LiteApp {
             });
     }
 
+    /// Render simple plain post text with the same high-quality color image
+    /// set used by reactions and picker. Complex Markdown stays on the
+    /// CommonMark path so links, tables, code and formatting remain intact.
+    fn show_plain_colored_message(&mut self, ui: &mut egui::Ui, message: &str) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        if message.contains("http://") || message.contains("https://")
+            || message.chars().any(|c|
+                matches!(c, '`' | '<' | '>' | '[' | ']' | '*' | '_' | '~' | '#'
+                    | '|' | '\\')) {
+            return false;
+        }
+        if !message.graphemes(true).any(color_emoji::available) { return false; }
+        // Never silently truncate a long message to the first 150 lines.
+        if message.lines().count() > 150 { return false; }
+        for line in message.lines() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let mut plain = String::new();
+                for glyph in line.graphemes(true) {
+                    if color_emoji::available(glyph) {
+                        if !plain.is_empty() {
+                            ui.label(std::mem::take(&mut plain));
+                        }
+                        if let Some(id) = self.color_emojis.texture(ui.ctx(), glyph) {
+                            ui.image((id, egui::vec2(19.0, 19.0)))
+                                .on_hover_text(glyph);
+                        } else {
+                            ui.label(glyph);
+                        }
+                    } else {
+                        plain.push_str(glyph);
+                    }
+                }
+                if !plain.is_empty() { ui.label(plain); }
+            });
+        }
+        true
+    }
+
     /// Render standard Markdown normally. For lines with resolved custom emoji,
     /// compose the surrounding Markdown fragments and small native image widgets.
     /// Fenced code is left untouched rather than treated as emoji markup.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
         let message = render_standard_emoji_shortcodes_with_fallback(source,
-            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
+            |symbol| color_emoji::available(symbol)
+                || font_support::emoji_supported(ui.ctx(), symbol));
         let message = readable_literal_emojis(&message,
-            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
+            |symbol| color_emoji::available(symbol)
+                || font_support::emoji_supported(ui.ctx(), symbol));
+        let message = crate::linkify::autolink_plain_urls(&message);
+        if !message.contains(" :") && !message.contains(':')
+            && self.show_plain_colored_message(ui, &message) {
+            return;
+        }
         if message.contains("`") || message.contains("~~~") {
             // Avoid interpreting code spans or fenced code as custom emojis.
             // Single-line inline-code outside a shortcode does not affect normal rendering.
@@ -3295,7 +3366,9 @@ impl LiteApp {
                                         .or_else(|| self.custom_emojis.iter()
                                             .find(|custom| custom.name == *emoji).map(|c| &c.id))
                                         .and_then(|id| self.emoji_texture(id, ui.ctx()))
-                                        .map(|texture| texture.id());
+                                        .map(|texture| texture.id())
+                                        .or_else(|| self.color_emojis.texture(
+                                            ui.ctx(), &emoji_symbol(emoji)));
                                     if paint_reaction_chip(ui, emoji, *count, *mine,
                                         image_id, self.dark).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), emoji.clone()));
@@ -3469,7 +3542,7 @@ impl LiteApp {
                         }
                     }
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (label, tooltip, snippet) in [
                         ("B", "Вставить жирный Markdown", "**жирный текст**"),
                         ("I", "Вставить курсив", "*курсив*"),
@@ -3492,10 +3565,20 @@ impl LiteApp {
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
                         schedule = true;
                     }
+                });
+                // Keep the primary action outside the wrapping formatting row.
+                // A narrow split-pane never pushes Send beyond the right edge.
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let available = ui.available_width().max(78.0);
                         if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
-                            egui::Button::new("Отправить").fill(theme_color(self.dark, ACTIVE)))
-                            .on_hover_text("Отправить").clicked() { send = true; }
+                            egui::Button::new("Отправить")
+                                .min_size(egui::vec2(available.min(112.0), 29.0))
+                                .fill(theme_color(self.dark, ACTIVE)))
+                            .on_hover_text("Отправить сообщение (Ctrl+Enter)")
+                            .clicked() {
+                            send = true;
+                        }
                     });
                 });
             });
@@ -3568,38 +3651,51 @@ impl LiteApp {
             ui.colored_label(Color32::YELLOW,
                 "Черновик длиннее 32 КиБ: текст останется в редакторе, но не сохранится между запусками");
         }
-        if active {
+        let mention_context = self.attachment_key(thread);
+        if active && !pending {
             let text = if thread { &self.thread_draft } else { &self.draft };
-            let current = active_mention(text).unwrap_or_default();
-            if current != self.mention_query {
-                self.mention_query = current.clone();
-                self.mention_users.clear();
-                if !current.is_empty() {
-                    self.command(Command::SearchMentions(current));
+            if let Some(prefix) = active_mention(text) {
+                if !self.mention_active || self.mention_query != prefix
+                    || self.mention_context != mention_context {
+                    self.mention_active = true;
+                    self.mention_query = prefix.clone();
+                    self.mention_context = mention_context.clone();
+                    self.mention_users.clear();
+                    self.command(Command::SearchMentions {
+                        term: prefix, channel_id: self.channel_id.clone()
+                    });
                 }
+            } else {
+                self.mention_active = false;
+                self.mention_query.clear();
+                self.mention_users.clear();
             }
-            let fragment = self.mention_query.to_lowercase();
-            if !fragment.is_empty() {
-                let mut selected: Option<String> = None;
-                ui.horizontal_wrapped(|ui| {
-                    for user in self.mention_users.iter().take(8) {
-                        if user.username.to_lowercase().contains(&fragment) {
-                            if ui.small_button(format!("@{}", user.username)).clicked() {
-                                selected = Some(user.username.clone());
-                            }
-                        }
+        }
+        // Editor focus moves to the suggestion button before the click is
+        // handled. Keep the list visible long enough to accept that click.
+        if self.mention_active && self.mention_context == mention_context && !pending {
+            let prefix = self.mention_query.to_lowercase();
+            let mut chosen: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Упомянуть:");
+                for user in self.mention_users.iter().filter(|u| {
+                    prefix.is_empty() || u.username.to_lowercase().contains(&prefix)
+                        || u.label().to_lowercase().contains(&prefix)
+                }).take(8) {
+                    if ui.small_button(format!("@{}", user.username))
+                        .on_hover_text(user.label()).clicked() {
+                        chosen = Some(user.username.clone());
                     }
-                });
-                if let Some(username) = selected {
-                    let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-                    if let Some(index) = draft.rfind('@') {
-                        draft.truncate(index);
-                        draft.push('@');
-                        draft.push_str(&username);
-                        draft.push(' ');
-                    }
+                }
+            });
+            if let Some(username) = chosen {
+                let text = if thread { &mut self.thread_draft } else { &mut self.draft };
+                if insert_mention(text, &username) {
+                    self.mention_active = false;
+                    self.mention_context.clear();
                     self.mention_query.clear();
                     self.mention_users.clear();
+                    self.persist_drafts(true);
                 }
             }
         }
@@ -3761,7 +3857,9 @@ impl LiteApp {
                 }
                 let posts = std::mem::take(&mut self.posts);
                 let mut action = None;
-                let height = (ui.available_height() - 126.0).max(160.0);
+                // Reserve enough vertical room for a wrapped formatting
+                // toolbar, send row and autocomplete even in compact windows.
+                let height = (ui.available_height() - 208.0).max(85.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                     action = self.posts_view(ui, &posts, false);
                 });
@@ -3867,7 +3965,9 @@ impl LiteApp {
                         .color(theme_color(self.dark, MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
-                    let height = (ui.available_height() - 126.0).max(150.0);
+                    // The narrow thread panel wraps formatting tools into
+                    // multiple rows; never clip its Send button at the bottom.
+                    let height = (ui.available_height() - 218.0).max(80.0);
                     ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                         action = self.posts_view(ui, &posts, true);
                     });
@@ -4486,6 +4586,7 @@ impl LiteApp {
                             ui.horizontal_wrapped(|ui| {
                                 for emoji in &matches {
                                     let Some(shortcode) = emoji.shortcode() else { continue; };
+                                    let icon = self.color_emojis.texture(ui.ctx(), emoji.as_str());
                                     let supported = font_support::emoji_supported(ui.ctx(), emoji.as_str());
                                     let caption = if supported {
                                         emoji.as_str().to_owned()
@@ -4493,13 +4594,16 @@ impl LiteApp {
                                         shortcode.chars().take(4).collect::<String>().to_uppercase()
                                     };
                                     let size = if supported { 23.0 } else { 11.0 };
-                                    let colored = native_icons::has_colored_reaction(shortcode);
                                     let response = ui.add_sized([41.0, 39.0],
                                         egui::Button::new(RichText::new(
-                                            if colored { String::new() } else { caption }).size(size)));
-                                    if colored {
-                                        native_icons::paint_colored_reaction(
-                                            ui.painter(), shortcode, response.rect.center());
+                                            if icon.is_some() { String::new() } else { caption }).size(size)));
+                                    if let Some(id) = icon {
+                                        ui.painter().image(id,
+                                            egui::Rect::from_center_size(
+                                                response.rect.center(), egui::vec2(27.0, 27.0)),
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                            Color32::WHITE);
                                     }
                                     if response.on_hover_text(format!(":{}: — {}",
                                         shortcode, emoji.name())).clicked() {
@@ -5012,6 +5116,7 @@ impl Drop for LiteApp {
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.color_emojis.begin_frame();
         if self.tray_hidden {
             // Do not rely solely on redraws of an invisible viewport to poll tray actions.
             ctx.request_repaint_after(Duration::from_millis(350));
@@ -5274,6 +5379,20 @@ mod tests {
     }
 
     #[test]
+    fn mention_prefix_and_completion_work_with_single_at_sign() {
+        assert_eq!(super::active_mention("@"), Some(String::new()));
+        assert_eq!(super::active_mention("привет @a"), Some("a".into()));
+        assert_eq!(super::active_mention("строка\n@user_name"), Some("user_name".into()));
+        assert_eq!(super::active_mention("строка\n@user "), None);
+        assert_eq!(super::active_mention("mail@example.org"), None);
+        let mut draft = "Привет @a".to_string();
+        assert!(super::insert_mention(&mut draft, "alice"));
+        assert_eq!(draft, "Привет @alice ");
+        assert!(!super::insert_mention(&mut draft, "foo"));
+        assert!(!super::insert_mention(&mut draft, "../invalid"));
+    }
+
+    #[test]
     fn toast_excerpt_truncates_multiline_and_protects_empty_message() {
         assert_eq!(super::toast_excerpt("Привет!\n\tВажный вопрос"),
             "Привет! Важный вопрос");
@@ -5352,7 +5471,7 @@ mod tests {
         assert_eq!(super::active_mention("Hi @alice"), Some("alice".into()));
         assert_eq!(super::active_mention("Hi @alice "), None);
         assert_eq!(super::active_mention("a@alice"), None);
-        assert_eq!(super::active_mention("test @"), None);
+        assert_eq!(super::active_mention("test @"), Some(String::new()));
     }
 
     #[test]
