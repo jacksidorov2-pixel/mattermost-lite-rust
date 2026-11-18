@@ -83,7 +83,8 @@ pub struct LiteApp {
     schedule_compose_open: bool, schedule_list_open: bool,
     schedule_channel: String, schedule_root: String, schedule_message: String,
     schedule_date: String, schedule_time: String, schedule_error: String,
-    schedule_creating: bool, scheduled_team: String, scheduled_loading: bool,
+    schedule_creating: bool, schedule_edit_post: Option<ScheduledPost>,
+    scheduled_team: String, scheduled_loading: bool,
     scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
@@ -187,7 +188,8 @@ impl Default for LiteApp {
             schedule_channel: String::new(), schedule_root: String::new(),
             schedule_message: String::new(), schedule_date: String::new(),
             schedule_time: String::new(), schedule_error: String::new(),
-            schedule_creating: false, scheduled_team: String::new(),
+            schedule_creating: false, schedule_edit_post: None,
+            scheduled_team: String::new(),
             scheduled_loading: false, scheduled_posts: Vec::new(),
             scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
@@ -246,6 +248,22 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
     } else {
         format!(":{name}:")
     }
+}
+
+fn next_unread_id(order: &[String], current: &str,
+    unread: &HashSet<String>, reverse: bool) -> Option<String> {
+    if order.is_empty() { return None; }
+    let len = order.len();
+    let start = order.iter().position(|id| id == current)
+        .unwrap_or(if reverse { 0 } else { len - 1 });
+    for step in 1..=len {
+        let index = if reverse { (start + len - (step % len)) % len }
+            else { (start + step) % len };
+        if order[index] != current && unread.contains(&order[index]) {
+            return Some(order[index].clone());
+        }
+    }
+    None
 }
 
 fn remember_channel(history: &mut Vec<String>, channel: &str) {
@@ -1187,6 +1205,7 @@ impl LiteApp {
                 }
                 Event::ScheduledCreated { channel_id, root_id, message } => {
                     self.schedule_creating = false;
+                    self.schedule_edit_post = None;
                     self.schedule_compose_open = false;
                     self.schedule_error.clear();
                     // Clear only the exact draft that was scheduled. New edits made while
@@ -1212,6 +1231,18 @@ impl LiteApp {
                     self.notice = "Отложенное сообщение создано на сервере".into();
                     self.persist_drafts(true);
                     if self.schedule_list_open && !self.scheduled_team.is_empty() {
+                        self.command(Command::LoadScheduledPosts(self.scheduled_team.clone()));
+                    }
+                }
+                Event::ScheduledUpdated(id) => {
+                    self.schedule_creating = false;
+                    self.schedule_compose_open = false;
+                    self.schedule_edit_post = None;
+                    self.schedule_error.clear();
+                    self.schedule_message.clear();
+                    self.notice = format!("Запланированное сообщение {} обновлено", &id.chars().take(8).collect::<String>());
+                    if self.schedule_list_open && !self.scheduled_team.is_empty() {
+                        self.scheduled_loading = true;
                         self.command(Command::LoadScheduledPosts(self.scheduled_team.clone()));
                     }
                 }
@@ -1270,6 +1301,7 @@ impl LiteApp {
                     self.draft_browser_open = false; self.last_draft_snapshot.clear();
                     self.schedule_compose_open = false; self.schedule_list_open = false;
                     self.schedule_creating = false; self.scheduled_loading = false;
+                    self.schedule_edit_post = None;
                     self.schedule_message.clear(); self.schedule_channel.clear();
                     self.schedule_root.clear(); self.schedule_error.clear();
                     self.scheduled_posts.clear(); self.scheduled_team.clear();
@@ -1640,6 +1672,37 @@ impl LiteApp {
         }
     }
 
+    fn jump_unread_channel(&mut self, reverse: bool) {
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        if self.sidebar_team == self.team_id {
+            for category in &self.sidebar_categories {
+                for id in &category.channel_ids {
+                    if self.channels.iter().any(|ch| ch.id == *id
+                        && is_visible(ch, &self.team_id, "", false, false, &self.users, &self.my_id))
+                        && seen.insert(id.clone()) {
+                        order.push(id.clone());
+                    }
+                }
+            }
+        }
+        for ch in &self.channels {
+            if is_visible(ch, &self.team_id, "", false, false, &self.users, &self.my_id)
+                && seen.insert(ch.id.clone()) {
+                order.push(ch.id.clone());
+            }
+        }
+        let unread: HashSet<String> = self.channels.iter().filter(|ch|
+            self.membership.get(&ch.id).is_some_and(|m|
+                ch.total_msg_count > m.msg_count || m.mention_count > 0)
+        ).map(|ch| ch.id.clone()).collect();
+        if let Some(id) = next_unread_id(&order, &self.channel_id, &unread, reverse) {
+            self.open_channel(id);
+        } else {
+            self.notice = "Других непрочитанных каналов нет".into();
+        }
+    }
+
     fn go_back(&mut self) {
         if let Some(id) = self.nav_back.pop() {
             remember_channel(&mut self.nav_forward, &self.channel_id);
@@ -1707,6 +1770,28 @@ impl LiteApp {
         self.schedule_message = text.clone();
         self.schedule_error.clear();
         self.schedule_creating = false;
+        self.schedule_edit_post = None;
+        self.schedule_compose_open = true;
+    }
+
+    fn open_schedule_editor(&mut self, post: ScheduledPost) {
+        if !post.can_edit_as_text() || post.user_id != self.my_id {
+            self.notice = "Это сообщение нельзя безопасно редактировать в Lite".into();
+            return;
+        }
+        let Some(time) = DateTime::<Utc>::from_timestamp_millis(post.scheduled_at) else {
+            self.notice = "Время запланированного сообщения некорректно".into();
+            return;
+        };
+        let local = time.with_timezone(&Local);
+        self.schedule_channel = post.channel_id.clone();
+        self.schedule_root = post.root_id.clone();
+        self.schedule_message = post.message.clone();
+        self.schedule_date = local.format("%Y-%m-%d").to_string();
+        self.schedule_time = local.format("%H:%M").to_string();
+        self.schedule_error.clear();
+        self.schedule_creating = false;
+        self.schedule_edit_post = Some(post);
         self.schedule_compose_open = true;
     }
 
@@ -1958,6 +2043,10 @@ impl LiteApp {
                     if ui.add_enabled(!self.nav_forward.is_empty(),
                         egui::Button::new("›")).on_hover_text("Вперёд (Alt+→)").clicked() {
                         self.go_forward();
+                    }
+                    if ui.small_button("Непрочит. ↓")
+                        .on_hover_text("Следующий непрочитанный канал (Alt+Shift+↓)").clicked() {
+                        self.jump_unread_channel(false);
                     }
                     ui.add_space(7.0);
                     ui.add_space(5.0);
@@ -3216,7 +3305,9 @@ impl LiteApp {
         self.draft_browser(ctx);
         if self.schedule_compose_open {
             let mut open = true;
-            egui::Window::new("Запланировать отправку")
+            egui::Window::new(if self.schedule_edit_post.is_some() {
+                "Изменить запланированное сообщение"
+            } else { "Запланировать отправку" })
                 .open(&mut open).default_width(480.0).show(ctx, |ui| {
                     let destination = self.channels.iter()
                         .find(|ch| ch.id == self.schedule_channel)
@@ -3247,20 +3338,28 @@ impl LiteApp {
                     if self.schedule_creating { ui.spinner(); }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!self.schedule_creating && !self.schedule_message.trim().is_empty(),
-                            egui::Button::new("Запланировать")).clicked() {
+                            egui::Button::new(if self.schedule_edit_post.is_some() {
+                                "Сохранить изменения"
+                            } else { "Запланировать" })).clicked() {
                             match parse_schedule_local(&self.schedule_date, &self.schedule_time,
                                 Utc::now().timestamp_millis()) {
                                 Ok(at) => {
                                     self.schedule_error.clear();
                                     self.schedule_creating = true;
-                                    self.command(Command::CreateScheduledPost {
-                                        channel_id: self.schedule_channel.clone(),
-                                        message: self.schedule_message.trim().to_owned(),
-                                        root_id: if self.schedule_root.is_empty() {
-                                            None
-                                        } else { Some(self.schedule_root.clone()) },
-                                        at
-                                    });
+                                    if let Some(post) = self.schedule_edit_post.clone() {
+                                        self.command(Command::UpdateScheduledPost {
+                                            post, message: self.schedule_message.trim().to_owned(), at
+                                        });
+                                    } else {
+                                        self.command(Command::CreateScheduledPost {
+                                            channel_id: self.schedule_channel.clone(),
+                                            message: self.schedule_message.trim().to_owned(),
+                                            root_id: if self.schedule_root.is_empty() {
+                                                None
+                                            } else { Some(self.schedule_root.clone()) },
+                                            at
+                                        });
+                                    }
                                 }
                                 Err(err) => { self.schedule_error = err.to_owned(); }
                             }
@@ -3269,9 +3368,15 @@ impl LiteApp {
                             self.schedule_compose_open = false;
                         }
                     });
+                    if self.schedule_edit_post.is_some() {
+                        ui.weak("Изменяются только текст и время. Канал, обсуждение и остальные параметры сохраняются.");
+                    }
                     ui.weak("Возможность зависит от версии Mattermost (10.3+), настроек и лицензии сервера.");
                 });
-            if !open && !self.schedule_creating { self.schedule_compose_open = false; }
+            if !open && !self.schedule_creating {
+                self.schedule_compose_open = false;
+                self.schedule_edit_post = None;
+            }
         }
         if self.schedule_list_open {
             let mut open = true;
@@ -3290,6 +3395,7 @@ impl LiteApp {
                         ui.colored_label(Color32::YELLOW, &self.schedule_error);
                     }
                     let mut cancel = None;
+                    let mut edit = None;
                     let mut go = None;
                     egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
                         if self.scheduled_posts.is_empty() && !self.scheduled_loading {
@@ -3316,6 +3422,10 @@ impl LiteApp {
                                     && ui.small_button("К каналу").clicked() {
                                     go = Some(item.channel_id.clone());
                                 }
+                                if item.can_edit_as_text() && item.user_id == self.my_id
+                                    && ui.small_button("Изменить").clicked() {
+                                    edit = Some(item.clone());
+                                }
                                 if ui.small_button("Отменить отправку").clicked() {
                                     cancel = Some((item.id.clone(),
                                         item.message.chars().take(80).collect::<String>()));
@@ -3325,6 +3435,7 @@ impl LiteApp {
                         }
                     });
                     if let Some(id) = go { self.open_channel(id); }
+                    if let Some(item) = edit { self.open_schedule_editor(item); }
                     if let Some(item) = cancel { self.scheduled_delete_confirm = Some(item); }
                     ui.small("Показаны первые 80 сообщений; история не хранится в оперативной памяти клиента.");
                 });
@@ -3357,6 +3468,7 @@ impl LiteApp {
                         ("Ctrl+K", "Поиск канала"),
                         ("Ctrl+F", "Поиск сообщений"),
                         ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
+                        ("Alt+Shift+↓ / ↑", "Следующий / предыдущий непрочитанный канал"),
                         ("Ctrl+Tab", "Следующий канал"),
                         ("Ctrl+Shift+Tab", "Предыдущий канал"),
                         ("Ctrl+J", "Открыть черновики"),
@@ -4005,7 +4117,7 @@ impl eframe::App for LiteApp {
             }
         }
         if self.connected {
-            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -4019,10 +4131,14 @@ impl eframe::App for LiteApp {
                     i.key_pressed(egui::Key::F1),
                     i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
                     i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
+                    i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::ArrowDown),
+                    i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::ArrowUp),
                 )
             });
             if back { self.go_back(); }
             if forward { self.go_forward(); }
+            if unread_next { self.jump_unread_channel(false); }
+            if unread_prev { self.jump_unread_channel(true); }
             if next { self.cycle_channel(false); }
             if prev { self.cycle_channel(true); }
             if drafts { self.draft_browser_open = true; }
@@ -4303,6 +4419,20 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn unread_channel_navigation_wraps_and_skips_read_channels() {
+        let order = vec!["alpha".to_string(), "bravo".to_string(),
+            "charlie".to_string(), "delta".to_string()];
+        let unread: std::collections::HashSet<String> =
+            ["bravo".to_string(), "delta".to_string()].into_iter().collect();
+        assert_eq!(super::next_unread_id(&order, "alpha", &unread, false), Some("bravo".into()));
+        assert_eq!(super::next_unread_id(&order, "bravo", &unread, false), Some("delta".into()));
+        assert_eq!(super::next_unread_id(&order, "alpha", &unread, true), Some("delta".into()));
+        assert_eq!(super::next_unread_id(&order, "delta", &unread, false), Some("bravo".into()));
+        assert_eq!(super::next_unread_id(&order, "bravo",
+            &["bravo".to_string()].into_iter().collect(), false), None);
     }
 
     #[test]
