@@ -1,5 +1,5 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, UserStatus, CustomEmoji, ChannelBookmark}, realtime::{self, Signal}};
+use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, UserStatus, CustomEmoji, ChannelBookmark, ScheduledPost}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -46,6 +46,9 @@ pub enum Command {
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
     Send { channel_id: String, message: String, root_id: Option<String> },
+    CreateScheduledPost { channel_id: String, message: String, root_id: Option<String>, at: i64 },
+    LoadScheduledPosts(String),
+    DeleteScheduledPost(String),
     Typing { channel_id: String, root_id: String },
     RefreshChannels,
     LoadSidebarCategories(String),
@@ -114,6 +117,9 @@ pub enum Event {
     FollowedThreads { team_id: String, threads: Vec<FollowedThread> },
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
     Sent { in_thread: bool },
+    ScheduledCreated { channel_id: String, root_id: String, message: String },
+    ScheduledPosts { team_id: String, posts: Vec<ScheduledPost> },
+    ScheduledDeleted(String),
     Disconnected,
     BackgroundPost { channel_id: String, mentioned: bool, direct: bool },
     Typing { channel_id: String, user_id: String, root_id: String },
@@ -875,6 +881,48 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Отправка: {err}"))); }
+                    }
+                }
+            }
+            Ok(Command::CreateScheduledPost { channel_id, message, root_id, at }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.create_scheduled_post(&channel_id, &message, root_id.as_deref(), at) {
+                        Ok(()) => {
+                            let _ = events.send(Event::ScheduledCreated {
+                                channel_id, root_id: root_id.unwrap_or_default(), message
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!(
+                                "Отложенная отправка: {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(Command::LoadScheduledPosts(team_id)) => {
+                if let Some(api) = api.as_ref() {
+                    match api.scheduled_posts(&team_id) {
+                        Ok(posts) => {
+                            let _ = events.send(Event::ScheduledPosts { team_id, posts });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!(
+                                "Отложенные сообщения недоступны (сервер 10.3+ и соответствующие права): {err}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(Command::DeleteScheduledPost(id)) => {
+                if let Some(api) = api.as_ref() {
+                    match api.delete_scheduled_post(&id) {
+                        Ok(()) => { let _ = events.send(Event::ScheduledDeleted(id)); }
+                        Err(err) => {
+                            let _ = events.send(Event::Error(format!(
+                                "Отмена отложенного сообщения: {err}"
+                            )));
+                        }
                     }
                 }
             }
