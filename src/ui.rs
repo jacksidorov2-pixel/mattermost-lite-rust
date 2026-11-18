@@ -4457,6 +4457,20 @@ impl LiteApp {
                     }
                 });
                 ui.separator();
+                if self.account_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Считываем персональные настройки с Mattermost…");
+                    });
+                }
+                if !self.account_error.is_empty() {
+                    ui.colored_label(theme_color(self.dark, MUTED),
+                        format!("Настройки сервера: {}", self.account_error));
+                    ui.weak("Это может быть ограничение корпоративной политики или временная ошибка сети.");
+                }
+                if !self.account_notice.is_empty() {
+                    ui.label(&self.account_notice);
+                }
                 egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
                     match self.user_settings_tab {
                         0 => {
@@ -4487,7 +4501,32 @@ impl LiteApp {
                             if ui.button("Задать пользовательский статус…").clicked() {
                                 self.custom_open = true;
                             }
-                            ui.weak("Изменение пароля и корпоративной учётной записи подчинено правилам сервера.");
+                            ui.separator();
+                            ui.heading("Редактирование моего профиля");
+                            ui.weak("Изменения отправляются только от твоей учётной записи. Доступность полей зависит от политики Mattermost.");
+                            ui.add_enabled_ui(self.account_user.is_some()
+                                && !self.account_loading && !self.account_saving, |ui| {
+                                ui.label("Псевдоним");
+                                ui.add(egui::TextEdit::singleline(&mut self.account_nickname)
+                                    .desired_width(320.0));
+                                ui.label("Должность");
+                                ui.add(egui::TextEdit::singleline(&mut self.account_position)
+                                    .desired_width(320.0));
+                                let changed = self.account_user.as_ref().is_some_and(|user|
+                                    user.nickname != self.account_nickname
+                                        || user.position != self.account_position);
+                                if ui.add_enabled(changed,
+                                    egui::Button::new("Сохранить профиль на сервере")).clicked() {
+                                    self.account_saving = true;
+                                    self.account_error.clear();
+                                    self.account_notice.clear();
+                                    self.command(Command::SaveMyProfile {
+                                        nickname: self.account_nickname.clone(),
+                                        position: self.account_position.clone(),
+                                    });
+                                }
+                            });
+                            ui.weak("Имя входа, пароль, email, права и MFA здесь не изменяются.");
                         }
                         1 => {
                             ui.heading("Уведомления");
@@ -4504,7 +4543,77 @@ impl LiteApp {
                                     "Тест уведомлений Windows".into(), None, true);
                             }
                             ui.separator();
-                            ui.weak("Уведомления отдельных каналов настраиваются в меню канала. Глобальные push, мобильные и email-настройки управляются сервером Mattermost.");
+                            ui.heading("Персональные уведомления Mattermost");
+                            ui.weak("Читаются и сохраняются через API под текущим пользователем. Административный доступ не требуется; сервер может запрещать некоторые изменения.");
+                            ui.add_enabled_ui(self.account_user.is_some()
+                                && !self.account_loading && !self.account_saving, |ui| {
+                                ui.label("Настольные уведомления (общее правило)");
+                                egui::ComboBox::from_id_salt("account_global_desktop")
+                                    .selected_text(match self.account_desktop.as_str() {
+                                        "mention" => "Только упоминания и личные сообщения",
+                                        "none" => "Выключены",
+                                        _ => "Все сообщения",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.account_desktop,
+                                            "all".into(), "Все сообщения");
+                                        ui.selectable_value(&mut self.account_desktop,
+                                            "mention".into(), "Только упоминания и ЛС");
+                                        ui.selectable_value(&mut self.account_desktop,
+                                            "none".into(), "Выключены");
+                                    });
+                                ui.label("Письма на почту (если разрешены администратором)");
+                                egui::ComboBox::from_id_salt("account_global_email")
+                                    .selected_text(if self.account_email == "true" {
+                                        "Разрешены"
+                                    } else { "Выключены" })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.account_email,
+                                            "true".into(), "Разрешены");
+                                        ui.selectable_value(&mut self.account_email,
+                                            "false".into(), "Выключены");
+                                    });
+                                ui.label("Мобильные push-уведомления (если подключено приложение)");
+                                egui::ComboBox::from_id_salt("account_global_push")
+                                    .selected_text(match self.account_push.as_str() {
+                                        "all" => "Все сообщения",
+                                        "none" => "Выключены",
+                                        _ => "Только упоминания и ЛС",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.account_push,
+                                            "all".into(), "Все сообщения");
+                                        ui.selectable_value(&mut self.account_push,
+                                            "mention".into(), "Только упоминания и ЛС");
+                                        ui.selectable_value(&mut self.account_push,
+                                            "none".into(), "Выключены");
+                                    });
+                                let changed = self.account_user.as_ref().is_some_and(|user|
+                                    user.notify_props.get("desktop").map(String::as_str)
+                                        != Some(self.account_desktop.as_str())
+                                    || user.notify_props.get("email").map(String::as_str)
+                                        != Some(self.account_email.as_str())
+                                    || user.notify_props.get("push").map(String::as_str)
+                                        != Some(self.account_push.as_str()));
+                                if ui.add_enabled(changed,
+                                    egui::Button::new("Сохранить уведомления на сервере")).clicked() {
+                                    self.account_saving = true;
+                                    self.account_error.clear();
+                                    self.account_notice.clear();
+                                    self.command(Command::SaveMyNotifications {
+                                        desktop: self.account_desktop.clone(),
+                                        email: self.account_email.clone(),
+                                        push: self.account_push.clone(),
+                                    });
+                                }
+                            });
+                            if ui.button("Перечитать настройки с сервера").clicked() {
+                                self.account_loading = true;
+                                self.account_error.clear();
+                                self.account_notice.clear();
+                                self.command(Command::LoadMyProfile);
+                            }
+                            ui.weak("Уведомления отдельных каналов настраиваются в меню канала. Настройка локальных Windows-уведомлений выше действует только в Mattermost Lite.");
                         }
                         2 => {
                             ui.heading("Отображение сообщений");
