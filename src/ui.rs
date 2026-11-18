@@ -1799,18 +1799,46 @@ impl LiteApp {
         }
     }
 
+    fn emoji_needs_asset(&self, id: &str) -> bool {
+        !id.is_empty()
+            && !self.emoji_images.contains_key(id)
+            && !self.emoji_animations.contains_key(id)
+            && !self.emoji_image_requested.contains(id)
+            && !self.emoji_image_failed.get(id)
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+    }
+
+    fn queue_emoji_asset(&mut self, id: String) {
+        if self.emoji_image_requested.len() < 32 && self.emoji_needs_asset(&id) {
+            self.emoji_image_failed.remove(&id);
+            self.emoji_image_requested.insert(id.clone());
+            self.command(Command::LoadEmojiImage(id));
+        }
+    }
+
     fn schedule_images(&mut self, posts: &[Post]) {
         let mut names = Vec::new();
         let mut image_ids = Vec::new();
         // Prefer the newest visible messages, not the oldest loaded history.
         for post in posts.iter().rev().take(90) {
-            for name in shortcode_candidates(&post.message) {
+            let mut candidates = shortcode_candidates(&post.message);
+            for reaction in post.metadata.reactions.iter().take(24) {
+                if emojis::get_by_shortcode(&reaction.emoji_name).is_none()
+                    && !candidates.contains(&reaction.emoji_name) {
+                    candidates.push(reaction.emoji_name.clone());
+                }
+            }
+            for name in candidates {
                 if let Some(id) = self.inline_emoji.get(&name) {
-                    if self.emoji_image_requested.len() < 96
-                        && self.emoji_image_requested.insert(id.clone()) {
+                    if image_ids.len() < 32 && self.emoji_needs_asset(id)
+                        && !image_ids.contains(id) {
                         image_ids.push(id.clone());
                     }
-                } else if self.inline_emoji_requested.len() < 96
+                } else if names.len() < 32
+                    && self.inline_emoji_requested.len() < 32
+                    && !self.inline_emoji_requested.contains(&name)
+                    && !self.inline_emoji_failed.get(&name)
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
                     && self.inline_emoji_requested.insert(name.clone()) {
                     names.push(name);
                 }
@@ -1819,7 +1847,7 @@ impl LiteApp {
         for chunk in names.chunks(8) {
             self.command(Command::ResolveInlineEmojis(chunk.to_vec()));
         }
-        for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
+        for id in image_ids { self.queue_emoji_asset(id); }
         for post in posts.iter().rev().take(90) {
             self.request_avatar(&post.user_id);
         }
@@ -3798,8 +3826,8 @@ impl LiteApp {
                         ui.horizontal_wrapped(|ui| {
                             if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
                                 ui.image((texture.id(), egui::vec2(34.0, 34.0)));
-                            } else if self.emoji_image_requested.len() + load_ids.len() < 48
-                                && !self.emoji_image_requested.contains(&emoji.id) {
+                            } else if self.emoji_image_requested.len() + load_ids.len() < 32
+                                && self.emoji_needs_asset(&emoji.id) {
                                 load_ids.push(emoji.id.clone());
                             }
                             ui.strong(format!(":{}:", emoji.name));
@@ -3821,9 +3849,7 @@ impl LiteApp {
                 if let Some(id) = open_creator { self.command(Command::LoadUserProfile(id)); }
                 if let Some(item) = delete { self.emoji_delete_confirm = Some(item); }
                 for id in load_ids {
-                    if self.emoji_image_requested.insert(id.clone()) {
-                        self.command(Command::LoadEmojiImage(id));
-                    }
+                    self.queue_emoji_asset(id);
                 }
                 ui.horizontal(|ui| {
                     if ui.add_enabled(self.custom_emoji_page > 0,
@@ -4391,10 +4417,10 @@ impl LiteApp {
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                             for emoji in page_items.iter().take(60) {
                                 ui.horizontal(|ui| {
-                                    if let Some(texture) = self.emoji_images.get(&emoji.id) {
+                                    if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
                                         ui.image((texture.id(), egui::vec2(29.0, 29.0)));
-                                    } else if self.emoji_image_requested.len() + load_ids.len() < 50
-                                        && !self.emoji_image_requested.contains(&emoji.id) {
+                                    } else if self.emoji_image_requested.len() + load_ids.len() < 32
+                                        && self.emoji_needs_asset(&emoji.id) {
                                         load_ids.push(emoji.id.clone());
                                     }
                                     if ui.button(format!(":{}:", emoji.name)).clicked() {
@@ -4410,9 +4436,7 @@ impl LiteApp {
                         });
                     }
                     for id in load_ids {
-                        if self.emoji_image_requested.insert(id.clone()) {
-                            self.command(Command::LoadEmojiImage(id));
-                        }
+                        self.queue_emoji_asset(id);
                     }
                     if let Some(name) = selected {
                         self.command(Command::React { post_id: post_id.clone(), emoji: name });
