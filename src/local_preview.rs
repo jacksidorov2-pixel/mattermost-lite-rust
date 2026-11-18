@@ -120,6 +120,7 @@ mod tests {
             "mattermost-lite-large-{}-{suffix}.png", std::process::id()));
         let file = fs::File::create(&path).unwrap();
         file.set_len(MAX_INPUT_BYTES + 1).unwrap();
+        drop(file); // Windows denies deleting an open file.
         assert!(decode(&path).is_none());
         fs::remove_file(&path).unwrap();
     }
