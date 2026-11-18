@@ -53,7 +53,7 @@ pub enum Command {
     Typing { channel_id: String, root_id: String },
     RefreshChannels,
     LoadSidebarCategories(String),
-    SetSidebarCategoryCollapsed { team_id: String, category: SidebarCategory, collapsed: bool },
+    SetSidebarCategoryCollapsed { team_id: String, category_id: String, collapsed: bool },
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
@@ -1045,17 +1045,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::SetSidebarCategoryCollapsed { team_id, category, collapsed }) => {
+            Ok(Command::SetSidebarCategoryCollapsed { team_id, category_id, collapsed }) => {
                 if let Some(api) = api.as_ref() {
-                    match api.set_sidebar_collapsed(&team_id, &category, collapsed) {
+                    match api.set_sidebar_collapsed(&team_id, &category_id, collapsed) {
                         Ok(()) => {
                             let _ = events.send(Event::SidebarCategoryCollapseSaved {
-                                team_id, category_id: category.id, collapsed
+                                team_id, category_id, collapsed
                             });
                         }
                         Err(err) => {
                             let _ = events.send(Event::SidebarCategoryCollapseFailed {
-                                team_id, category_id: category.id,
+                                team_id, category_id,
                                 message: format!("Состояние раздела не сохранено на сервере: {err}")
                             });
                         }
