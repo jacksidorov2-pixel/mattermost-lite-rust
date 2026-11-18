@@ -106,6 +106,9 @@ pub struct LiteApp {
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
+    user_settings_open: bool, user_settings_tab: usize,
+    compact_messages: bool, show_image_previews: bool,
+    show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
     image_view_id: String, image_view_zoom: f32, image_view_loading: bool,
@@ -240,6 +243,12 @@ impl Default for LiteApp {
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: preferences.dark,
+            user_settings_open: false, user_settings_tab: 0,
+            compact_messages: preferences.compact_messages,
+            show_image_previews: preferences.show_image_previews,
+            show_system_messages: preferences.show_system_messages,
+            show_avatars: preferences.show_avatars,
+            clock_24h: preferences.clock_24h,
             avatars: HashMap::new(), previews: HashMap::new(),
             image_view_id: String::new(), image_view_zoom: 1.0, image_view_loading: false,
             image_view_texture: None, image_view_failed: false,
@@ -420,8 +429,13 @@ fn parse_schedule_local(date: &str, clock: &str, now_ms: i64) -> Result<i64, &'s
 }
 
 fn time_label(timestamp: i64) -> String {
+    format_time(timestamp, true)
+}
+
+fn format_time(timestamp: i64, use_24h: bool) -> String {
     DateTime::<Utc>::from_timestamp_millis(timestamp)
-        .map(|date| date.with_timezone(&Local).format("%H:%M").to_string())
+        .map(|date| date.with_timezone(&Local)
+            .format(if use_24h { "%H:%M" } else { "%I:%M %p" }).to_string())
         .unwrap_or_default()
 }
 
@@ -997,6 +1011,11 @@ impl LiteApp {
             close_to_tray: self.close_to_tray,
             send_typing_enabled: self.send_typing_enabled,
             zoom_factor: self.zoom_factor,
+            compact_messages: self.compact_messages,
+            show_image_previews: self.show_image_previews,
+            show_system_messages: self.show_system_messages,
+            show_avatars: self.show_avatars,
+            clock_24h: self.clock_24h,
         }.normalized()
     }
 
@@ -1569,7 +1588,8 @@ impl LiteApp {
                             self.file_infos.remove(&old);
                         }
                     }
-                    if info.previewable() && !self.previews.contains_key(&info.id)
+                    if self.show_image_previews
+                        && info.previewable() && !self.previews.contains_key(&info.id)
                         && !self.preview_failures.get(&info.id)
                             .is_some_and(|when| when.elapsed() < Duration::from_secs(90))
                         && self.preview_requests.len() < 15
@@ -2688,6 +2708,12 @@ impl LiteApp {
                         } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
                         ui.colored_label(status_color, "●").on_hover_text(status_name);
                         ui.menu_button(format!("{display_name}"), |ui| {
+                            if ui.button("Настройки пользователя…").clicked() {
+                                self.user_settings_open = true;
+                                self.user_settings_tab = 0;
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             ui.checkbox(&mut self.send_typing_enabled,
                                 "Показывать другим, когда я печатаю");
                             ui.checkbox(&mut self.notifications_enabled,
@@ -3329,6 +3355,7 @@ impl LiteApp {
                 // System events (join/leave/add/remove/rename) must not look
                 // like user-authored chat messages with avatars and actions.
                 if post.is_system() {
+                    if !self.show_system_messages { continue; }
                     ui.add_space(3.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(post.system_summary())
@@ -3341,10 +3368,14 @@ impl LiteApp {
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
-                    if let Some(avatar) = self.avatars.get(&post.user_id) {
-                        ui.image((avatar.id(), egui::vec2(31.0, 31.0)));
-                    } else {
-                        draw_avatar(ui, &user, &post.user_id);
+                    if self.show_avatars {
+                        if let Some(avatar) = self.avatars.get(&post.user_id) {
+                            ui.image((avatar.id(), egui::vec2(
+                                if self.compact_messages { 25.0 } else { 31.0 },
+                                if self.compact_messages { 25.0 } else { 31.0 })));
+                        } else {
+                            draw_avatar(ui, &user, &post.user_id);
+                        }
                     }
                     ui.vertical(|ui| {
                         let body_width = ui.available_width().max(140.0);
@@ -3359,7 +3390,7 @@ impl LiteApp {
                             if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                 action = Some(Action::Profile(post.user_id.clone()));
                             }
-                            ui.weak(time_label(post.create_at));
+                            ui.weak(format_time(post.create_at, self.clock_24h));
                             if post.edit_at > 0 { ui.weak("(изменено)"); }
                         });
                         if self.editing_id == post.id {
@@ -3393,7 +3424,9 @@ impl LiteApp {
                                 } else {
                                     ui.small("Загрузка сведений о файле…");
                                 }
-                                if let Some(texture) = self.previews.get(id) {
+                                if !self.show_image_previews && info.is_some_and(FileInfo::previewable) {
+                                    ui.small("Предпросмотр скрыт в настройках отображения");
+                                } else if let Some(texture) = self.previews.get(id) {
                                     let available = ui.available_width().max(32.0).min(310.0);
                                     let original = texture.size_vec2();
                                     let scale = (available / original.x.max(1.0))
@@ -3427,7 +3460,8 @@ impl LiteApp {
                             // Request only attachments actually visible in the
                             // scroll area; don't occupy the 15 worker slots with
                             // offscreen images while the user scrolls.
-                            if ui.is_rect_visible(file_card.response.rect)
+                            if self.show_image_previews
+                                && ui.is_rect_visible(file_card.response.rect)
                                 && self.file_infos.get(id).is_some_and(FileInfo::previewable)
                                 && !self.previews.contains_key(id)
                                 && !self.preview_failures.get(id)
@@ -3466,7 +3500,7 @@ impl LiteApp {
                                     action = Some(Action::Thread(post.id.clone()));
                                 }
                                 if post.last_reply_at > 0 {
-                                    ui.weak(format!("Последний ответ: {}", time_label(post.last_reply_at)));
+                                    ui.weak(format!("Последний ответ: {}", format_time(post.last_reply_at, self.clock_24h)));
                                 }
                             });
                         }
@@ -3560,8 +3594,8 @@ impl LiteApp {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
-                ui.add_space(8.0);
-                ui.separator();
+                ui.add_space(if self.compact_messages { 2.0 } else { 8.0 });
+                if !self.compact_messages { ui.separator(); }
             }
         });
         if !thread && !self.history_loading && !self.history_exhausted
@@ -4007,7 +4041,7 @@ impl LiteApp {
                             let channel = self.channels.iter().find(|ch| ch.id == p.channel_id)
                                 .map(|ch| ch.display_name.as_str()).unwrap_or("Канал");
                             ui.strong(author);
-                            ui.small(format!("#{} · {}", channel, time_label(p.create_at)));
+                            ui.small(format!("#{} · {}", channel, format_time(p.create_at, self.clock_24h)));
                             let query = if self.saved_view || self.pinned_view {
                                 "" 
                             } else { &self.search_text };
