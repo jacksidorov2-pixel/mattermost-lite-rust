@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.24 status |
+| Area | Current v0.25 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -22,7 +22,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 
 | @mention autocomplete | Native user suggestions (limited to basic usernames) |
-| File upload/download | v0.21: up to five attachments are staged in channel/thread composer (native multi-file dialog or drag-and-drop), removable before send, streamed as one message with text; authenticated streaming downloads remain | 
+| File upload/download | Up to five attachments staged per channel/thread composer, sent as one message; v0.25 adds offline small-image previews for PNG/JPEG/WebP/GIF and sending indicator; authenticated downloads remain | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
 | Channel member list, invites and user profiles | Profile displays copyable Mattermost user ID, roles/creator metadata where API permits; channel members and permission-controlled management | 
@@ -125,3 +125,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Failed writes leave the local UI usable, show an error and do not silently erase the choice.
 - Successful update removes the optimistic override; a different team's state is not applied to this team.
 - Next steps: custom category create/rename/reorder and channel reorganization.
+
+## v0.25 — staged image previews
+- PNG, JPEG, WebP and GIF staged files display bounded local thumbnails before upload.
+- A dedicated Rust background thread sniffs actual image format, rejects malformed or very large files, caps source image at 8 MiB and dimensions at 12 million pixels.
+- Preview textures are limited to 12 small images (160×112 max); removed/sent files evict associated decoded textures.
+- The composer shows a spinner while attachments are being uploaded. File upload percentage/cancel controls are still pending.
+- Local file paths remain session-only; no disk thumbnail cache or local file contents are transmitted before clicking Send.
