@@ -146,8 +146,25 @@ impl Api {
                 if login.is_empty() || password.is_empty() { bail!("Укажите логин и пароль"); }
                 let mut body = json!({"login_id": login, "password": password});
                 if !otp.is_empty() { body["token"] = json!(otp); }
-                let response = response_ok(client.post(format!("{base}/api/v4/users/login"))
-                    .json(&body).send().context("Ошибка соединения при входе")?)?;
+                let response = client.post(format!("{base}/api/v4/users/login"))
+                    .json(&body).send().context("Ошибка соединения при входе")?;
+                // Mattermost requests TOTP only after verifying the initial credentials.
+                // Do not confuse a bad password with a required second factor.
+                if !response.status().is_success() && otp.is_empty() {
+                    let status = response.status();
+                    let body = response.text().unwrap_or_default();
+                    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+                    let code = parsed.as_ref().and_then(|v| v.get("id"))
+                        .and_then(|v| v.as_str()).unwrap_or_default().to_ascii_lowercase();
+                    let message = parsed.as_ref().and_then(|v| v.get("message"))
+                        .and_then(|v| v.as_str()).unwrap_or_default();
+                    if code.contains("mfa") || code.contains("totp")
+                        || message.to_ascii_lowercase().contains("multi-factor") {
+                        bail!("MFA_REQUIRED");
+                    }
+                    bail!("HTTP {status}: {}", message.chars().take(200).collect::<String>());
+                }
+                let response = response_ok(response)?;
                 response.headers().get("Token")
                     .and_then(|t| t.to_str().ok())
                     .map(str::to_owned)
