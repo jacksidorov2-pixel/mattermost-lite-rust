@@ -114,6 +114,7 @@ pub enum Event {
     AvatarBytes { user_id: String, bytes: Vec<u8> },
     AvatarMissing(String),
     ThumbnailBytes { file_id: String, bytes: Vec<u8> },
+    ThumbnailMissing(String),
     FileInfoLoaded(FileInfo),
     FileInfoMissing(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
@@ -291,8 +292,13 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                     name: id, emoji: found
                                                 });
                                             },
-                                            _ => if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
-                                                let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                            _ => match asset_client.thumbnail_bytes(&id) {
+                                                Ok(bytes) => {
+                                                    let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                                }
+                                                Err(_) => {
+                                                    let _ = asset_events.send(Event::ThumbnailMissing(id));
+                                                }
                                             },
                                         }
                                     }
