@@ -217,6 +217,9 @@ pub struct Post {
     pub channel_id: String,
     #[serde(default)]
     pub message: String,
+    /// Mattermost emits channel membership and setting changes as system_* posts.
+    #[serde(default, rename = "type")]
+    pub kind: String,
     #[serde(default)]
     pub root_id: String,
     /// Number of replies reported by Mattermost for this thread's root post.
@@ -243,6 +246,24 @@ pub struct Post {
 impl Post {
     /// A thread reply belongs only to the discussion panel, never the main timeline.
     pub fn is_channel_root(&self) -> bool { self.root_id.is_empty() }
+    pub fn is_system(&self) -> bool { self.kind.starts_with("system_") }
+    pub fn system_summary(&self) -> String {
+        if !self.message.trim().is_empty() {
+            return self.message.chars().take(320).collect();
+        }
+        match self.kind.as_str() {
+            "system_add_to_channel" | "system_join_channel" | "system_join_leave"
+                => "Участник присоединился к каналу".into(),
+            "system_remove_from_channel" | "system_leave_channel" | "system_add_remove"
+                => "Участник покинул канал".into(),
+            "system_header_change" => "Обновлён заголовок канала".into(),
+            "system_purpose_change" => "Обновлено описание канала".into(),
+            "system_displayname_change" => "Переименован канал".into(),
+            "system_channel_deleted" => "Канал архивирован".into(),
+            "system_channel_restored" => "Канал восстановлен".into(),
+            _ => "Системное событие".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -325,6 +346,22 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinguishes_mattermost_system_events_from_regular_user_posts() {
+        let system: Post = serde_json::from_str(
+            r#"{"id":"s1","user_id":"u1","type":"system_add_to_channel","message":"Alice added Bob"}"#).unwrap();
+        assert!(system.is_system());
+        assert_eq!(system.system_summary(), "Alice added Bob");
+        let system_empty: Post = serde_json::from_str(
+            r#"{"id":"s2","user_id":"u1","type":"system_join_channel"}"#).unwrap();
+        assert!(system_empty.is_system());
+        assert!(system_empty.system_summary().contains("присоединился"));
+        let user: Post = serde_json::from_str(
+            r#"{"id":"p1","user_id":"u1","message":"hi"}"#).unwrap();
+        assert!(!user.is_system());
+        assert!(user.is_channel_root());
+    }
 
     #[test]
     fn scheduled_edit_preserves_unknown_server_fields_and_blocks_special_posts() {
