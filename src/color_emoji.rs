@@ -9,8 +9,21 @@ const CACHE_LIMIT: usize = 384;
 const LOADS_PER_FRAME: usize = 24;
 const EMOJI_SIZE: u32 = 36;
 
+fn asset_for(symbol: &str) -> Option<&'static PngTwemojiAsset> {
+    if let Some(asset) = PngTwemojiAsset::from_emoji(symbol) {
+        return Some(asset);
+    }
+    // Twemoji indexes some presentation variants by the base codepoint,
+    // e.g. red heart 2764 vs U+2764 U+FE0F. Keep the display grapheme
+    // unchanged, but try the canonical base for asset lookup.
+    if symbol.contains('\u{fe0f}') {
+        return PngTwemojiAsset::from_emoji(&symbol.replace('\u{fe0f}', ""));
+    }
+    None
+}
+
 pub fn available(symbol: &str) -> bool {
-    PngTwemojiAsset::from_emoji(symbol).is_some()
+    asset_for(symbol).is_some()
 }
 
 pub struct ColoredEmojiCache {
@@ -44,7 +57,7 @@ impl ColoredEmojiCache {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
             return None;
         }
-        let asset = PngTwemojiAsset::from_emoji(symbol)?;
+        let asset = asset_for(symbol)?;
         self.loads_left -= 1;
         let decoded = image::load_from_memory(asset.data.0).ok()?;
         let rgba = decoded.resize_exact(EMOJI_SIZE, EMOJI_SIZE,
