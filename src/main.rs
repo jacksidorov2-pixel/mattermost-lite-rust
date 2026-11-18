@@ -8,6 +8,7 @@ mod emoji_media;
 mod font_support;
 mod native_icons;
 mod draft_store;
+mod session_store;
 mod system_tray;
 
 fn main() -> eframe::Result<()> { ui::launch() }
