@@ -1114,6 +1114,22 @@ impl Api {
         Ok(())
     }
 
+    pub fn full_image_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
+        safe_file_id(file_id)?;
+        const MAX_BYTES: usize = 12 * 1024 * 1024;
+        let response = response_ok(self.client.get(self.url(&format!("/files/{file_id}")))
+            .bearer_auth(&self.token).timeout(Duration::from_secs(30))
+            .send().context("Ошибка загрузки изображения")?)?;
+        if response.content_length().is_some_and(|len| len > MAX_BYTES as u64) {
+            bail!("Изображение превышает лимит просмотра 12 МиБ");
+        }
+        let mut bytes = Vec::new();
+        response.take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes).context("Не удалось прочитать изображение")?;
+        if bytes.len() > MAX_BYTES { bail!("Изображение превышает лимит просмотра"); }
+        Ok(bytes)
+    }
+
     pub fn thumbnail_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
         safe_file_id(file_id)?;
         self.read_small_image(&format!("/files/{file_id}/preview"))

@@ -12,7 +12,8 @@ use tungstenite::stream::MaybeTlsStream;
 pub enum Signal {
     ChangedChannel(String),
     Typing { channel_id: String, user_id: String, parent_id: String },
-    NewPost { channel_id: String, user_id: String, mentions: Vec<String>, direct: bool },
+    NewPost { channel_id: String, user_id: String, mentions: Vec<String>,
+        direct: bool, post_id: String, root_id: String, message: String },
     RefreshSidebar,
 }
 
@@ -48,7 +49,16 @@ fn signal_from_message(raw: &str) -> Option<Signal> {
             let direct = matches!(
                 v.pointer("/data/channel_type").and_then(Value::as_str), Some("D" | "G")
             );
-            Some(Signal::NewPost { channel_id, user_id, mentions, direct })
+            let post_id = post.as_ref().and_then(|p| p.get("id"))
+                .and_then(Value::as_str).unwrap_or_default().to_owned();
+            let root_id = post.as_ref().and_then(|p| p.get("root_id"))
+                .and_then(Value::as_str).unwrap_or_default().to_owned();
+            let message = post.as_ref().and_then(|p| p.get("message"))
+                .and_then(Value::as_str).unwrap_or_default()
+                .chars().take(2048).collect();
+            Some(Signal::NewPost {
+                channel_id, user_id, mentions, direct, post_id, root_id, message
+            })
         }
         "typing" => {
             let channel_id = v.pointer("/broadcast/channel_id")
@@ -137,16 +147,26 @@ pub fn start(url: String, token: String, events: Sender<Signal>, stop: Arc<Atomi
 mod tests {
     use super::*;
     #[test]
+    fn notification_contains_post_context_without_extra_rest_calls() {
+        let sample = r#"{"event":"posted","broadcast":{"channel_id":"channel1"},"data":{"post":"{\"id\":\"post123\",\"channel_id\":\"channel1\",\"user_id\":\"alice\",\"message\":\"Привет!\",\"root_id\":\"thread456\"}","channel_type":"D"}}"#;
+        assert_eq!(signal_from_message(sample), Some(Signal::NewPost {
+            channel_id: "channel1".into(), user_id: "alice".into(), mentions: vec![],
+            direct: true, post_id: "post123".into(), root_id: "thread456".into(),
+            message: "Привет!".into()
+        }));
+    }
+
+    #[test]
     fn processes_post_notifications() {
         let data = r#"{"event":"posted","broadcast":{"channel_id":"channelA"},"data":{}}"#;
-        assert_eq!(signal_from_message(data), Some(Signal::NewPost { channel_id: "channelA".into(), user_id: String::new(), mentions: vec![], direct: false }));
+        assert_eq!(signal_from_message(data), Some(Signal::NewPost { channel_id: "channelA".into(), user_id: String::new(), mentions: vec![], direct: false, post_id: String::new(), root_id: String::new(), message: String::new() }));
     }
     #[test]
     fn preserves_post_author() {
         let sample = r#"{"event":"posted","data":{"post":"{\"channel_id\":\"abc\",\"user_id\":\"u1\"}"}}"#;
         assert_eq!(
             signal_from_message(sample),
-            Some(Signal::NewPost { channel_id: "abc".into(), user_id: "u1".into(), mentions: vec![], direct: false })
+            Some(Signal::NewPost { channel_id: "abc".into(), user_id: "u1".into(), mentions: vec![], direct: false, post_id: String::new(), root_id: String::new(), message: String::new() })
         );
     }
     #[test]
@@ -154,7 +174,8 @@ mod tests {
         let sample = r#"{"event":"posted","broadcast":{"channel_id":"chan"},"data":{"post":"{\"user_id\":\"sender\"}","mentions":"[\"alice\",\"bob\"]","channel_type":"D"}}"#;
         assert_eq!(signal_from_message(sample), Some(Signal::NewPost {
             channel_id: "chan".into(), user_id: "sender".into(),
-            mentions: vec!["alice".into(), "bob".into()], direct: true
+            mentions: vec!["alice".into(), "bob".into()], direct: true,
+            post_id: String::new(), root_id: String::new(), message: String::new()
         }));
     }
     #[test]
@@ -162,7 +183,8 @@ mod tests {
         let sample = r#"{"event":"posted","broadcast":{"channel_id":"chan"},"data":{"mentions":"not json"}}"#;
         assert_eq!(signal_from_message(sample), Some(Signal::NewPost {
             channel_id: "chan".into(), user_id: String::new(),
-            mentions: vec![], direct: false
+            mentions: vec![], direct: false,
+            post_id: String::new(), root_id: String::new(), message: String::new()
         }));
     }
 

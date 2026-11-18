@@ -59,6 +59,27 @@ fn decode(path: &Path) -> Option<PreviewPixels> {
     })
 }
 
+/// Decode an authenticated server image for modal viewing off the UI thread.
+pub fn decode_large_image(bytes: &[u8]) -> Option<PreviewPixels> {
+    if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 { return None; }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?;
+    if !matches!(reader.format(), Some(
+        image::ImageFormat::Png | image::ImageFormat::Jpeg |
+        image::ImageFormat::WebP | image::ImageFormat::Gif
+    )) { return None; }
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 ||
+        u64::from(width) * u64::from(height) > 24_000_000 { return None; }
+    // Animation deliberately uses the first frame for predictable RAM.
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let scaled = decoded.thumbnail(1200, 900).to_rgba8();
+    Some(PreviewPixels {
+        size: [scaled.width() as usize, scaled.height() as usize],
+        rgba: scaled.into_raw(),
+    })
+}
+
 impl LocalPreviewer {
     pub fn start() -> Self {
         let (tx, jobs) = mpsc::sync_channel::<PathBuf>(QUEUE_LIMIT);
@@ -110,6 +131,18 @@ mod tests {
         assert!(decode(&wrong).is_none());
         fs::remove_file(&path).unwrap();
         fs::remove_file(&wrong).unwrap();
+    }
+
+    #[test]
+    fn large_viewer_decoder_is_bounded() {
+        let img = image::DynamicImage::new_rgba8(1600, 1000);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        let decoded = super::decode_large_image(buf.get_ref()).unwrap();
+        assert!(decoded.size[0] <= 1200 && decoded.size[1] <= 900);
+        assert_eq!(decoded.rgba.len(), decoded.size[0] * decoded.size[1] * 4);
+        assert!(super::decode_large_image(b"not an image").is_none());
+        assert!(super::decode_large_image(&vec![0u8; 12 * 1024 * 1024 + 1]).is_none());
     }
 
     #[test]
