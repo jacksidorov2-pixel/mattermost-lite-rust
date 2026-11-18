@@ -12,6 +12,7 @@ mod session_store;
 mod windows_identity;
 mod system_tray;
 mod local_preview;
+mod ui_preferences;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
