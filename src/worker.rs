@@ -120,6 +120,7 @@ pub enum Event {
     ScheduledCreated { channel_id: String, root_id: String, message: String },
     ScheduledPosts { team_id: String, posts: Vec<ScheduledPost> },
     ScheduledDeleted(String),
+    ScheduledError { is_create: bool, message: String },
     Disconnected,
     BackgroundPost { channel_id: String, mentioned: bool, direct: bool },
     Typing { channel_id: String, user_id: String, root_id: String },
@@ -893,9 +894,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             });
                         }
                         Err(err) => {
-                            let _ = events.send(Event::Error(format!(
-                                "Отложенная отправка: {err}"
-                            )));
+                            let _ = events.send(Event::ScheduledError {
+                                is_create: true, message: format!("Отложенная отправка: {err}")
+                            });
                         }
                     }
                 }
@@ -907,9 +908,10 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             let _ = events.send(Event::ScheduledPosts { team_id, posts });
                         }
                         Err(err) => {
-                            let _ = events.send(Event::Error(format!(
-                                "Отложенные сообщения недоступны (сервер 10.3+ и соответствующие права): {err}"
-                            )));
+                            let _ = events.send(Event::ScheduledError {
+                                is_create: false,
+                                message: format!("Отложенные сообщения недоступны (Mattermost 10.3+, права и настройки сервера): {err}")
+                            });
                         }
                     }
                 }

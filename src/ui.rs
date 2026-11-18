@@ -1105,6 +1105,53 @@ impl LiteApp {
                         m.msg_count = self.channels.iter().find(|c| c.id == id).map(|c| c.total_msg_count).unwrap_or(m.msg_count); m.mention_count = 0;
                     }
                 }
+                Event::ScheduledCreated { channel_id, root_id, message } => {
+                    self.schedule_creating = false;
+                    self.schedule_compose_open = false;
+                    self.schedule_error.clear();
+                    // Clear only the exact draft that was scheduled. New edits made while
+                    // the HTTP request was pending are never discarded.
+                    if root_id.is_empty() {
+                        if self.channel_id == channel_id && self.draft.trim() == message.trim() {
+                            self.draft.clear();
+                        }
+                        if self.drafts.get(&channel_id).is_some_and(|d| d.trim() == message.trim()) {
+                            self.drafts.remove(&channel_id);
+                        }
+                    } else {
+                        let key = format!("{channel_id}:{root_id}");
+                        if self.channel_id == channel_id && self.thread_id == root_id
+                            && self.thread_draft.trim() == message.trim() {
+                            self.thread_draft.clear();
+                        }
+                        if self.thread_drafts.get(&key).is_some_and(|d| d.trim() == message.trim()) {
+                            self.thread_drafts.remove(&key);
+                        }
+                    }
+                    self.schedule_message.clear();
+                    self.notice = "Отложенное сообщение создано на сервере".into();
+                    self.persist_drafts(true);
+                    if self.schedule_list_open && !self.scheduled_team.is_empty() {
+                        self.command(Command::LoadScheduledPosts(self.scheduled_team.clone()));
+                    }
+                }
+                Event::ScheduledPosts { team_id, posts } => {
+                    if team_id == self.scheduled_team {
+                        self.scheduled_loading = false;
+                        self.scheduled_posts = posts;
+                        self.schedule_error.clear();
+                    }
+                }
+                Event::ScheduledDeleted(id) => {
+                    self.scheduled_posts.retain(|item| item.id != id);
+                    self.scheduled_delete_confirm = None;
+                    self.notice = "Отложенное сообщение отменено на сервере".into();
+                }
+                Event::ScheduledError { is_create, message } => {
+                    if is_create { self.schedule_creating = false; }
+                    else { self.scheduled_loading = false; }
+                    self.schedule_error = message.chars().take(300).collect();
+                }
                 Event::Sent { in_thread } => {
                     if in_thread {
                         self.thread_drafts.remove(&self.thread_draft_key());
@@ -1138,6 +1185,12 @@ impl LiteApp {
                     self.thread_drafts.clear(); self.draft_scope.clear();
                     self.draft_restoring = false; self.draft_ready = false;
                     self.draft_browser_open = false; self.last_draft_snapshot.clear();
+                    self.schedule_compose_open = false; self.schedule_list_open = false;
+                    self.schedule_creating = false; self.scheduled_loading = false;
+                    self.schedule_message.clear(); self.schedule_channel.clear();
+                    self.schedule_root.clear(); self.schedule_error.clear();
+                    self.scheduled_posts.clear(); self.scheduled_team.clear();
+                    self.scheduled_delete_confirm = None;
                     self.my_handle.clear(); self.emoji_picker_post = None;
                     self.emoji_results.clear(); self.search_filters_open = false;
                     self.custom_gallery_open = false; self.custom_emojis.clear();
