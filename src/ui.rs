@@ -1510,13 +1510,18 @@ impl LiteApp {
                         self.history_anchor = self.history_anchor_pending.take();
                         self.history_browsing = true;
                     }
-                    if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
-                        if let Some(old) = self.recent_posts.keys().next().cloned() {
-                            self.recent_posts.remove(&old);
+                    // Browsing older pages must never replace the recent-chat
+                    // cache with an old history window. Otherwise switching
+                    // away and back flashes stale messages before REST loads.
+                    if !self.history_browsing {
+                        if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
+                            if let Some(old) = self.recent_posts.keys().next().cloned() {
+                                self.recent_posts.remove(&old);
+                            }
                         }
+                        let first = posts.len().saturating_sub(120);
+                        self.recent_posts.insert(channel_id.clone(), posts[first..].to_vec());
                     }
-                    let first = posts.len().saturating_sub(120);
-                    self.recent_posts.insert(channel_id.clone(), posts[first..].to_vec());
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
