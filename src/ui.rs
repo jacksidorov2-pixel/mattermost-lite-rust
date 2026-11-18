@@ -605,6 +605,11 @@ fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, 
     terms.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+fn should_request_older_history(offset: f32, wheel_y: f32,
+    pointer_inside: bool, loading: bool, exhausted: bool) -> bool {
+    pointer_inside && wheel_y > 0.0 && offset < 115.0 && !loading && !exhausted
+}
+
 fn active_mention(text: &str) -> Option<String> {
     // A single '@' must already show channel users; don't wait for a
     // second character. The prefix is read only from the last token.
@@ -3643,12 +3648,14 @@ impl LiteApp {
                 if !self.compact_messages { ui.separator(); }
             }
         });
-        if !thread && !self.history_loading && !self.history_exhausted
-            && scroll.state.offset.y < 115.0
-            && ui.input(|input| input.raw_scroll_delta.y > 0.0)
-            && ui.ctx().pointer_hover_pos()
-                .is_some_and(|pos| scroll.inner_rect.contains(pos)) {
-            self.request_older_history();
+        if !thread {
+            let wheel_y = ui.input(|input| input.raw_scroll_delta.y);
+            let pointer_inside = ui.ctx().pointer_hover_pos()
+                .is_some_and(|pos| scroll.inner_rect.contains(pos));
+            if should_request_older_history(scroll.state.offset.y,
+                wheel_y, pointer_inside, self.history_loading, self.history_exhausted) {
+                self.request_older_history();
+            }
         }
         action
     }
@@ -5731,6 +5738,16 @@ mod tests {
         assert_eq!(draft, "Привет @alice ");
         assert!(!super::insert_mention(&mut draft, "foo"));
         assert!(!super::insert_mention(&mut draft, "../invalid"));
+    }
+
+    #[test]
+    fn history_scroll_pagination_triggers_only_for_upward_visible_near_top() {
+        assert!(super::should_request_older_history(42.0, 2.0, true, false, false));
+        assert!(!super::should_request_older_history(150.0, 2.0, true, false, false));
+        assert!(!super::should_request_older_history(42.0, -2.0, true, false, false));
+        assert!(!super::should_request_older_history(42.0, 2.0, false, false, false));
+        assert!(!super::should_request_older_history(42.0, 2.0, true, true, false));
+        assert!(!super::should_request_older_history(42.0, 2.0, true, false, true));
     }
 
     #[test]
