@@ -165,3 +165,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Official Mattermost GET categories + PUT categories/order, including all category IDs required by API.
 - Only custom categories are movable; read server-current order before writing; never update channel membership during reorder.
 - Pure tests for missing order entries, system category protection, boundaries and preserving input state.
+
+### v0.29 composer and image viewing
+- The full native emoji picker now inserts selected Unicode and corporate :shortcode: emoji into the selected channel/thread draft; stale picker context cannot alter another draft.
+- Enlarged authenticated image preview supports 50%-400% zoom and direct download.
