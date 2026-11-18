@@ -779,9 +779,33 @@ fn paint_sidebar_identity(
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 2.8,
             presence_color(status));
     } else {
-        let marker = match ch.kind.as_str() { "P" => "L", "G" => "G", _ => "#" };
-        p.text(rect.center(), egui::Align2::CENTER_CENTER,
-            marker, egui::FontId::proportional(15.0), foreground);
+        let center = rect.center();
+        let stroke = egui::Stroke::new(1.5, foreground);
+        match ch.kind.as_str() {
+            "P" => {
+                // A padlock signifies a private channel, not an arbitrary Latin L.
+                let body = egui::Rect::from_center_size(
+                    center + egui::vec2(0.0, 3.0), egui::vec2(10.0, 8.0));
+                p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Outside);
+                p.line_segment([center + egui::vec2(-3.5, -1.5),
+                    center + egui::vec2(-3.5, -4.0)], stroke);
+                p.line_segment([center + egui::vec2(3.5, -1.5),
+                    center + egui::vec2(3.5, -4.0)], stroke);
+                p.line_segment([center + egui::vec2(-3.5, -4.0),
+                    center + egui::vec2(3.5, -4.0)], stroke);
+            }
+            "G" => {
+                // Two participant silhouettes for group direct messages.
+                p.circle_stroke(center + egui::vec2(-3.5, -3.5), 3.0, stroke);
+                p.circle_stroke(center + egui::vec2(4.0, -2.0), 2.5, stroke);
+                p.line_segment([center + egui::vec2(-8.0, 6.0),
+                    center + egui::vec2(1.0, 6.0)], stroke);
+                p.line_segment([center + egui::vec2(2.0, 6.0),
+                    center + egui::vec2(8.0, 6.0)], stroke);
+            }
+            _ => p.text(center, egui::Align2::CENTER_CENTER,
+                "#", egui::FontId::proportional(15.0), foreground),
+        };
     }
 }
 
@@ -4402,7 +4426,7 @@ mod tests {
     fn direct_peers_are_unique_and_bounded() {
         let channel = |name: &str| crate::model::Channel {
             id: name.to_owned(), name: name.to_owned(),
-            display_name: "".into(), team_id: "".into(), total_msg_count: 0,
+            display_name: "".into(), team_id: "".into(), total_msg_count: 0, last_post_at: 0,
             header: "".into(), purpose: "".into(), kind: "D".into()
         };
         let list = vec![channel("me__alice"), channel("alice__me"), channel("me__bob")];
@@ -4634,7 +4658,7 @@ mod tests {
     #[test]
     fn channel_team_filter() {
         let ch = Channel { id: "c".into(), name: "general".into(),
-            display_name: "General".into(), team_id: "a".into(), total_msg_count: 0,
+            display_name: "General".into(), team_id: "a".into(), total_msg_count: 0, last_post_at: 0,
             header: String::new(), purpose: String::new(), kind: "O".into() };
         assert!(!is_visible(&ch, "b", "", false, false, &HashMap::new(), "me"));
         assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));
