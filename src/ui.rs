@@ -1279,17 +1279,38 @@ impl LiteApp {
                     else { self.scheduled_loading = false; }
                     self.schedule_error = message.chars().take(300).collect();
                 }
-                Event::Sent { in_thread } => {
-                    if in_thread {
-                        self.thread_drafts.remove(&self.thread_draft_key());
-                        self.thread_draft.clear();
-                        self.sending_thread = false;
+                Event::Sent { channel_id, root_id, message, paths } => {
+                    let is_thread = root_id.as_deref().is_some_and(|root| !root.is_empty());
+                    let key = attachment_context(&channel_id, root_id.as_deref());
+                    // Never wipe a draft switched or modified during the async upload.
+                    let unchanged_paths = self.pending_attachments.get(&key)
+                        .map_or(paths.is_empty(), |pending| pending == &paths);
+                    if unchanged_paths {
+                        self.pending_attachments.remove(&key);
+                        if is_thread {
+                            let root = root_id.as_deref().unwrap_or_default();
+                            let draft_key = format!("{channel_id}:{root}");
+                            if self.channel_id == channel_id && self.thread_id == root
+                                && self.thread_draft.trim() == message {
+                                self.thread_draft.clear();
+                            }
+                            if self.thread_drafts.get(&draft_key)
+                                .is_some_and(|text| text.trim() == message) {
+                                self.thread_drafts.remove(&draft_key);
+                            }
+                        } else {
+                            if self.channel_id == channel_id && self.draft.trim() == message {
+                                self.draft.clear();
+                            }
+                            if self.drafts.get(&channel_id)
+                                .is_some_and(|text| text.trim() == message) {
+                                self.drafts.remove(&channel_id);
+                            }
+                        }
                     }
-                    else {
-                        self.draft.clear();
-                        self.drafts.remove(&self.channel_id);
-                        self.sending = false;
-                    }
+                    if is_thread { self.sending_thread = false; }
+                    else { self.sending = false; }
+                    self.persist_drafts(true);
                     self.notice.clear();
                 }
                 Event::OperationDone(message) => {
@@ -1312,7 +1333,8 @@ impl LiteApp {
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
-                    self.thread_drafts.clear(); self.draft_scope.clear();
+                    self.thread_drafts.clear(); self.pending_attachments.clear();
+                    self.draft_scope.clear();
                     self.draft_restoring = false; self.draft_ready = false;
                     self.draft_browser_open = false; self.last_draft_snapshot.clear();
                     self.schedule_compose_open = false; self.schedule_list_open = false;
