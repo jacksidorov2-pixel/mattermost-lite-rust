@@ -1182,8 +1182,46 @@ impl Api {
 
     pub fn thumbnail_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
         safe_file_id(file_id)?;
-        self.read_small_image(&format!("/files/{file_id}/preview"))
-            .or_else(|_| self.read_small_image(&format!("/files/{file_id}/thumbnail")))
+        for path in [format!("/files/{file_id}/preview"),
+            format!("/files/{file_id}/thumbnail")] {
+            if let Ok(bytes) = self.read_small_image(&path) {
+                if matches!(image::guess_format(&bytes),
+                    Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg |
+                        image::ImageFormat::WebP | image::ImageFormat::Gif)) {
+                    return Ok(bytes);
+                }
+            }
+        }
+        // Mattermost might not have generated a thumbnail yet (large JPEG,
+        // delayed preview jobs, legacy files). Fall back to the original
+        // only for supported raster images, and with a strict 6 MiB cap.
+        let metadata = self.file_info(file_id)?;
+        let ext = metadata.extension.to_ascii_lowercase();
+        let allowed = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+            || matches!(metadata.mime_type.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+        if !allowed { bail!("Для формата файла недоступно превью"); }
+        if metadata.size > 6 * 1024 * 1024 {
+            bail!("Оригинал слишком большой для безопасного превью");
+        }
+        let response = response_ok(self.client.get(self.url(&format!("/files/{file_id}")))
+            .bearer_auth(&self.token).timeout(Duration::from_secs(25))
+            .send().context("Не удалось получить исходное изображение")?)?;
+        const MAX: u64 = 6 * 1024 * 1024;
+        if response.content_length().is_some_and(|size| size > MAX) {
+            bail!("Превышен лимит резервного превью");
+        }
+        let mut bytes = Vec::new();
+        response.take(MAX + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX {
+            bail!("Превышен лимит резервного превью");
+        }
+        if !matches!(image::guess_format(&bytes),
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg |
+                image::ImageFormat::WebP | image::ImageFormat::Gif)) {
+            bail!("Ответ сервера не содержит поддерживаемое изображение");
+        }
+        Ok(bytes)
     }
 
     pub fn avatar_bytes(&self, user_id: &str) -> Result<Vec<u8>> {
