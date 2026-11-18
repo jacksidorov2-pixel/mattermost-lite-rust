@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.18 status |
+| Area | Current v0.19 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -77,3 +77,12 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Notifications toggle through tray menu, with existing per-channel/DND rules retained; draft persistence before hiding/exiting.
 - Windows-only implementation; on unsupported OS or if tray initialization fails, normal visible-window behavior remains.
 - Still missing: native Windows-toast click-through, persistent tray preference, voice/video calls and plugin parity.
+
+## v0.19 attachment, avatar, notification and navigation improvements
+- File cards use authenticated `/files/{file_id}/info` metadata (actual filename, MIME type and human-readable size). Previews are fetched only for previewable files; fallback to the thumbnail endpoint, cap 15 decoded thumbnails.
+- File metadata and images use a dedicated background worker so absent user avatars do not indefinitely block file cards.
+- DM fallback avatar uses first Unicode character of resolved display name; unknown names display ? instead of leaking a character from internal user IDs.
+- Avatar fetching prioritizes active DM and recent post authors; negative results retry after 2 minutes and caching is bounded to 50 textures.
+- Windows alerts on by default, opt-out remains in toolbar/tray; diagnostic test via profile menu and visible error when the OS rejects a toast. No message content in OS notifications.
+- Per-session back/forward navigation between channels with Alt+Left / Alt+Right, a max 32-item history.
+- No SSO or corporate-specific server details. Desktop notification visibility, real-server previews, and memory must still be checked on a workstation.
