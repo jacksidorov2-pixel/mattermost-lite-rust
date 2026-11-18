@@ -74,6 +74,8 @@ pub struct LiteApp {
     mention_active: bool, mention_context: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
+    history_loading: bool, history_exhausted: bool, history_browsing: bool,
+    history_anchor_pending: Option<String>, history_anchor: Option<String>,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
@@ -205,6 +207,8 @@ impl Default for LiteApp {
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
+            history_loading: false, history_exhausted: false, history_browsing: false,
+            history_anchor_pending: None, history_anchor: None,
             recent_posts: HashMap::new(), dm_sidebar_limit: preferences.dm_limit,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
@@ -1478,6 +1482,11 @@ impl LiteApp {
                     self.membership = members.into_iter().map(|m| (m.channel_id.clone(),m)).collect();
                 }
                 Event::Posts { channel_id, posts, users } => {
+                    if channel_id == self.channel_id && self.history_loading
+                        && posts.first().map(|p| &p.id) != self.posts.first().map(|p| &p.id) {
+                        self.history_anchor = self.history_anchor_pending.take();
+                        self.history_browsing = true;
+                    }
                     if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
                         if let Some(old) = self.recent_posts.keys().next().cloned() {
                             self.recent_posts.remove(&old);
@@ -1493,6 +1502,13 @@ impl LiteApp {
                         self.refresh_dm_identities(false);
                     }
                     self.users.extend(users);
+                }
+                Event::OlderHistoryDone { channel_id, has_more } => {
+                    if channel_id == self.channel_id {
+                        self.history_loading = false;
+                        self.history_exhausted = !has_more;
+                        self.history_anchor_pending = None;
+                    }
                 }
                 Event::Thread { root_id, posts, users } => {
                     if root_id == self.thread_id {
@@ -2205,6 +2221,27 @@ impl LiteApp {
         }
     }
 
+    fn request_older_history(&mut self) {
+        if self.channel_id.is_empty() || self.history_loading || self.history_exhausted {
+            return;
+        }
+        // Anchor the previously oldest row when a new page arrives,
+        // preventing jump-to-top after prepending history.
+        self.history_anchor_pending = self.posts.iter()
+            .find(|post| post.delete_at == 0 && post.is_channel_root())
+            .map(|post| post.id.clone());
+        self.history_loading = true;
+        self.command(Command::LoadOlder);
+    }
+
+    fn reset_history_state(&mut self) {
+        self.history_loading = false;
+        self.history_exhausted = false;
+        self.history_browsing = false;
+        self.history_anchor_pending = None;
+        self.history_anchor = None;
+    }
+
     fn open_channel(&mut self, id: String) {
         if self.channel_id == id { self.nav_skip_record = false; return; }
         if !std::mem::take(&mut self.nav_skip_record) {
@@ -2218,6 +2255,7 @@ impl LiteApp {
         }
         let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
+        self.reset_history_state();
         self.thread_id.clear(); self.thread_posts.clear();
         self.posts = self.recent_posts.get(&id).cloned().unwrap_or_default();
         self.search_open = false; self.saved_view = false; self.pinned_view = false;
@@ -3267,7 +3305,10 @@ impl LiteApp {
 
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
-        egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt(if thread { "thread_message_scroll" } else { "channel_message_scroll" })
+            .stick_to_bottom(!self.jump_mode && !self.history_browsing)
+            .auto_shrink([false, false]).show(ui, |ui| {
             let mut previous_date = String::new();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
@@ -3470,6 +3511,10 @@ impl LiteApp {
                         }
                     });
                 });
+                if !thread && self.history_anchor.as_deref() == Some(post.id.as_str()) {
+                    ui.scroll_to_rect(row.response.rect, Some(egui::Align::Min));
+                    self.history_anchor = None;
+                }
                 if self.jump_target.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
@@ -3478,6 +3523,13 @@ impl LiteApp {
                 ui.separator();
             }
         });
+        if !thread && !self.history_loading && !self.history_exhausted
+            && scroll.state.offset.y < 115.0
+            && ui.input(|input| input.raw_scroll_delta.y > 0.0)
+            && ui.ctx().pointer_hover_pos()
+                .is_some_and(|pos| scroll.inner_rect.contains(pos)) {
+            self.request_older_history();
+        }
         action
     }
 
@@ -3852,9 +3904,23 @@ impl LiteApp {
                 }
                 ui.add_space(5.0);
                 ui.separator();
-                if ui.small_button("↑ Показать предыдущие сообщения").clicked() {
-                    self.command(Command::LoadOlder);
-                }
+                ui.horizontal(|ui| {
+                    if self.history_loading {
+                        ui.spinner();
+                        ui.weak("Загружаем историю…");
+                    } else if self.history_exhausted {
+                        ui.weak("Начало доступной истории");
+                    } else if ui.small_button("↑ Старые сообщения")
+                        .on_hover_text("История также подгружается при прокрутке вверх").clicked() {
+                        self.request_older_history();
+                    }
+                    if self.history_browsing && ui.small_button("↓ К последним")
+                        .on_hover_text("Вернуться к актуальной переписке").clicked() {
+                        self.reset_history_state();
+                        self.posts.clear();
+                        self.command(Command::SelectChannel(self.channel_id.clone()));
+                    }
+                });
                 let posts = std::mem::take(&mut self.posts);
                 let mut action = None;
                 // Reserve enough vertical room for a wrapped formatting
