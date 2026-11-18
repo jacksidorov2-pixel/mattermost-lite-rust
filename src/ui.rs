@@ -3173,7 +3173,9 @@ impl LiteApp {
             return false;
         }
         if !message.graphemes(true).any(color_emoji::available) { return false; }
-        for line in message.lines().take(150) {
+        // Never silently truncate a long message to the first 150 lines.
+        if message.lines().count() > 150 { return false; }
+        for line in message.lines() {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let mut plain = String::new();
@@ -5365,6 +5367,20 @@ mod tests {
         assert_eq!(text, "Готово **важно**");
         super::append_markdown_snippet(&mut text, "\n- пункт");
         assert!(text.ends_with("\n- пункт"));
+    }
+
+    #[test]
+    fn mention_prefix_and_completion_work_with_single_at_sign() {
+        assert_eq!(super::active_mention("@"), Some(String::new()));
+        assert_eq!(super::active_mention("привет @a"), Some("a".into()));
+        assert_eq!(super::active_mention("строка\n@user_name"), Some("user_name".into()));
+        assert_eq!(super::active_mention("строка\n@user "), None);
+        assert_eq!(super::active_mention("mail@example.org"), None);
+        let mut draft = "Привет @a".to_string();
+        assert!(super::insert_mention(&mut draft, "alice"));
+        assert_eq!(draft, "Привет @alice ");
+        assert!(!super::insert_mention(&mut draft, "foo"));
+        assert!(!super::insert_mention(&mut draft, "../invalid"));
     }
 
     #[test]
