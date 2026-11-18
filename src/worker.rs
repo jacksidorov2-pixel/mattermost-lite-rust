@@ -94,6 +94,7 @@ pub enum Event {
     CustomEmojiUploaded(CustomEmoji),
     CustomEmojiDeleted(String),
     EmojiImageBytes { emoji_id: String, bytes: Vec<u8> },
+    EmojiImageMissing(String),
     EmojiGifFrames { emoji_id: String, frames: Vec<GifPreviewFrame> },
     InlineEmojiResolved { name: String, emoji: Option<CustomEmoji> },
     DirectOpened(Channel),
@@ -299,12 +300,15 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                     let _ = asset_events.send(Event::AvatarMissing(id));
                                                 }
                                             },
-                                            2 => if let Ok(bytes) = asset_client.custom_emoji_image(&id) {
-                                                if let Some(frames) = gif_preview(&bytes) {
-                                                    let _ = asset_events.send(Event::EmojiGifFrames { emoji_id: id, frames });
-                                                } else {
-                                                    let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                            2 => match asset_client.custom_emoji_image(&id) {
+                                                Ok(bytes) => {
+                                                    if let Some(frames) = gif_preview(&bytes) {
+                                                        let _ = asset_events.send(Event::EmojiGifFrames { emoji_id: id, frames });
+                                                    } else {
+                                                        let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                                    }
                                                 }
+                                                Err(_) => { let _ = asset_events.send(Event::EmojiImageMissing(id)); }
                                             },
                                             4 => match asset_client.file_info(&id) {
                                                 Ok(info) => {
