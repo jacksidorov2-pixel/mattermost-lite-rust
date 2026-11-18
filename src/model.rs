@@ -193,7 +193,11 @@ impl FileInfo {
         else { format!("{} Б", self.size.max(0)) }
     }
     pub fn previewable(&self) -> bool {
-        self.has_preview_image || self.mime_type.starts_with("image/")
+        if self.has_preview_image { return true; }
+        let extension = self.extension.to_ascii_lowercase();
+        matches!(self.mime_type.as_str(),
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp")
+            || matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp")
     }
 }
 
@@ -346,6 +350,16 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raster_attachments_can_use_original_when_server_preview_missing() {
+        let file: FileInfo = serde_json::from_str(
+            r#"{"id":"abc","extension":"PNG","mime_type":"application/octet-stream","has_preview_image":false}"#).unwrap();
+        assert!(file.previewable());
+        let unknown: FileInfo = serde_json::from_str(
+            r#"{"id":"other","extension":"pdf","mime_type":"application/pdf"}"#).unwrap();
+        assert!(!unknown.previewable());
+    }
 
     #[test]
     fn distinguishes_mattermost_system_events_from_regular_user_posts() {
