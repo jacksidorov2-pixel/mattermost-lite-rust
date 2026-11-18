@@ -1095,6 +1095,7 @@ impl LiteApp {
                 }
                 Event::Disconnected => {
                     self.persist_drafts(true);
+                    self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.channel_id.clear(); self.thread_id.clear();
                     self.jump_target = None; self.jump_mode = false;
