@@ -39,7 +39,11 @@ impl ColoredEmojiCache {
         if let Some(existing) = self.textures.get(symbol) {
             return Some(existing.id());
         }
-        if self.loads_left == 0 { return None; }
+        if self.loads_left == 0 {
+            // Continue filling the visible picker over the next few frames.
+            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            return None;
+        }
         let asset = PngTwemojiAsset::from_emoji(symbol)?;
         self.loads_left -= 1;
         let decoded = image::load_from_memory(asset.data.0).ok()?;
