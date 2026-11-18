@@ -2,10 +2,11 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.33 status |
+| Area | Current v0.34 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
+| Quick switcher (Ctrl+K) | New modal with case-insensitive channel and DM search, basic subsequence matches, keyboard Up/Down/Enter/Esc, unread/favorite/recency ranking; searches the loaded current team's channels and DMs locally without server requests |
 | Sidebar: channels, DMs, favorites, unread filter | Server custom categories support create/rename/delete and channel moves via right-click menu; preserve category ordering, metadata, collapse and unrelated channel assignments |
 | Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
