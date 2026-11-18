@@ -24,7 +24,8 @@ pub enum Command {
     ChannelMembers(String),
     RemoveMember { channel_id: String, user_id: String },
     PatchChannel { channel_id: String, title: String, purpose: String, header: String, kind: String },
-    SetChannelNotify { channel_id: String, desktop: String },
+    SetChannelNotify { channel_id: String, desktop: String, email: String,
+        push: String, ignore_mentions: String },
     LoadUserProfile(String),
     LoadMyProfile,
     SaveMyProfile { nickname: String, position: String },
@@ -111,7 +112,7 @@ pub enum Event {
     Members { channel_id: String, users: Vec<User> },
     MemberRemoved { channel_id: String, user_id: String },
     ChannelEdited(Channel),
-    ChannelNotifyUpdated { channel_id: String, desktop: String },
+    ChannelNotifyUpdated { channel_id: String, props: HashMap<String, String> },
     UserProfile { user: User, status: String },
     MyProfile(User),
     MyNotificationsSaved(User),
@@ -745,11 +746,12 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::SetChannelNotify { channel_id, desktop }) => {
+            Ok(Command::SetChannelNotify { channel_id, desktop, email, push, ignore_mentions }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.set_channel_notifications(&channel_id, &desktop) {
-                        Ok(()) => {
-                            let _ = events.send(Event::ChannelNotifyUpdated { channel_id, desktop });
+                    match api.set_channel_notifications(
+                        &channel_id, &desktop, &email, &push, &ignore_mentions) {
+                        Ok(props) => {
+                            let _ = events.send(Event::ChannelNotifyUpdated { channel_id, props });
                             if let Ok(members) = api.memberships() {
                                 let _ = events.send(Event::Memberships(members));
                             }
