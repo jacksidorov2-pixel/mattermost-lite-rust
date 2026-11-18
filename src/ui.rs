@@ -3571,11 +3571,12 @@ impl LiteApp {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let available = ui.available_width().max(78.0);
-                        if ui.add_sized([available.min(112.0), 29.0],
+                        if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
                             egui::Button::new("Отправить")
+                                .min_size(egui::vec2(available.min(112.0), 29.0))
                                 .fill(theme_color(self.dark, ACTIVE)))
                             .on_hover_text("Отправить сообщение (Ctrl+Enter)")
-                            .clicked() && !pending && (!draft.trim().is_empty() || has_files) {
+                            .clicked() {
                             send = true;
                         }
                     });
@@ -3856,7 +3857,9 @@ impl LiteApp {
                 }
                 let posts = std::mem::take(&mut self.posts);
                 let mut action = None;
-                let height = (ui.available_height() - 126.0).max(160.0);
+                // Reserve enough vertical room for a wrapped formatting
+                // toolbar, send row and autocomplete even in compact windows.
+                let height = (ui.available_height() - 208.0).max(85.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                     action = self.posts_view(ui, &posts, false);
                 });
@@ -3962,7 +3965,9 @@ impl LiteApp {
                         .color(theme_color(self.dark, MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
-                    let height = (ui.available_height() - 126.0).max(150.0);
+                    // The narrow thread panel wraps formatting tools into
+                    // multiple rows; never clip its Send button at the bottom.
+                    let height = (ui.available_height() - 218.0).max(80.0);
                     ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                         action = self.posts_view(ui, &posts, true);
                     });
