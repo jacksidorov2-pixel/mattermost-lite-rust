@@ -1000,6 +1000,7 @@ impl LiteApp {
                     self.posts = roots;
                     self.switch_thread(root_id);
                     self.thread_posts = replies;
+                    self.queue_visible_file_infos();
                     self.users.extend(users);
                     self.jump_target = Some(target_id);
                     self.jump_mode = true;
@@ -1014,6 +1015,7 @@ impl LiteApp {
                         self.draft = self.drafts.get(&channel_id).cloned().unwrap_or_default();
                     }
                     self.posts = posts;
+                    self.queue_visible_file_infos();
                     self.users.extend(users);
                     self.jump_target = Some(post_id);
                     self.jump_mode = true;
@@ -1074,6 +1076,7 @@ impl LiteApp {
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
+                        self.queue_visible_file_infos();
                         // Honor the 75-second presence rate limit during busy chats.
                         self.refresh_dm_identities(false);
                     }
@@ -1083,6 +1086,7 @@ impl LiteApp {
                     if root_id == self.thread_id {
                         self.schedule_images(&posts);
                         self.thread_posts = posts;
+                        self.queue_visible_file_infos();
                     }
                     self.users.extend(users);
                 }
@@ -1132,7 +1136,7 @@ impl LiteApp {
                 }
                 Event::FileInfoLoaded(info) => {
                     self.file_requests.remove(&info.id);
-                    if self.file_infos.len() >= 60 && !self.file_infos.contains_key(&info.id) {
+                    if self.file_infos.len() >= 100 && !self.file_infos.contains_key(&info.id) {
                         if let Some(old) = self.file_infos.keys().next().cloned() {
                             self.file_infos.remove(&old);
                         }
@@ -1144,11 +1148,13 @@ impl LiteApp {
                         self.command(Command::LoadThumbnail(info.id.clone()));
                     }
                     self.file_infos.insert(info.id.clone(), info);
+                    self.queue_visible_file_infos();
                 }
                 Event::FileInfoMissing(id) => {
                     self.file_requests.remove(&id);
                     if self.missing_files.len() >= 60 { self.missing_files.clear(); }
                     self.missing_files.insert(id);
+                    self.queue_visible_file_infos();
                 }
                 Event::ThumbnailBytes { file_id, bytes } => {
                     self.preview_requests.remove(&file_id);
@@ -1356,6 +1362,30 @@ impl LiteApp {
         }
     }
 
+    fn queue_visible_file_infos(&mut self) {
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        // Keep the newest visible discussion attachments first, without
+        // enumerating the entire message history or server file directory.
+        for post in self.thread_posts.iter().rev().take(45)
+            .chain(self.posts.iter().rev().take(90)) {
+            for id in post.file_ids.iter().take(8) {
+                if seen.insert(id.clone()) {
+                    ids.push(id.clone());
+                }
+                if ids.len() >= 90 { break; }
+            }
+            if ids.len() >= 90 { break; }
+        }
+        for id in ids {
+            if self.file_requests.len() >= 24 { break; }
+            if !self.file_infos.contains_key(&id) && !self.missing_files.contains(&id)
+                && self.file_requests.insert(id.clone()) {
+                self.command(Command::LoadFileInfo(id));
+            }
+        }
+    }
+
     fn schedule_images(&mut self, posts: &[Post]) {
         let mut names = Vec::new();
         let mut image_ids = Vec::new();
@@ -1379,13 +1409,6 @@ impl LiteApp {
         for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
         for post in posts.iter().rev().take(90) {
             self.request_avatar(&post.user_id);
-            for id in &post.file_ids {
-                if self.file_requests.len() >= 32 { break; }
-                if !self.file_infos.contains_key(id) && !self.missing_files.contains(id)
-                    && self.file_requests.insert(id.clone()) {
-                    self.command(Command::LoadFileInfo(id.clone()));
-                }
-            }
         }
     }
 
