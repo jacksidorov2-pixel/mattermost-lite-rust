@@ -57,6 +57,7 @@ pub enum Command {
     CreateSidebarCategory { team_id: String, title: String },
     RenameSidebarCategory { team_id: String, category_id: String, title: String },
     DeleteSidebarCategory { team_id: String, category_id: String },
+    MoveSidebarChannel { team_id: String, channel_id: String, category_id: String },
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
@@ -82,6 +83,8 @@ pub enum Event {
     SidebarCategoryCollapseFailed { team_id: String, category_id: String, message: String },
     SidebarCategoryActionDone { team_id: String, action: String },
     SidebarCategoryActionFailed { team_id: String, message: String },
+    SidebarChannelMoved { team_id: String },
+    SidebarChannelMoveFailed { team_id: String, message: String },
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
@@ -1119,6 +1122,25 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Err(err) => {
                             let _ = events.send(Event::SidebarCategoryActionFailed {
                                 team_id, message: format!("Удаление категории: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::MoveSidebarChannel { team_id, channel_id, category_id }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.move_sidebar_channel(&team_id, &channel_id, &category_id) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarChannelMoved {
+                                team_id: team_id.clone()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarChannelMoveFailed {
+                                team_id, message: format!("Перемещение канала: {err}")
                             });
                         }
                     }

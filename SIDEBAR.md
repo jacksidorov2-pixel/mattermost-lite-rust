@@ -10,6 +10,6 @@ On servers where the endpoint is inaccessible or unavailable, the existing favor
 
 Known limitations:
 - Collapsed/expanded state is synchronized via the official single-category PUT endpoint where permitted; older/restricted servers keep a session-local state and show an error.
-- Creating, renaming and deleting user-owned custom categories are supported through official API endpoints; manual category sorting and cross-category drag-and-drop remain pending.
+- Create, rename and delete user-owned custom categories; move public/private channels via their right-click context menu. Manual category sorting and drag-and-drop remain pending.
 - Not pixel-identical to the official desktop app.
 - Server and memory integration tests remain pending.

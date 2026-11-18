@@ -5,6 +5,73 @@ use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
 use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo};
 
+/// Build a single atomic category update without dropping server-owned
+/// fields (sorting options, etc.) or changing unrelated assignments.
+fn sidebar_move_body(current: &serde_json::Value, channel_id: &str,
+    target_id: &str) -> Result<Vec<serde_json::Value>> {
+    safe_file_id(channel_id)?;
+    safe_file_id(target_id)?;
+    let mut categories = current.get("categories")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("Сервер вернул некорректный список категорий"))?
+        .clone();
+    if categories.is_empty() || categories.len() > 256 {
+        bail!("Некорректное количество категорий");
+    }
+    let order: Vec<&str> = current.get("order")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    categories.sort_by_key(|cat| {
+        order.iter().position(|id| Some(*id) == cat.get("id")
+            .and_then(serde_json::Value::as_str)).unwrap_or(usize::MAX)
+    });
+    let target_exists = categories.iter().any(|cat| {
+        cat.get("id").and_then(serde_json::Value::as_str) == Some(target_id)
+            && matches!(cat.get("type").and_then(serde_json::Value::as_str),
+                Some("custom" | "channels"))
+    });
+    if !target_exists {
+        bail!("Выбранная категория недоступна для перемещения");
+    }
+
+    let mut found = false;
+    let mut same_destination = false;
+    for cat in &categories {
+        let ids = cat.get("channel_ids").and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow!("Сервер вернул категорию без списка каналов"))?;
+        if ids.len() > 4096 { bail!("Слишком много каналов в категории"); }
+        if ids.iter().any(|id| id.as_str() == Some(channel_id)) {
+            let kind = cat.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+            if !matches!(kind, "custom" | "channels" | "favorites") {
+                bail!("Серверная категория не позволяет перемещать этот канал");
+            }
+            found = true;
+            if cat.get("id").and_then(serde_json::Value::as_str) == Some(target_id) {
+                same_destination = true;
+            }
+        }
+    }
+    if !found { bail!("Канал не найден в категориях текущей команды"); }
+    if same_destination { return Ok(categories); }
+
+    for cat in &mut categories {
+        let ids = cat.get_mut("channel_ids")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| anyhow!("Категория не содержит список каналов"))?;
+        ids.retain(|id| id.as_str() != Some(channel_id));
+    }
+    let target = categories.iter_mut().find(|cat|
+        cat.get("id").and_then(serde_json::Value::as_str) == Some(target_id))
+        .ok_or_else(|| anyhow!("Категория назначения не найдена"))?;
+    let ids = target.get_mut("channel_ids")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow!("Категория назначения повреждена"))?;
+    if ids.len() >= 4096 { bail!("Категория назначения заполнена"); }
+    ids.push(serde_json::Value::String(channel_id.to_owned()));
+    Ok(categories)
+}
+
 fn valid_category_title(title: &str) -> Result<&str> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 64
@@ -870,6 +937,23 @@ impl Api {
         Ok(())
     }
 
+    pub fn move_sidebar_channel(&self, team_id: &str,
+        channel_id: &str, target_category_id: &str) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(channel_id)?;
+        safe_file_id(target_category_id)?;
+        let route = format!(
+            "/users/{}/teams/{team_id}/channels/categories", self.me.id
+        );
+        // Use current server state and one bulk PUT; never mutate categories
+        // locally before the server has accepted the channel move.
+        let current: serde_json::Value = self.get(&route)?;
+        let payload = sidebar_move_body(&current, channel_id, target_category_id)?;
+        response_ok(self.client.put(self.url(&route)).bearer_auth(&self.token)
+            .json(&payload).send().context("Не удалось переместить канал")?)?;
+        Ok(())
+    }
+
     pub fn create_sidebar_category(&self, team_id: &str, title: &str) -> Result<()> {
         safe_file_id(team_id)?;
         let title = valid_category_title(title)?;
@@ -1092,6 +1176,34 @@ mod tests {
         assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
         assert!(super::scheduled_edit_body(&post, "", at).is_err());
         assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
+
+    #[test]
+    fn moving_channel_preserves_order_and_unknown_category_fields() {
+        let input = serde_json::json!({
+            "order": ["default", "custom1"],
+            "categories": [
+                {"id":"custom1","type":"custom","channel_ids":["a"],"collapsed":true},
+                {"id":"default","type":"channels","channel_ids":["b","c"],"sorting":"recent"}
+            ]
+        });
+        let moved = super::sidebar_move_body(&input, "b", "custom1").unwrap();
+        assert_eq!(moved[0]["id"], "default");
+        assert_eq!(moved[0]["sorting"], "recent");
+        assert_eq!(moved[0]["channel_ids"], serde_json::json!(["c"]));
+        assert_eq!(moved[1]["channel_ids"], serde_json::json!(["a", "b"]));
+        assert_eq!(moved[1]["collapsed"], true);
+        assert_eq!(input["categories"][1]["channel_ids"],
+            serde_json::json!(["b", "c"]));
+        assert!(super::sidebar_move_body(&input, "b", "missing").is_err());
+        assert!(super::sidebar_move_body(&input, "missing", "custom1").is_err());
+        let managed = serde_json::json!({
+            "categories": [
+                {"id":"managed","type":"managed","channel_ids":["b"]},
+                {"id":"custom1","type":"custom","channel_ids":[]}
+            ]
+        });
+        assert!(super::sidebar_move_body(&managed, "b", "custom1").is_err());
     }
 
     #[test]
