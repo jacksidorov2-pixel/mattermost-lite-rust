@@ -276,6 +276,28 @@ fn response_ok(response: Response) -> Result<Response> {
     bail!("HTTP {status}: {}", detail.chars().take(220).collect::<String>())
 }
 
+/// Whitelist values before sending any account changes, and retain
+/// unknown server-owned notification keys across a partial update.
+fn merged_notify_props(original: &HashMap<String, String>, desktop: &str,
+    email: &str, push: &str) -> Result<HashMap<String, String>> {
+    if !matches!(desktop, "all" | "mention" | "none")
+        || !matches!(email, "true" | "false")
+        || !matches!(push, "all" | "mention" | "none") {
+        bail!("Некорректные параметры уведомлений");
+    }
+    // Bound untrusted server property count and values to avoid sending back
+    // an unexpectedly large map; never send credentials/other user fields.
+    if original.len() > 80 || original.iter().any(|(k,v)|
+        k.len() > 100 || v.len() > 2048) {
+        bail!("Слишком большой набор настроек уведомлений");
+    }
+    let mut combined = original.clone();
+    combined.insert("desktop".into(), desktop.into());
+    combined.insert("email".into(), email.into());
+    combined.insert("push".into(), push.into());
+    Ok(combined)
+}
+
 impl Api {
     pub fn connect(base: &str, auth: Authentication) -> Result<Self> {
         let base = normalize_base(base)?;
@@ -751,6 +773,57 @@ impl Api {
         let mut users: Vec<User> = self.post_json("/users/ids", &ids)?;
         users.sort_by_key(|u| u.label().to_lowercase());
         Ok(users)
+    }
+
+    /// All account settings use ONLY the authenticated user's identity,
+    /// never an administrator token, and never change server configuration.
+    pub fn my_profile(&self) -> Result<User> {
+        self.get("/users/me")
+    }
+
+    /// Save user notification preferences via PATCH /users/me/patch. Read the
+    /// current map immediately before writing: the official desktop/mobile
+    /// apps store additional notify_props keys we must not erase.
+    pub fn set_my_notifications(&self, desktop: &str, email: &str, push: &str)
+        -> Result<User> {
+        let current = self.my_profile()?;
+        let notify_props = merged_notify_props(&current.notify_props, desktop, email, push)?;
+        let result: User = response_ok(self.client.put(self.url(
+            &format!("/users/{}/patch", self.me.id)))
+            .bearer_auth(&self.token)
+            .json(&json!({"notify_props": notify_props}))
+            .send().context("Не удалось сохранить настройки уведомлений")?)?
+            .json().context("Сервер вернул неверный профиль после изменения уведомлений")?;
+        // A policy-managed server can silently ignore some requested fields.
+        // Fetch the authoritative values before reporting success.
+        if result.id != self.me.id {
+            bail!("Сервер вернул неожиданный профиль пользователя");
+        }
+        self.my_profile()
+    }
+
+    /// Only ordinary self-service profile fields are exposed. The server
+    /// retains control of username, email, roles, passwords and SSO.
+    pub fn patch_my_profile(&self, nickname: &str, position: &str) -> Result<User> {
+        let nickname = nickname.trim();
+        let position = position.trim();
+        if nickname.chars().count() > 64 || position.chars().count() > 128 {
+            bail!("Слишком длинное отображаемое имя или должность");
+        }
+        if [nickname, position].iter().any(|value|
+            value.chars().any(|c| c.is_control() || c == '<' || c == '>')) {
+            bail!("Имя и должность содержат недопустимые символы");
+        }
+        let result: User = response_ok(self.client.put(self.url(
+            &format!("/users/{}/patch", self.me.id)))
+            .bearer_auth(&self.token)
+            .json(&json!({"nickname": nickname, "position": position}))
+            .send().context("Сервер отклонил изменение профиля")?)?
+            .json().context("Сервер вернул некорректный профиль")?;
+        if result.id != self.me.id {
+            bail!("Сервер вернул неожиданный профиль пользователя");
+        }
+        self.my_profile()
     }
 
     pub fn user_profile(&self, user_id: &str) -> Result<User> {
@@ -1267,6 +1340,23 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::{normalize_base, emoji_name};
+
+    #[test]
+    fn account_notification_merge_preserves_unsupported_server_settings() {
+        let mut original = HashMap::new();
+        original.insert("mention_keys".into(), "confidential,private".into());
+        original.insert("desktop_sound".into(), "true".into());
+        original.insert("desktop".into(), "all".into());
+        let merged = super::merged_notify_props(&original, "mention", "false", "none").unwrap();
+        assert_eq!(merged.get("desktop").map(String::as_str), Some("mention"));
+        assert_eq!(merged.get("push").map(String::as_str), Some("none"));
+        assert_eq!(merged.get("email").map(String::as_str), Some("false"));
+        assert_eq!(merged.get("mention_keys").map(String::as_str),
+            Some("confidential,private"));
+        assert_eq!(original.get("desktop").map(String::as_str), Some("all"));
+        assert!(super::merged_notify_props(&original, "all", "bad", "none").is_err());
+        assert!(super::merged_notify_props(&original, "all", "true", "default").is_err());
+    }
 
     #[test]
     fn scheduled_update_preserves_context_and_rejects_invalid_text() {
