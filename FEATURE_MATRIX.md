@@ -68,3 +68,11 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Still outstanding: true system tray/window minimize-to-tray, scheduled messages, integrated calls/screen share, plugin pages, Boards/Playbooks, comprehensive color emoji atlas and pixel-perfect formatting.
 
 - Typing awareness: incoming Mattermost WebSocket typing messages scoped to current channel/thread, with 5-second expiry; outgoing lightweight typing events via REST POST /users/me/typing throttled to 4s and user opt-out; never sends draft text.
+
+## v0.17 native tray
+- Windows notification-area icon and native menu from the Rust tray-icon crate, created only once on the UI event loop.
+- Close-to-tray (toggle per-session), explicit Hide, Show, Quit, Restore by left/double click, optional command-line --tray startup.
+- Last desktop notification channel can be opened from tray without including message bodies or sender identity.
+- Notifications toggle through tray menu, with existing per-channel/DND rules retained; draft persistence before hiding/exiting.
+- Windows-only implementation; on unsupported OS or if tray initialization fails, normal visible-window behavior remains.
+- Still missing: native Windows-toast click-through, persistent tray preference, voice/video calls and plugin parity.
