@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}, path::Path
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -79,6 +79,10 @@ pub struct LiteApp {
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     thread_drafts: HashMap<String, String>,
     pending_attachments: HashMap<String, Vec<PathBuf>>,
+    local_previewer: LocalPreviewer,
+    local_preview_textures: HashMap<PathBuf, egui::TextureHandle>,
+    local_preview_requested: HashSet<PathBuf>,
+    local_preview_failed: HashSet<PathBuf>,
     draft_store: DraftStore,
     draft_scope: String, draft_restoring: bool, draft_ready: bool,
     last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
@@ -187,6 +191,10 @@ impl Default for LiteApp {
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             thread_drafts: HashMap::new(), pending_attachments: HashMap::new(),
+            local_previewer: LocalPreviewer::start(),
+            local_preview_textures: HashMap::new(),
+            local_preview_requested: HashSet::new(),
+            local_preview_failed: HashSet::new(),
             draft_store: DraftStore::start(),
             draft_scope: String::new(), draft_restoring: false, draft_ready: false,
             last_draft_scan: Instant::now() - Duration::from_secs(5),
@@ -1470,6 +1478,9 @@ impl LiteApp {
                     self.category_collapsed.clear();
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.thread_drafts.clear(); self.pending_attachments.clear();
+                    self.local_preview_textures.clear();
+                    self.local_preview_failed.clear();
+                    self.local_preview_requested.clear();
                     self.draft_scope.clear();
                     self.draft_restoring = false; self.draft_ready = false;
                     self.draft_browser_open = false; self.last_draft_snapshot.clear();
@@ -1988,6 +1999,46 @@ impl LiteApp {
         self.scheduled_loading = true;
         self.schedule_list_open = true;
         self.command(Command::LoadScheduledPosts(team));
+    }
+
+    fn poll_local_previews(&mut self, ctx: &egui::Context) {
+        // Unstage / logout evicts textures, including paths no longer visible.
+        // Never store absolute paths or decoded image data on disk.
+        let staged: HashSet<PathBuf> = self.pending_attachments.values()
+            .flat_map(|paths| paths.iter().cloned()).collect();
+        self.local_preview_textures.retain(|path, _| staged.contains(path));
+        self.local_preview_failed.retain(|path| staged.contains(path));
+
+        for _ in 0..8 {
+            let Some((path, result)) = self.local_previewer.next() else { break };
+            self.local_preview_requested.remove(&path);
+            if !self.connected || !staged.contains(&path) { continue; }
+            match result {
+                Some(pixels) => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        pixels.size, &pixels.rgba);
+                    let texture = ctx.load_texture(
+                        "local-staged-preview", image, egui::TextureOptions::LINEAR);
+                    if self.local_preview_textures.len() >= 12
+                        && !self.local_preview_textures.contains_key(&path) {
+                        if let Some(old) = self.local_preview_textures.keys().next().cloned() {
+                            self.local_preview_textures.remove(&old);
+                        }
+                    }
+                    self.local_preview_textures.insert(path, texture);
+                    ctx.request_repaint();
+                }
+                None => {
+                    if self.local_preview_failed.len() >= 64 {
+                        self.local_preview_failed.clear();
+                    }
+                    self.local_preview_failed.insert(path);
+                }
+            }
+        }
+        if !self.local_preview_requested.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
     }
 
     fn attachment_key(&self, thread: bool) -> String {
@@ -2982,6 +3033,18 @@ impl LiteApp {
         let attachments = self.pending_attachments.get(&context)
             .cloned().unwrap_or_default();
         let has_files = !attachments.is_empty();
+        // Queue previews only for the visible composer. A bounded worker
+        // decodes small images; the UI never reads image bytes from disk.
+        for path in &attachments {
+            if self.local_preview_requested.len() >= 8 { break; }
+            if local_preview::may_preview(path)
+                && !self.local_preview_textures.contains_key(path)
+                && !self.local_preview_requested.contains(path)
+                && !self.local_preview_failed.contains(path)
+                && self.local_previewer.request(path.clone()) {
+                self.local_preview_requested.insert(path.clone());
+            }
+        }
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let mut send = false;
         let mut schedule = false;
@@ -3053,16 +3116,32 @@ impl LiteApp {
                         .unwrap_or_else(|| "недоступен".into());
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(format!("{} · {}", name.chars().take(50).collect::<String>(), size));
-                            if ui.add_enabled(!pending, egui::Button::new("Удалить"))
-                                .on_hover_text("Убрать вложение из черновика").clicked() {
-                                remove_attachment = Some(index);
+                            if let Some(texture) = self.local_preview_textures.get(path) {
+                                let original = texture.size_vec2();
+                                ui.image((texture.id(), original));
+                            } else if self.local_preview_requested.contains(path) {
+                                ui.spinner();
                             }
+                            ui.vertical(|ui| {
+                                ui.label(format!("{} · {}",
+                                    name.chars().take(50).collect::<String>(), size));
+                                if ui.add_enabled(!pending, egui::Button::new("Убрать"))
+                                    .on_hover_text("Убрать вложение из черновика").clicked() {
+                                    remove_attachment = Some(index);
+                                }
+                            });
                         });
                     });
                 }
             });
-            ui.small("Файлы будут отправлены вместе с текстом одним сообщением. До 5 файлов.");
+            ui.small("Файлы отправятся вместе с текстом одним сообщением. До 5 файлов. GIF показывается статичным кадром.");
+            if pending {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Загружаем вложения и отправляем сообщение…");
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
         }
         if let Some(index) = remove_attachment {
             if let Some(files) = self.pending_attachments.get_mut(&context) {
@@ -4426,6 +4505,7 @@ impl eframe::App for LiteApp {
             self.hide_to_tray(ctx);
         }
         self.events(ctx);
+        self.poll_local_previews(ctx);
         self.typing_users.retain(|_, (_, _, at)|
             at.elapsed() < Duration::from_secs(6));
         self.handle_draft_events();
