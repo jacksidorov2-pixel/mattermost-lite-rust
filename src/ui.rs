@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}, path::PathBuf};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -75,6 +75,7 @@ pub struct LiteApp {
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     thread_drafts: HashMap<String, String>,
+    pending_attachments: HashMap<String, Vec<PathBuf>>,
     draft_store: DraftStore,
     draft_scope: String, draft_restoring: bool, draft_ready: bool,
     last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
@@ -179,7 +180,8 @@ impl Default for LiteApp {
             search_has_files: false, active_search_query: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
-            thread_drafts: HashMap::new(), draft_store: DraftStore::start(),
+            thread_drafts: HashMap::new(), pending_attachments: HashMap::new(),
+            draft_store: DraftStore::start(),
             draft_scope: String::new(), draft_restoring: false, draft_ready: false,
             last_draft_scan: Instant::now() - Duration::from_secs(5),
             last_draft_snapshot: HashMap::new(), draft_browser_open: false,
@@ -264,6 +266,20 @@ fn next_unread_id(order: &[String], current: &str,
         }
     }
     None
+}
+
+/// Paths are per-context and contain no file data or credentials.
+fn attachment_context(channel_id: &str, root_id: Option<&str>) -> String {
+    match root_id.filter(|root| !root.is_empty()) {
+        Some(root) => format!("t:{channel_id}:{root}"),
+        None => format!("c:{channel_id}"),
+    }
+}
+
+fn attachment_display_size(bytes: u64) -> String {
+    if bytes >= 1_048_576 { format!("{:.1} МБ", bytes as f64 / 1_048_576.0) }
+    else if bytes >= 1_024 { format!("{:.1} КБ", bytes as f64 / 1_024.0) }
+    else { format!("{bytes} Б") }
 }
 
 fn remember_channel(history: &mut Vec<String>, channel: &str) {
@@ -1810,13 +1826,47 @@ impl LiteApp {
         self.command(Command::LoadScheduledPosts(team));
     }
 
+    fn attachment_key(&self, thread: bool) -> String {
+        attachment_context(&self.channel_id,
+            if thread { Some(&self.thread_id) } else { None })
+    }
+
+    fn queue_attachments(&mut self, thread: bool, paths: Vec<PathBuf>) {
+        if !self.connected || self.channel_id.is_empty() { return; }
+        let key = self.attachment_key(thread);
+        if !self.pending_attachments.contains_key(&key)
+            && self.pending_attachments.len() >= 24 {
+            self.notice = "Слишком много каналов с ожидающими вложениями".into();
+            return;
+        }
+        let pending = self.pending_attachments.entry(key).or_default();
+        let mut errors = 0usize;
+        for path in paths.into_iter().take(10) {
+            if pending.len() >= 5 { errors += 1; continue; }
+            if pending.contains(&path) { continue; }
+            let valid = std::fs::metadata(&path).ok()
+                .is_some_and(|meta| meta.is_file()
+                    && meta.len() > 0 && meta.len() <= 200 * 1024 * 1024);
+            if valid { pending.push(path); } else { errors += 1; }
+        }
+        if errors > 0 {
+            self.notice = format!("Не добавлено файлов: {errors}. До 5 вложений по 200 МиБ каждое.");
+        } else if !pending.is_empty() {
+            self.notice = "Файлы прикреплены к черновику. Для отправки нажми «Отправить».".into();
+        }
+    }
+
     fn send(&mut self, thread: bool) {
         let text = if thread { &self.thread_draft } else { &self.draft };
         let pending = if thread { self.sending_thread } else { self.sending };
-        if text.trim().is_empty() || pending || self.channel_id.is_empty() { return; }
+        let key = self.attachment_key(thread);
+        let paths = self.pending_attachments.get(&key).cloned().unwrap_or_default();
+        if (text.trim().is_empty() && paths.is_empty()) || pending
+            || self.channel_id.is_empty() { return; }
         self.command(Command::Send {
             channel_id: self.channel_id.clone(), message: text.trim().to_owned(),
-            root_id: if thread { Some(self.thread_id.clone()) } else { None }
+            root_id: if thread { Some(self.thread_id.clone()) } else { None },
+            paths
         });
         if thread { self.sending_thread = true; } else { self.sending = true; }
     }
