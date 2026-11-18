@@ -1464,3 +1464,37 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     if let Some(flag) = socket_stop.take() { flag.store(true, Ordering::Relaxed); }
     if let Some(flag) = asset_stop.take() { flag.store(true, Ordering::Relaxed); }
 }
+
+#[cfg(test)]
+mod history_window_tests {
+    use super::*;
+
+    fn fixture(index: usize) -> Post {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("post{index:04}"),
+            "user_id": "u",
+            "channel_id": "c",
+            "create_at": index as i64 * 1000,
+            "message": "test"
+        })).unwrap()
+    }
+
+    #[test]
+    fn reading_older_messages_preserves_oldest_and_bounded_memory() {
+        let previous: Vec<Post> = (200..560).map(fixture).collect();
+        let earlier: Vec<Post> = (100..200).map(fixture).collect();
+        let merged = merge_older_history(earlier, &previous);
+        assert_eq!(merged.len(), 360);
+        assert_eq!(merged.first().unwrap().id, "post0100");
+        assert_eq!(merged.last().unwrap().id, "post0459");
+        assert!(merged.windows(2).all(|w| w[0].create_at <= w[1].create_at));
+    }
+
+    #[test]
+    fn older_window_deduplicates_pages() {
+        let last = vec![fixture(3), fixture(4)];
+        let result = merge_older_history(vec![fixture(1), fixture(3)], &last);
+        assert_eq!(result.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["post0001","post0003","post0004"]);
+    }
+}
