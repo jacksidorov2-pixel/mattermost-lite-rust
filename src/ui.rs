@@ -3455,7 +3455,7 @@ impl LiteApp {
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
-                    if ui.add_enabled(!pending, egui::Button::new("😊"))
+                    if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
                         .on_hover_text("Вставить эмодзи в сообщение").clicked() {
                         open_emoji = true;
                     }
