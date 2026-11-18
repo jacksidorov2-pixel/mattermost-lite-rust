@@ -3355,8 +3355,15 @@ impl LiteApp {
         let newest_post = posts.iter().rev()
             .find(|post| post.delete_at == 0 && post.is_channel_root() && !post.is_system())
             .map(|post| post.id.clone());
+        // Each conversation has a stable scroll position. Reusing one scroll
+        // ID across all channels caused visual jumps on chat switches.
+        let scroll_id = if thread {
+            format!("thread-scroll-{}-{}", self.channel_id, self.thread_id)
+        } else {
+            format!("channel-scroll-{}", self.channel_id)
+        };
         let scroll = egui::ScrollArea::vertical()
-            .id_salt(if thread { "thread_message_scroll" } else { "channel_message_scroll" })
+            .id_salt(scroll_id)
             .stick_to_bottom(!self.jump_mode && !self.history_browsing)
             .auto_shrink([false, false]).show(ui, |ui| {
             let mut previous_date = String::new();
