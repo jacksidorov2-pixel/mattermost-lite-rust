@@ -835,6 +835,7 @@ impl LiteApp {
         let tx = self.notification_feedback_tx.clone();
         std::thread::spawn(move || {
             let result = notify_rust::Notification::new()
+                .app_id(crate::windows_identity::APP_ID)
                 .summary("Mattermost Lite").body(message)
                 .show().map(|_| ()).map_err(|e| e.to_string());
             let _ = tx.send((is_test, result));
@@ -4306,6 +4307,10 @@ impl Drop for LiteApp {
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.tray_hidden {
+            // Do not rely solely on redraws of an invisible viewport to poll tray actions.
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
         self.poll_tray(ctx);
         if !self.tray_quitting && self.close_to_tray && self.tray.is_some()
             && ctx.input(|i| i.viewport().close_requested()) {
