@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -89,6 +89,13 @@ pub struct LiteApp {
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
+    tray: Option<SystemTray>,
+    tray_attempted: bool,
+    tray_hidden: bool,
+    close_to_tray: bool,
+    start_hidden: bool,
+    tray_quitting: bool,
+    last_alert_channel: Option<String>,
     user_statuses: HashMap<String, String>,
     last_presence_refresh: Instant,
     typing_users: HashMap<String, (String, String, Instant)>,
@@ -168,6 +175,9 @@ impl Default for LiteApp {
             markdown_cache: CommonMarkCache::default(),
             notifications_enabled: false,
             last_notification: Instant::now() - Duration::from_secs(30),
+            tray: None, tray_attempted: false, tray_hidden: false,
+            close_to_tray: true, start_hidden: false, tray_quitting: false,
+            last_alert_channel: None,
             user_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
             typing_users: HashMap::new(),
@@ -702,6 +712,8 @@ impl LiteApp {
                         && may_notify(mode, mentioned, direct, self.my_status == "dnd")
                         && self.last_notification.elapsed() >= Duration::from_secs(10) {
                         self.last_notification = Instant::now();
+                        // Store only the channel ID, never message text or sender details.
+                        self.last_alert_channel = Some(channel_id.clone());
                         let text = if mention_worthy { "Новое упоминание или личное сообщение" }
                             else { "Новое сообщение" };
                         // Never send message body, channel title or sender identity to the OS.
@@ -1336,6 +1348,62 @@ impl LiteApp {
         self.notice = "Черновики очищены".into();
     }
 
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if self.tray.is_none() {
+            self.notice = "Трей Windows недоступен — окно остаётся открытым".into();
+            return;
+        }
+        self.persist_drafts(true);
+        self.tray_hidden = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.tray_hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        if !self.tray_attempted {
+            self.tray_attempted = true;
+            match SystemTray::new(ctx.clone()) {
+                Ok(manager) => {
+                    self.tray = Some(manager);
+                    if self.start_hidden { self.hide_to_tray(ctx); }
+                }
+                Err(_) => {
+                    // Never hide the app if the shell icon could not be created.
+                    self.close_to_tray = false;
+                }
+            }
+        }
+        for _ in 0..16 {
+            let action = self.tray.as_ref().and_then(SystemTray::next_action);
+            let Some(action) = action else { break };
+            match action {
+                TrayAction::Show => self.restore_from_tray(ctx),
+                TrayAction::Hide => self.hide_to_tray(ctx),
+                TrayAction::OpenLastAlert => {
+                    if let Some(id) = self.last_alert_channel.clone() {
+                        if self.connected { self.open_channel(id); }
+                    }
+                    self.restore_from_tray(ctx);
+                }
+                TrayAction::ToggleNotifications => {
+                    self.notifications_enabled = !self.notifications_enabled;
+                }
+                TrayAction::Quit => {
+                    self.tray_quitting = true;
+                    self.persist_drafts(true);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
     fn cycle_channel(&mut self, reverse: bool) {
         let mut ordered = Vec::<String>::new();
         if self.sidebar_team == self.team_id && !self.sidebar_categories.is_empty() {
@@ -1676,6 +1744,15 @@ impl LiteApp {
                                 }
                             });
                             ui.small(&self.font_status);
+                            if self.tray.is_some() {
+                                ui.separator();
+                                ui.checkbox(&mut self.close_to_tray,
+                                    "Закрытие окна сворачивает в трей");
+                                if ui.button("Свернуть в трей").clicked() {
+                                    self.hide_to_tray(ctx);
+                                    ui.close_menu();
+                                }
+                            }
                         });
                     });
                 });
@@ -3450,6 +3527,12 @@ impl Drop for LiteApp {
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_tray(ctx);
+        if !self.tray_quitting && self.close_to_tray && self.tray.is_some()
+            && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
         self.events(ctx);
         self.typing_users.retain(|_, (_, _, at)|
             at.elapsed() < Duration::from_secs(6));
@@ -3541,7 +3624,11 @@ impl eframe::App for LiteApp {
             self.center(ctx);
             self.overlays(ctx);
         } else { self.login_screen(ctx); }
-        ctx.request_repaint_after(Duration::from_millis(750));
+        ctx.request_repaint_after(if self.tray_hidden {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(750)
+        });
     }
 }
 
@@ -3556,6 +3643,9 @@ pub fn launch() -> eframe::Result<()> {
             let report = font_support::install(&cc.egui_ctx);
             let mut app = LiteApp::default();
             app.font_status = report;
+            // Optional startup mode for a shortcut or Windows Task Scheduler.
+            // Never hide when the system tray cannot be initialized.
+            app.start_hidden = std::env::args().any(|arg| arg == "--tray");
             app.zoom_factor = 1.15;
             cc.egui_ctx.set_zoom_factor(app.zoom_factor);
             Ok(Box::new(app))
