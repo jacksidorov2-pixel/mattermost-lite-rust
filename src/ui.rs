@@ -76,6 +76,7 @@ pub struct LiteApp {
     channel_id: String, posts: Vec<Post>,
     history_loading: bool, history_exhausted: bool, history_browsing: bool,
     history_anchor_pending: Option<String>, history_anchor: Option<String>,
+    history_scroll_latest: bool,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
@@ -212,6 +213,7 @@ impl Default for LiteApp {
             channel_id: String::new(), posts: vec![],
             history_loading: false, history_exhausted: false, history_browsing: false,
             history_anchor_pending: None, history_anchor: None,
+            history_scroll_latest: false,
             recent_posts: HashMap::new(), dm_sidebar_limit: preferences.dm_limit,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
@@ -2265,6 +2267,7 @@ impl LiteApp {
         self.history_browsing = false;
         self.history_anchor_pending = None;
         self.history_anchor = None;
+        self.history_scroll_latest = false;
     }
 
     fn open_channel(&mut self, id: String) {
@@ -3336,6 +3339,9 @@ impl LiteApp {
 
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
+        let newest_post = posts.iter().rev()
+            .find(|post| post.delete_at == 0 && post.is_channel_root() && !post.is_system())
+            .map(|post| post.id.clone());
         let scroll = egui::ScrollArea::vertical()
             .id_salt(if thread { "thread_message_scroll" } else { "channel_message_scroll" })
             .stick_to_bottom(!self.jump_mode && !self.history_browsing)
@@ -3603,6 +3609,11 @@ impl LiteApp {
                 if !thread && self.history_anchor.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Min));
                     self.history_anchor = None;
+                }
+                if !thread && self.history_scroll_latest
+                    && newest_post.as_deref() == Some(post.id.as_str()) {
+                    ui.scroll_to_rect(row.response.rect, Some(egui::Align::Max));
+                    self.history_scroll_latest = false;
                 }
                 if self.jump_target.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
@@ -4006,6 +4017,7 @@ impl LiteApp {
                     if self.history_browsing && ui.small_button("↓ К последним")
                         .on_hover_text("Вернуться к актуальной переписке").clicked() {
                         self.reset_history_state();
+                        self.history_scroll_latest = true;
                         self.posts.clear();
                         self.command(Command::SelectChannel(self.channel_id.clone()));
                     }
