@@ -785,9 +785,6 @@ fn paint_reaction_chip(
         painter.image(id, image,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE);
-    } else if native_icons::paint_colored_reaction(painter, emoji,
-        rect.left_center() + egui::vec2(18.0, 0.0)) {
-        // Colored vector emoji fits the same fixed-size chip as a PNG/GIF.
     } else {
         let text = readable_reaction(emoji, ui.ctx());
         let label = if text.chars().count() > 5 {
@@ -3164,14 +3161,58 @@ impl LiteApp {
             });
     }
 
+    /// Render simple plain post text with the same high-quality color image
+    /// set used by reactions and picker. Complex Markdown stays on the
+    /// CommonMark path so links, tables, code and formatting remain intact.
+    fn show_plain_colored_message(&mut self, ui: &mut egui::Ui, message: &str) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        if message.contains("http://") || message.contains("https://")
+            || message.chars().any(|c|
+                matches!(c, '`' | '<' | '>' | '[' | ']' | '*' | '_' | '~' | '#'
+                    | '|' | '\\')) {
+            return false;
+        }
+        if !message.graphemes(true).any(color_emoji::available) { return false; }
+        for line in message.lines().take(150) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let mut plain = String::new();
+                for glyph in line.graphemes(true) {
+                    if color_emoji::available(glyph) {
+                        if !plain.is_empty() {
+                            ui.label(std::mem::take(&mut plain));
+                        }
+                        if let Some(id) = self.color_emojis.texture(ui.ctx(), glyph) {
+                            ui.image((id, egui::vec2(19.0, 19.0)))
+                                .on_hover_text(glyph);
+                        } else {
+                            ui.label(glyph);
+                        }
+                    } else {
+                        plain.push_str(glyph);
+                    }
+                }
+                if !plain.is_empty() { ui.label(plain); }
+            });
+        }
+        true
+    }
+
     /// Render standard Markdown normally. For lines with resolved custom emoji,
     /// compose the surrounding Markdown fragments and small native image widgets.
     /// Fenced code is left untouched rather than treated as emoji markup.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
         let message = render_standard_emoji_shortcodes_with_fallback(source,
-            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
+            |symbol| color_emoji::available(symbol)
+                || font_support::emoji_supported(ui.ctx(), symbol));
         let message = readable_literal_emojis(&message,
-            |symbol| font_support::emoji_supported(ui.ctx(), symbol));
+            |symbol| color_emoji::available(symbol)
+                || font_support::emoji_supported(ui.ctx(), symbol));
+        let message = crate::linkify::autolink_plain_urls(&message);
+        if !message.contains(" :") && !message.contains(':')
+            && self.show_plain_colored_message(ui, &message) {
+            return;
+        }
         if message.contains("`") || message.contains("~~~") {
             // Avoid interpreting code spans or fenced code as custom emojis.
             // Single-line inline-code outside a shortcode does not affect normal rendering.
@@ -3319,7 +3360,9 @@ impl LiteApp {
                                         .or_else(|| self.custom_emojis.iter()
                                             .find(|custom| custom.name == *emoji).map(|c| &c.id))
                                         .and_then(|id| self.emoji_texture(id, ui.ctx()))
-                                        .map(|texture| texture.id());
+                                        .map(|texture| texture.id())
+                                        .or_else(|| self.color_emojis.texture(
+                                            ui.ctx(), &emoji_symbol(emoji)));
                                     if paint_reaction_chip(ui, emoji, *count, *mine,
                                         image_id, self.dark).clicked() {
                                         action = Some(Action::ReactEmoji(post.id.clone(), emoji.clone()));
@@ -4532,6 +4575,7 @@ impl LiteApp {
                             ui.horizontal_wrapped(|ui| {
                                 for emoji in &matches {
                                     let Some(shortcode) = emoji.shortcode() else { continue; };
+                                    let icon = self.color_emojis.texture(ui.ctx(), emoji.as_str());
                                     let supported = font_support::emoji_supported(ui.ctx(), emoji.as_str());
                                     let caption = if supported {
                                         emoji.as_str().to_owned()
@@ -4539,13 +4583,16 @@ impl LiteApp {
                                         shortcode.chars().take(4).collect::<String>().to_uppercase()
                                     };
                                     let size = if supported { 23.0 } else { 11.0 };
-                                    let colored = native_icons::has_colored_reaction(shortcode);
                                     let response = ui.add_sized([41.0, 39.0],
                                         egui::Button::new(RichText::new(
-                                            if colored { String::new() } else { caption }).size(size)));
-                                    if colored {
-                                        native_icons::paint_colored_reaction(
-                                            ui.painter(), shortcode, response.rect.center());
+                                            if icon.is_some() { String::new() } else { caption }).size(size)));
+                                    if let Some(id) = icon {
+                                        ui.painter().image(id,
+                                            egui::Rect::from_center_size(
+                                                response.rect.center(), egui::vec2(27.0, 27.0)),
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                            Color32::WHITE);
                                     }
                                     if response.on_hover_text(format!(":{}: — {}",
                                         shortcode, emoji.name())).clicked() {
@@ -5058,6 +5105,7 @@ impl Drop for LiteApp {
 
 impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.color_emojis.begin_frame();
         if self.tray_hidden {
             // Do not rely solely on redraws of an invisible viewport to poll tray actions.
             ctx.request_repaint_after(Duration::from_millis(350));
