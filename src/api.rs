@@ -359,7 +359,7 @@ impl Api {
     }
 
     pub fn posts(&mut self, channel_id: &str) -> Result<Vec<Post>> {
-        self.posts_page(channel_id, 0)
+        self.posts_page(channel_id, 0).map(|(posts, _)| posts)
     }
 
     pub fn posts_page(&mut self, channel_id: &str, page_number: usize)
