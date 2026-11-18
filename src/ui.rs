@@ -113,7 +113,7 @@ pub struct LiteApp {
     avatar_requests: HashSet<String>,
     avatar_failures: HashMap<String, Instant>,
     preview_requests: HashSet<String>,
-    preview_failures: HashSet<String>,
+    preview_failures: HashMap<String, Instant>,
     file_infos: HashMap<String, FileInfo>,
     file_requests: HashSet<String>,
     missing_files: HashSet<String>,
@@ -244,7 +244,7 @@ impl Default for LiteApp {
             image_view_id: String::new(), image_view_zoom: 1.0, image_view_loading: false,
             image_view_texture: None, image_view_failed: false,
             avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
-            preview_requests: HashSet::new(), preview_failures: HashSet::new(),
+            preview_requests: HashSet::new(), preview_failures: HashMap::new(),
             file_infos: HashMap::new(), file_requests: HashSet::new(),
             missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
@@ -1570,7 +1570,8 @@ impl LiteApp {
                         }
                     }
                     if info.previewable() && !self.previews.contains_key(&info.id)
-                        && !self.preview_failures.contains(&info.id)
+                        && !self.preview_failures.get(&info.id)
+                            .is_some_and(|when| when.elapsed() < Duration::from_secs(90))
                         && self.preview_requests.len() < 15
                         && self.preview_requests.insert(info.id.clone()) {
                         self.command(Command::LoadThumbnail(info.id.clone()));
@@ -1592,14 +1593,15 @@ impl LiteApp {
                                 self.previews.remove(&old);
                             }
                         }
+                        self.preview_failures.remove(&file_id);
                         self.previews.insert(file_id, texture);
                     } else {
-                        self.preview_failures.insert(file_id);
+                        self.preview_failures.insert(file_id, Instant::now());
                     }
                 }
                 Event::ThumbnailMissing(id) => {
                     self.preview_requests.remove(&id);
-                    self.preview_failures.insert(id);
+                    self.preview_failures.insert(id, Instant::now());
                 }
                 Event::ImageViewerReady { file_id, image } => {
                     if self.connected && self.image_view_id == file_id {
@@ -3324,6 +3326,18 @@ impl LiteApp {
                         ui.add_space(7.0);
                     }
                 }
+                // System events (join/leave/add/remove/rename) must not look
+                // like user-authored chat messages with avatars and actions.
+                if post.is_system() {
+                    ui.add_space(3.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(post.system_summary())
+                            .size(11.0).italics()
+                            .color(theme_color(self.dark, MUTED)));
+                    });
+                    ui.add_space(4.0);
+                    continue;
+                }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
@@ -3361,7 +3375,7 @@ impl LiteApp {
                         }
                         for id in post.file_ids.iter().take(12) {
                             let info = self.file_infos.get(id);
-                            ui.group(|ui| {
+                            let file_card = ui.group(|ui| {
                                 ui.set_max_width(ui.available_width().min(420.0).max(180.0));
                                 let title = info.map(FileInfo::display_name)
                                     .unwrap_or_else(|| "Вложение (получаем имя…)".to_owned());
@@ -3389,14 +3403,41 @@ impl LiteApp {
                                         .on_hover_text("Открыть изображение крупнее").clicked() {
                                         action = Some(Action::OpenImage(id.clone()));
                                     }
-                                } else if info.is_some_and(FileInfo::previewable)
-                                    && !self.preview_failures.contains(id) {
-                                    ui.small("Загружаем превью…");
+                                } else if info.is_some_and(FileInfo::previewable) {
+                                    if self.preview_requests.contains(id) {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.small("Загружаем превью…");
+                                        });
+                                    } else if self.preview_failures.get(id)
+                                        .is_some_and(|when| when.elapsed() < Duration::from_secs(90)) {
+                                        ui.small("Превью недоступно — повторим позже");
+                                    } else {
+                                        ui.small("Изображение ожидает загрузки…");
+                                    }
                                 }
                                 if ui.small_button("Скачать файл").clicked() {
                                     action = Some(Action::File(id.clone()));
                                 }
+                                if self.preview_failures.contains_key(id)
+                                    && ui.small_button("Повторить превью").clicked() {
+                                    self.preview_failures.remove(id);
+                                }
                             });
+                            // Request only attachments actually visible in the
+                            // scroll area; don't occupy the 15 worker slots with
+                            // offscreen images while the user scrolls.
+                            if ui.is_rect_visible(file_card.response.rect)
+                                && self.file_infos.get(id).is_some_and(FileInfo::previewable)
+                                && !self.previews.contains_key(id)
+                                && !self.preview_failures.get(id)
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+                                && !self.preview_requests.contains(id)
+                                && self.preview_requests.len() < 15 {
+                                self.preview_failures.remove(id);
+                                self.preview_requests.insert(id.clone());
+                                self.command(Command::LoadThumbnail(id.clone()));
+                            }
                         }
                         if !post.metadata.reactions.is_empty() {
                             let reactions = grouped_reactions(&post.metadata.reactions, &self.my_id);
