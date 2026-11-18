@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -243,7 +243,7 @@ impl Post {
     pub fn is_channel_root(&self) -> bool { self.root_id.is_empty() }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScheduledPost {
     #[serde(default)]
     pub id: String,
@@ -259,6 +259,25 @@ pub struct ScheduledPost {
     pub scheduled_at: i64,
     #[serde(default)]
     pub error_code: String,
+    #[serde(default)]
+    pub file_ids: Vec<String>,
+    #[serde(default)]
+    pub repeat_type: String,
+    #[serde(default)]
+    pub repeat_timezone: String,
+    /// Preserve server properties, metadata and unknown fields when updating.
+    /// The official client sends the complete ScheduledPost in its PUT request.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl ScheduledPost {
+    pub fn can_edit_as_text(&self) -> bool {
+        self.file_ids.is_empty()
+            && self.repeat_type.is_empty()
+            && self.extra.get("type").and_then(serde_json::Value::as_str)
+                .is_none_or(|kind| kind.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -304,6 +323,25 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_edit_preserves_unknown_server_fields_and_blocks_special_posts() {
+        let post: ScheduledPost = serde_json::from_str(
+            r#"{"id":"a","user_id":"u","channel_id":"c","message":"test","scheduled_at":1795000000000,"props":{"custom":"retained"},"file_ids":[]}"#
+        ).unwrap();
+        assert!(post.can_edit_as_text());
+        let round_trip = serde_json::to_value(&post).unwrap();
+        assert_eq!(round_trip["props"]["custom"], "retained");
+        let with_file: ScheduledPost = serde_json::from_str(
+            r#"{"id":"a","file_ids":["file1"]}"#).unwrap();
+        assert!(!with_file.can_edit_as_text());
+        let recurring: ScheduledPost = serde_json::from_str(
+            r#"{"id":"a","repeat_type":"weekly"}"#).unwrap();
+        assert!(!recurring.can_edit_as_text());
+        let special: ScheduledPost = serde_json::from_str(
+            r#"{"id":"a","type":"custom_post_type"}"#).unwrap();
+        assert!(!special.can_edit_as_text());
+    }
 
     #[test]
     fn parses_scheduled_post_map_from_server() {
