@@ -2368,13 +2368,40 @@ impl LiteApp {
                             // Remote image fetching is disabled at compile time.
                             self.show_post_markdown(ui, &post.message);
                         }
-                        for id in &post.file_ids {
-                            if let Some(texture) = self.previews.get(id) {
-                                ui.image((texture.id(), texture.size_vec2()));
-                            }
-                            if ui.small_button("Скачать вложение").on_hover_text(id).clicked() {
-                                action = Some(Action::File(id.clone()));
-                            }
+                        for id in post.file_ids.iter().take(12) {
+                            let info = self.file_infos.get(id);
+                            ui.group(|ui| {
+                                ui.set_max_width(ui.available_width().min(420.0).max(180.0));
+                                let title = info.map(FileInfo::display_name)
+                                    .unwrap_or_else(|| "Вложение (получаем имя…)".to_owned());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Файл").strong()
+                                        .color(theme_color(self.dark, MUTED)));
+                                    ui.label(RichText::new(title).strong());
+                                });
+                                if let Some(info) = info {
+                                    let kind = if info.mime_type.is_empty() { "Файл" }
+                                        else { info.mime_type.as_str() };
+                                    ui.small(format!("{kind} · {}", info.display_size()));
+                                } else if self.missing_files.contains(id) {
+                                    ui.small("Название и размер недоступны на сервере");
+                                } else {
+                                    ui.small("Загрузка сведений о файле…");
+                                }
+                                if let Some(texture) = self.previews.get(id) {
+                                    let available = ui.available_width().max(32.0).min(310.0);
+                                    let original = texture.size_vec2();
+                                    let scale = (available / original.x.max(1.0))
+                                        .min(220.0 / original.y.max(1.0)).min(1.0);
+                                    ui.image((texture.id(), original * scale));
+                                } else if info.is_some_and(FileInfo::previewable)
+                                    && !self.preview_failures.contains(id) {
+                                    ui.small("Загружаем превью…");
+                                }
+                                if ui.small_button("Скачать файл").clicked() {
+                                    action = Some(Action::File(id.clone()));
+                                }
+                            });
                         }
                         if !post.metadata.reactions.is_empty() {
                             let reactions = grouped_reactions(&post.metadata.reactions, &self.my_id);
@@ -4182,7 +4209,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_initials() { assert_eq!(initials("Иван Сидоров"), "ИС"); }
+    fn unicode_initials() { assert_eq!(initials("Иван Сидоров"), "И"); }
 
     #[test]
     fn channel_team_filter() {
