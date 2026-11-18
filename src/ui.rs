@@ -1026,20 +1026,36 @@ impl LiteApp {
                     self.notice = "Корпоративный эмодзи удалён".into();
                 }
                 Event::InlineEmojiResolved { name, emoji } => {
+                    self.inline_emoji_requested.remove(&name);
                     if self.connected {
                         if let Some(emoji) = emoji {
-                            self.inline_emoji.insert(name, emoji.id.clone());
-                            if self.emoji_image_requested.len() < 96
-                                && self.emoji_image_requested.insert(emoji.id.clone()) {
-                                self.command(Command::LoadEmojiImage(emoji.id));
+                            self.inline_emoji_failed.remove(&name);
+                            if self.inline_emoji.len() >= 400
+                                && !self.inline_emoji.contains_key(&name) {
+                                if let Some(old) = self.inline_emoji.keys().next().cloned() {
+                                    self.inline_emoji.remove(&old);
+                                }
                             }
+                            self.inline_emoji.insert(name, emoji.id.clone());
+                            self.queue_emoji_asset(emoji.id);
+                        } else {
+                            if self.inline_emoji_failed.len() >= 120 {
+                                self.inline_emoji_failed.clear();
+                            }
+                            self.inline_emoji_failed.insert(name, Instant::now());
                         }
                     }
                 }
                 Event::EmojiGifFrames { emoji_id, frames } => {
-                    if self.connected && self.emoji_animations.len() < 10
-                        && !self.emoji_animations.contains_key(&emoji_id)
-                        && frames.len() <= 24 {
+                    self.emoji_image_requested.remove(&emoji_id);
+                    if self.connected && frames.len() <= 24 {
+                        self.emoji_image_failed.remove(&emoji_id);
+                        if self.emoji_animations.len() >= 10
+                            && !self.emoji_animations.contains_key(&emoji_id) {
+                            if let Some(old) = self.emoji_animations.keys().next().cloned() {
+                                self.emoji_animations.remove(&old);
+                            }
+                        }
                         let textures = frames.into_iter().enumerate()
                             .filter_map(|(index, frame)| {
                                 if frame.width == 0 || frame.height == 0
@@ -1062,18 +1078,41 @@ impl LiteApp {
                     }
                 }
                 Event::EmojiImageBytes { emoji_id, bytes } => {
-                    if self.connected && self.emoji_images.len() + self.emoji_animations.len() < 64 {
+                    self.emoji_image_requested.remove(&emoji_id);
+                    if self.connected {
                         let size_ok = image::ImageReader::new(std::io::Cursor::new(&bytes))
                             .with_guessed_format().ok()
                             .and_then(|reader| reader.into_dimensions().ok())
-                            .is_some_and(|(w, h)| w <= 512 && h <= 512);
-                        if size_ok {
-                            if let Some(texture) = texture_from_bytes(ctx, &bytes, 96,
-                                &format!("custom-emoji-{emoji_id}")) {
-                                self.emoji_images.insert(emoji_id, texture);
+                            .is_some_and(|(w, h)| w > 0 && h > 0 &&
+                                w <= 4096 && h <= 4096 &&
+                                u64::from(w) * u64::from(h) <= 4_000_000);
+                        let texture = if size_ok {
+                            texture_from_bytes(ctx, &bytes, 96,
+                                &format!("custom-emoji-{emoji_id}"))
+                        } else { None };
+                        if let Some(texture) = texture {
+                            self.emoji_image_failed.remove(&emoji_id);
+                            if self.emoji_images.len() >= 96
+                                && !self.emoji_images.contains_key(&emoji_id) {
+                                if let Some(old) = self.emoji_images.keys().next().cloned() {
+                                    self.emoji_images.remove(&old);
+                                }
                             }
+                            self.emoji_images.insert(emoji_id, texture);
+                        } else {
+                            if self.emoji_image_failed.len() >= 120 {
+                                self.emoji_image_failed.clear();
+                            }
+                            self.emoji_image_failed.insert(emoji_id, Instant::now());
                         }
                     }
+                }
+                Event::EmojiImageMissing(emoji_id) => {
+                    self.emoji_image_requested.remove(&emoji_id);
+                    if self.emoji_image_failed.len() >= 120 {
+                        self.emoji_image_failed.clear();
+                    }
+                    self.emoji_image_failed.insert(emoji_id, Instant::now());
                 }
                 Event::EmojiResults { query, results } => {
                     if self.emoji_picker_post.is_some() && self.emoji_query == query {
