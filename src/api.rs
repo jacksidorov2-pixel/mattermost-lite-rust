@@ -5,6 +5,25 @@ use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
 use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo};
 
+fn sidebar_collapse_body(user_id: &str, team_id: &str,
+    category: &SidebarCategory, collapsed: bool) -> Result<serde_json::Value> {
+    safe_file_id(user_id)?;
+    safe_file_id(team_id)?;
+    safe_file_id(&category.id)?;
+    if category.channel_ids.len() > 4096 {
+        bail!("Слишком много каналов в категории");
+    }
+    Ok(json!({
+        "id": category.id,
+        "user_id": user_id,
+        "team_id": team_id,
+        "display_name": category.display_name,
+        "type": category.kind,
+        "channel_ids": category.channel_ids,
+        "collapsed": collapsed
+    }))
+}
+
 pub(crate) const FOLLOWED_THREADS_PAGE_SIZE: usize = 40;
 pub(crate) const FOLLOWED_THREADS_MAX_PAGES: usize = 6;
 
@@ -813,6 +832,18 @@ impl Api {
         Ok(categories.in_display_order())
     }
 
+    /// Persist a category's expand/collapse setting for this user and team.
+    /// Keep every existing channel assignment intact in the PUT body.
+    pub fn set_sidebar_collapsed(&self, team_id: &str,
+        category: &SidebarCategory, collapsed: bool) -> Result<()> {
+        let body = sidebar_collapse_body(&self.me.id, team_id, category, collapsed)?;
+        response_ok(self.client.put(self.url(&format!(
+            "/users/{}/teams/{team_id}/channels/categories/{}", self.me.id, category.id
+        ))).bearer_auth(&self.token).json(&body)
+            .send().context("Не удалось сохранить состояние категории")?)?;
+        Ok(())
+    }
+
     pub fn teams(&self) -> Result<Vec<Team>> {
         self.get("/users/me/teams")
     }
@@ -989,6 +1020,24 @@ mod tests {
         assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
         assert!(super::scheduled_edit_body(&post, "", at).is_err());
         assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
+
+    #[test]
+    fn sidebar_collapse_body_preserves_channels_and_category_type() {
+        let category = crate::model::SidebarCategory {
+            id: "cat1".into(), kind: "custom".into(),
+            display_name: "Мои каналы".into(),
+            channel_ids: vec!["ch1".into(), "ch2".into()],
+            collapsed: false,
+        };
+        let before = category.channel_ids.clone();
+        let body = super::sidebar_collapse_body("user1", "team1", &category, true).unwrap();
+        assert_eq!(body["collapsed"], true);
+        assert_eq!(body["type"], "custom");
+        assert_eq!(body["channel_ids"], serde_json::json!(["ch1", "ch2"]));
+        assert_eq!(category.channel_ids, before);
+        assert!(!category.collapsed);
+        assert!(super::sidebar_collapse_body("user1", "../", &category, true).is_err());
     }
 
     #[test]
