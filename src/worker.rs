@@ -136,6 +136,7 @@ pub enum Event {
     FileInfoLoaded(FileInfo),
     FileInfoMissing(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    OlderHistoryDone { channel_id: String, has_more: bool },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     FollowedThreads { team_id: String, page: usize, total: i64, threads: Vec<FollowedThread> },
     FollowedThreadsError { team_id: String, message: String },
@@ -183,6 +184,17 @@ fn merge_history(new_posts: Vec<Post>, previous: &[Post]) -> Vec<Post> {
     if merged.len() > 360 {
         merged.drain(..merged.len() - 360);
     }
+    merged
+}
+
+/// Keep an old-history reading window bounded by discarding newer posts.
+fn merge_older_history(new_posts: Vec<Post>, previous: &[Post]) -> Vec<Post> {
+    let mut by_id: HashMap<String, Post> = previous.iter()
+        .cloned().map(|post| (post.id.clone(), post)).collect();
+    for post in new_posts { by_id.insert(post.id.clone(), post); }
+    let mut merged: Vec<Post> = by_id.into_values().collect();
+    merged.sort_by(|a,b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
+    merged.truncate(360);
     merged
 }
 
@@ -463,23 +475,41 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             }
             Ok(Command::LoadOlder) => {
                 if let Some(api) = api.as_mut() {
-                    if !channel.is_empty() && older_page < 20 {
+                    if channel.is_empty() { continue; }
+                    let mut has_more = older_page < 100;
+                    let mut loaded = false;
+                    // A page may contain only thread replies; advance past it.
+                    for _ in 0..4 {
+                        if !has_more || older_page >= 100 { has_more = false; break; }
                         match api.posts_page(&channel, older_page + 1) {
-                            Ok(batch) => {
+                            Ok((batch, more)) => {
+                                older_page += 1;
+                                has_more = more && older_page < 100;
                                 if !batch.is_empty() {
-                                    older_page += 1;
-                                    last_posts = merge_history(batch, &last_posts);
-                                    let _ = events.send(Event::Posts {
-                                        channel_id: channel.clone(),
-                                        posts: last_posts.clone(),
-                                        users: api.user_labels(),
-                                    });
-                                } else {
-                                    let _ = events.send(Event::OperationDone("Начало истории канала".into()));
+                                    let updated = merge_older_history(batch, &last_posts);
+                                    if updated != last_posts {
+                                        last_posts = updated;
+                                        let _ = events.send(Event::Posts {
+                                            channel_id: channel.clone(),
+                                            posts: last_posts.clone(), users: api.user_labels()
+                                        });
+                                        loaded = true;
+                                    }
+                                    break;
                                 }
                             }
-                            Err(err) => { let _ = events.send(Event::Error(format!("История: {err}"))); }
+                            Err(err) => {
+                                let _ = events.send(Event::Error(format!("История: {err}")));
+                                break;
+                            }
                         }
+                    }
+                    let _ = events.send(Event::OlderHistoryDone {
+                        channel_id: channel.clone(), has_more
+                    });
+                    if !loaded && !has_more {
+                        let _ = events.send(Event::OperationDone(
+                            "Достигнуто начало доступной истории канала".into()));
                     }
                 }
             }
@@ -1344,7 +1374,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if last_refresh.elapsed() >= Duration::from_secs(8) {
                     last_refresh = Instant::now();
                     if let Some(api) = api.as_mut() {
-                        let result = if !channel.is_empty() {
+                        // Preserve the old reading window instead of jumping
+                        // to recent posts on an eight-second refresh.
+                        let result = if !channel.is_empty() && older_page == 0 {
                             emit_posts(api, &channel, &events, &mut last_posts)
                         } else { Ok(()) };
                         let result = result.and_then(|_| if !thread_root.is_empty() {
@@ -1412,7 +1444,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
         }
         if let Some(api) = api.as_mut() {
             if refresh_posts && !channel.is_empty() {
-                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                if older_page == 0 {
+                    let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                }
                 if !thread_root.is_empty() {
                     let _ = emit_thread(api, &thread_root, &events, &mut last_thread);
                 }
