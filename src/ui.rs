@@ -41,6 +41,10 @@ pub struct LiteApp {
     teams: Vec<Team>, team_id: String,
     sidebar_team: String, sidebar_categories: Vec<SidebarCategory>,
     category_collapsed: HashMap<String, bool>,
+    category_edit_open: bool, category_edit_team: String,
+    category_edit_id: String, category_title_input: String,
+    category_edit_busy: bool,
+    category_delete_confirm: Option<(String, String, String)>,
     channels: Vec<Channel>, users: HashMap<String, String>,
     membership: HashMap<String, ChannelMember>, favorites: HashSet<String>,
     saved_ids: HashSet<String>, saved_view: bool, pinned_view: bool,
@@ -150,7 +154,11 @@ impl Default for LiteApp {
             my_handle: String::new(),
             teams: vec![], team_id: String::new(),
             sidebar_team: String::new(), sidebar_categories: vec![],
-            category_collapsed: HashMap::new(), channels: vec![],
+            category_collapsed: HashMap::new(),
+            category_edit_open: false, category_edit_team: String::new(),
+            category_edit_id: String::new(), category_title_input: String::new(),
+            category_edit_busy: false, category_delete_confirm: None,
+            channels: vec![],
             users: HashMap::new(), membership: HashMap::new(), favorites: HashSet::new(),
             saved_ids: HashSet::new(), saved_view: false, pinned_view: false,
             directory_open: false, directory_query: String::new(), directory: vec![],
@@ -1231,6 +1239,22 @@ impl LiteApp {
                         self.notice = message;
                     }
                 }
+                Event::SidebarCategoryActionDone { team_id, action } => {
+                    if team_id == self.category_edit_team {
+                        self.category_edit_busy = false;
+                        self.category_edit_open = false;
+                        self.category_delete_confirm = None;
+                        self.category_title_input.clear();
+                        self.category_edit_id.clear();
+                    }
+                    self.notice = action;
+                }
+                Event::SidebarCategoryActionFailed { team_id, message } => {
+                    if team_id == self.category_edit_team {
+                        self.category_edit_busy = false;
+                        self.notice = message;
+                    }
+                }
                 Event::Teams(teams) => {
                     if self.team_id.is_empty() {
                         self.team_id = teams.first().map(|t| t.id.clone()).unwrap_or_default();
@@ -1476,6 +1500,9 @@ impl LiteApp {
                     self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
                     self.category_collapsed.clear();
+                    self.category_edit_open = false; self.category_edit_busy = false;
+                    self.category_edit_team.clear(); self.category_edit_id.clear();
+                    self.category_title_input.clear(); self.category_delete_confirm = None;
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.thread_drafts.clear(); self.pending_attachments.clear();
                     self.local_preview_textures.clear();
@@ -2631,9 +2658,21 @@ impl LiteApp {
                         }
                     }
                 });
+                if !self.sidebar_categories.is_empty()
+                    && self.sidebar_team == self.team_id
+                    && ui.small_button("+ Категория").on_hover_text(
+                        "Создать личную категорию каналов на сервере Mattermost").clicked() {
+                    self.category_edit_open = true;
+                    self.category_edit_team = self.team_id.clone();
+                    self.category_edit_id.clear();
+                    self.category_title_input.clear();
+                    self.category_edit_busy = false;
+                }
                 let mut open_channel = None;
                 let mut sections = self.sections;
                 let mut toggle_category: Option<(String, bool)> = None;
+                let mut rename_category: Option<(String, String)> = None;
+                let mut delete_category: Option<(String, String)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
                         for category in &self.sidebar_categories {
@@ -2646,11 +2685,29 @@ impl LiteApp {
                                 _ => category.display_name.clone(),
                             };
                             ui.add_space(6.0);
-                            if ui.selectable_label(false,
-                                RichText::new(format!("{}  {}", if collapsed { "▸" } else { "▾" }, title))
-                                    .color(theme_color(self.dark, MUTED)).strong().size(11.0)).clicked() {
-                                toggle_category = Some((category.id.clone(), !collapsed));
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(false,
+                                    RichText::new(format!("{}  {}",
+                                        if collapsed { "▸" } else { "▾" }, title))
+                                        .color(theme_color(self.dark, MUTED))
+                                        .strong().size(11.0)).clicked() {
+                                    toggle_category = Some((category.id.clone(), !collapsed));
+                                }
+                                if category.kind == "custom" {
+                                    ui.menu_button("⋯", |ui| {
+                                        if ui.button("Переименовать").clicked() {
+                                            rename_category = Some((category.id.clone(),
+                                                category.display_name.clone()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Удалить категорию").clicked() {
+                                            delete_category = Some((category.id.clone(),
+                                                category.display_name.clone()));
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
+                            });
                             if collapsed { continue; }
                             for channel_id in &category.channel_ids {
                                 let Some(ch) = self.channels.iter().find(|c| &c.id == channel_id) else { continue; };
@@ -2748,6 +2805,18 @@ impl LiteApp {
                     }
                 });
                 self.sections = sections;
+                if let Some((id, title)) = rename_category {
+                    self.category_edit_open = true;
+                    self.category_edit_team = self.team_id.clone();
+                    self.category_edit_id = id;
+                    self.category_title_input = title;
+                    self.category_edit_busy = false;
+                }
+                if let Some((id, title)) = delete_category {
+                    self.category_edit_team = self.team_id.clone();
+                    self.category_delete_confirm = Some((self.team_id.clone(), id, title));
+                    self.category_edit_busy = false;
+                }
                 if let Some((id, state)) = toggle_category {
                     self.category_collapsed.insert(id.clone(), state);
                     if self.sidebar_team == self.team_id
@@ -4349,6 +4418,69 @@ impl LiteApp {
                     if let Some(id) = join { self.command(Command::JoinChannel(id)); }
                 });
             self.directory_open = open;
+        }
+        if self.category_edit_open {
+            let mut open = true;
+            egui::Window::new(if self.category_edit_id.is_empty() {
+                "Создать категорию"
+            } else { "Переименовать категорию" })
+                .open(&mut open).default_width(390.0).collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("Имя личной категории (до 64 символов)");
+                    ui.add_enabled(!self.category_edit_busy,
+                        egui::TextEdit::singleline(&mut self.category_title_input)
+                            .hint_text("Например, Мои проекты")
+                            .desired_width(310.0));
+                    let name = self.category_title_input.trim();
+                    let valid = !name.is_empty() && name.chars().count() <= 64
+                        && !name.chars().any(char::is_control);
+                    if ui.add_enabled(valid && !self.category_edit_busy,
+                        egui::Button::new("Сохранить на сервере")).clicked() {
+                        if self.category_edit_id.is_empty() {
+                            self.command(Command::CreateSidebarCategory {
+                                team_id: self.category_edit_team.clone(), title: name.to_owned()
+                            });
+                        } else {
+                            self.command(Command::RenameSidebarCategory {
+                                team_id: self.category_edit_team.clone(),
+                                category_id: self.category_edit_id.clone(), title: name.to_owned()
+                            });
+                        }
+                        self.category_edit_busy = true;
+                    }
+                    if self.category_edit_busy {
+                        ui.horizontal(|ui| { ui.spinner(); ui.weak("Сохраняем…"); });
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                });
+            self.category_edit_open &= open;
+        }
+        if let Some((team_id, category_id, title)) = self.category_delete_confirm.clone() {
+            let mut open = true;
+            egui::Window::new("Удалить категорию?")
+                .open(&mut open).collapsible(false).default_width(390.0)
+                .show(ctx, |ui| {
+                    ui.label(format!("Удалить личную категорию «{title}»?"));
+                    ui.small("Сообщения и каналы не удаляются. Сервер Mattermost изменит их расположение в боковой панели.");
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!self.category_edit_busy,
+                            egui::Button::new("Удалить категорию")).clicked() {
+                            self.command(Command::DeleteSidebarCategory {
+                                team_id: team_id.clone(), category_id: category_id.clone()
+                            });
+                            self.category_edit_busy = true;
+                        }
+                        if ui.add_enabled(!self.category_edit_busy,
+                            egui::Button::new("Отмена")).clicked() {
+                            self.category_delete_confirm = None;
+                        }
+                    });
+                    if self.category_edit_busy {
+                        ui.spinner();
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                });
+            if !open { self.category_delete_confirm = None; }
         }
         if self.create_open {
             let mut open = true;

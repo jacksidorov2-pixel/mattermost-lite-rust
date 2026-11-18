@@ -5,6 +5,26 @@ use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
 use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo};
 
+fn valid_category_title(title: &str) -> Result<&str> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 64
+        || title.chars().any(char::is_control) {
+        bail!("Название категории должно содержать от 1 до 64 символов без переносов строк");
+    }
+    Ok(title)
+}
+
+fn renamed_sidebar_body(user_id: &str, team_id: &str,
+    current: &SidebarCategory, title: &str) -> Result<serde_json::Value> {
+    if current.kind != "custom" {
+        bail!("Изменять название можно только у собственных категорий");
+    }
+    let title = valid_category_title(title)?;
+    let mut body = sidebar_collapse_body(user_id, team_id, current, current.collapsed)?;
+    body["display_name"] = json!(title);
+    Ok(body)
+}
+
 fn sidebar_collapse_body(user_id: &str, team_id: &str,
     category: &SidebarCategory, collapsed: bool) -> Result<serde_json::Value> {
     safe_file_id(user_id)?;
@@ -850,6 +870,52 @@ impl Api {
         Ok(())
     }
 
+    pub fn create_sidebar_category(&self, team_id: &str, title: &str) -> Result<()> {
+        safe_file_id(team_id)?;
+        let title = valid_category_title(title)?;
+        let route = format!("/users/{}/teams/{team_id}/channels/categories", self.me.id);
+        let _: SidebarCategory = self.post_json(&route, &json!({
+            "user_id": self.me.id,
+            "team_id": team_id,
+            "display_name": title,
+            "type": "custom",
+            "channel_ids": [],
+            "collapsed": false
+        }))?;
+        Ok(())
+    }
+
+    pub fn rename_sidebar_category(&self, team_id: &str,
+        category_id: &str, title: &str) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(category_id)?;
+        let route = format!(
+            "/users/{}/teams/{team_id}/channels/categories/{category_id}", self.me.id
+        );
+        // Re-fetch before the write to preserve channel moves made by
+        // another session after this sidebar was first rendered.
+        let current: SidebarCategory = self.get(&route)?;
+        let body = renamed_sidebar_body(&self.me.id, team_id, &current, title)?;
+        response_ok(self.client.put(self.url(&route)).bearer_auth(&self.token)
+            .json(&body).send().context("Не удалось переименовать категорию")?)?;
+        Ok(())
+    }
+
+    pub fn delete_sidebar_category(&self, team_id: &str, category_id: &str) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(category_id)?;
+        let route = format!(
+            "/users/{}/teams/{team_id}/channels/categories/{category_id}", self.me.id
+        );
+        let current: SidebarCategory = self.get(&route)?;
+        if current.kind != "custom" {
+            bail!("Системные и управляемые категории удалять нельзя");
+        }
+        response_ok(self.client.delete(self.url(&route)).bearer_auth(&self.token)
+            .send().context("Не удалось удалить категорию")?)?;
+        Ok(())
+    }
+
     pub fn teams(&self) -> Result<Vec<Team>> {
         self.get("/users/me/teams")
     }
@@ -1026,6 +1092,26 @@ mod tests {
         assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
         assert!(super::scheduled_edit_body(&post, "", at).is_err());
         assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
+
+    #[test]
+    fn category_names_are_validated_and_rename_keeps_channel_assignments() {
+        assert!(super::valid_category_title(" Рабочие ").is_ok());
+        assert!(super::valid_category_title("\n").is_err());
+        assert!(super::valid_category_title("a\nb").is_err());
+        assert!(super::valid_category_title(&"a".repeat(65)).is_err());
+        let custom = crate::model::SidebarCategory {
+            id: "cat1".into(), display_name: "Old".into(), kind: "custom".into(),
+            channel_ids: vec!["one".into(), "two".into()], collapsed: true
+        };
+        let body = super::renamed_sidebar_body("user", "team", &custom, "New").unwrap();
+        assert_eq!(body["display_name"], "New");
+        assert_eq!(body["collapsed"], true);
+        assert_eq!(body["channel_ids"], serde_json::json!(["one", "two"]));
+        let builtin = crate::model::SidebarCategory {
+            kind: "channels".into(), ..custom
+        };
+        assert!(super::renamed_sidebar_body("user", "team", &builtin, "No").is_err());
     }
 
     #[test]
