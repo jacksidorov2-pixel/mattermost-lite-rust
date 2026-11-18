@@ -549,6 +549,27 @@ fn append_markdown_snippet(draft: &mut String, snippet: &str) {
 /// A channel can override the user's default desktop notification level.
 /// Local Windows toasts follow the same rule; the local master toggle and DND
 /// are applied separately, without modifying Mattermost server preferences.
+/// Minimal, user-shareable diagnostics without tokens, server URLs, user IDs,
+/// file paths, message bodies, usernames or any account details. Never logged.
+fn safe_diagnostic_report(connected: bool, channels: usize, channel_posts: usize,
+    thread_posts: usize, preview_textures: usize, preview_inflight: usize,
+    preview_failed: usize, history_loading: bool, history_browsing: bool) -> String {
+    format!("Mattermost Lite {}\\n\\
+Session active: {}\\n\\
+Channel count: {}\\n\\
+Loaded channel posts: {}\\n\\
+Loaded thread posts: {}\\n\\
+Image previews cached: {}\\n\\
+Image previews loading: {}\\n\\
+Image preview retry cooldowns: {}\\n\\
+History loading: {}\\n\\
+Reading older history: {}\\n\\
+No server address, user identity, post text, attachment paths or credentials.",
+        env!("CARGO_PKG_VERSION"), connected, channels, channel_posts,
+        thread_posts, preview_textures, preview_inflight, preview_failed,
+        history_loading, history_browsing)
+}
+
 fn may_notify(channel_mode: &str, account_mode: &str,
     mentioned: bool, direct: bool, dnd: bool) -> bool {
     if dnd { return false; }
@@ -4707,6 +4728,18 @@ impl LiteApp {
                             ui.label("Сессия и черновики защищены Windows DPAPI.");
                             ui.label("Настройки интерфейса хранятся локально без токенов и текстов переписок.");
                             ui.separator();
+                            ui.heading("Диагностика без доступа к серверу");
+                            ui.weak("Если что-то не загружается, скопируй краткий отчёт о состоянии клиента. Он не содержит сообщений, файлов, адрес сервера или учётных данных.");
+                            if ui.button("Скопировать безопасный диагностический отчёт").clicked() {
+                                let report = safe_diagnostic_report(
+                                    self.connected, self.channels.len(), self.posts.len(),
+                                    self.thread_posts.len(), self.previews.len(),
+                                    self.preview_requests.len(), self.preview_failures.len(),
+                                    self.history_loading, self.history_browsing);
+                                ui.ctx().copy_text(report);
+                                self.account_notice = "Отчёт без персональных данных скопирован".into();
+                            }
+                            ui.separator();
                             if ui.button("Отключиться от сервера и завершить сеанс").clicked() {
                                 self.command(Command::Disconnect);
                                 self.user_settings_open = false;
@@ -6005,6 +6038,18 @@ mod tests {
         assert_eq!(super::picker_target_thread("post123", "channel", ""), None);
         assert_eq!(super::emoji_for_message("rocket"), "🚀");
         assert_eq!(super::emoji_for_message("corp_custom"), ":corp_custom:");
+    }
+
+    #[test]
+    fn diagnostics_include_counts_without_addresses_ids_or_user_data() {
+        let report = super::safe_diagnostic_report(
+            true, 7, 22, 3, 4, 2, 1, false, true);
+        assert!(report.contains(env!("CARGO_PKG_VERSION")));
+        assert!(report.contains("Channel count: 7"));
+        assert!(report.contains("Image previews cached: 4"));
+        assert!(!report.contains("https://"));
+        assert!(!report.contains("token="));
+        assert!(report.len() < 1000);
     }
 
     #[test]
