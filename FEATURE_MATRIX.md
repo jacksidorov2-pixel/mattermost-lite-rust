@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.28 status |
+| Area | Current v0.29 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -159,3 +159,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Image/GIF caches evict old entries instead of permanently rejecting uncached corporate emoji after the first several dozen.
 - Corporate emoji referenced only in reactions are resolved and downloaded; gallery/picker render the same animated thumbnails used in messages.
 - Additional popular standard emoji use native colored vector fallback icons. Rare and complex Unicode emoji still depend on OS/toolkit font color rendering.
+
+## v0.29 — sidebar category order
+- Personal category context menu has Move up / Move down controls.
+- Official Mattermost GET categories + PUT categories/order, including all category IDs required by API.
+- Only custom categories are movable; read server-current order before writing; never update channel membership during reorder.
+- Pure tests for missing order entries, system category protection, boundaries and preserving input state.
