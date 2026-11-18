@@ -197,6 +197,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let mut socket_stop: Option<Arc<AtomicBool>> = None;
     let mut asset_stop: Option<Arc<AtomicBool>> = None;
     let mut asset_tx: Option<Sender<(u8, String)>> = None;
+    let mut file_tx: Option<Sender<(u8, String)>> = None;
 
     while !stop.load(Ordering::Relaxed) {
         match input.recv_timeout(Duration::from_millis(250)) {
@@ -208,6 +209,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     flag.store(true, Ordering::Relaxed);
                 }
                 asset_tx = None;
+                file_tx = None;
                 api = None;
                 channel.clear();
                 thread_root.clear();
@@ -307,6 +309,30 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                 }
                             }
                         });
+                        // Files and previews have their own queue, so servers without
+                        // user photographs cannot delay attachment metadata indefinitely.
+                        let file_client = connected.clone();
+                        let file_events = events.clone();
+                        let (files_tx, files_rx) = mpsc::channel::<(u8, String)>();
+                        let files_quit = Arc::clone(&asset_quit);
+                        thread::spawn(move || {
+                            while !files_quit.load(Ordering::Relaxed) {
+                                match files_rx.recv_timeout(Duration::from_millis(250)) {
+                                    Ok((4, id)) => match file_client.file_info(&id) {
+                                        Ok(info) => { let _ = file_events.send(Event::FileInfoLoaded(info)); }
+                                        Err(_) => { let _ = file_events.send(Event::FileInfoMissing(id)); }
+                                    },
+                                    Ok((0, id)) => match file_client.thumbnail_bytes(&id) {
+                                        Ok(bytes) => { let _ = file_events.send(Event::ThumbnailBytes { file_id: id, bytes }); }
+                                        Err(_) => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
+                                    },
+                                    Ok(_) => {},
+                                    Err(RecvTimeoutError::Timeout) => {},
+                                    Err(RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        });
+                        file_tx = Some(files_tx);
                         asset_tx = Some(images_tx);
                         asset_stop = Some(asset_quit);
                         api = Some(connected);
@@ -1087,16 +1113,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((1, id)); }
             }
             Ok(Command::LoadThumbnail(id)) => {
-                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((0, id)); }
+                if let Some(tx) = file_tx.as_ref() { let _ = tx.send((0, id)); }
             }
             Ok(Command::LoadFileInfo(id)) => {
-                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((4, id)); }
+                if let Some(tx) = file_tx.as_ref() { let _ = tx.send((4, id)); }
             }
             Ok(Command::Disconnect) => {
                 if let Some(flag) = asset_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
                 asset_tx = None;
+                file_tx = None;
                 if let Some(flag) = socket_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
