@@ -212,6 +212,24 @@ impl Post {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct ScheduledPost {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub root_id: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub scheduled_at: i64,
+    #[serde(default)]
+    pub error_code: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct FollowedThread {
     pub id: String,
     #[serde(default)]
@@ -254,6 +272,16 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_scheduled_post_map_from_server() {
+        let map: HashMap<String, Vec<ScheduledPost>> = serde_json::from_str(
+            r#"{"chan1":[{"id":"schedule1","user_id":"u1","channel_id":"chan1","root_id":"","message":"Hello","scheduled_at":1795000000000}],"chan2":[]}"#
+        ).unwrap();
+        assert_eq!(map["chan1"][0].message, "Hello");
+        assert_eq!(map["chan1"][0].scheduled_at, 1_795_000_000_000);
+        assert!(map["chan2"].is_empty());
+    }
 
     #[test]
     fn distinguishes_root_posts_from_thread_replies() {
