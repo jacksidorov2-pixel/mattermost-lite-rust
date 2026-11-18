@@ -406,7 +406,9 @@ impl Api {
     }
 
     fn resolve_post_authors(&mut self, posts: &[Post]) -> Result<()> {
-        let unknown = posts.iter().filter(|p| !self.user_cache.contains_key(&p.user_id))
+        let unknown = posts.iter().filter(|p|
+            !p.is_system() && !p.user_id.is_empty()
+                && !self.user_cache.contains_key(&p.user_id))
             .map(|p| p.user_id.clone()).collect::<HashSet<_>>();
         self.resolve_users(unknown)
     }
