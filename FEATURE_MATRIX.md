@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.22 status |
+| Area | Current v0.23 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -12,7 +12,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
 | Scheduled messages | Schedule posts/replies, list up to 80 per team, edit simple one-time text post and time via official PUT endpoint, cancel with confirmation. Server 10.3+ and availability dependent on server settings/license. |
 | Thread replies in right panel | Thread replies filtered from channel timeline, reply search result opens matching thread |
-| Followed threads and follow/unfollow | Server-backed first page (up to 60) with thread open and follow/unfollow; pagination pending |
+| Followed threads and follow/unfollow | Server-backed pages of 40, incremental load up to 240, unread-only filter, open/unfollow/mark-unread; list is RAM-bounded |
 | Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
 | Edit / delete own messages | Implemented; server permissions apply |
 | Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
@@ -112,3 +112,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Separate MFA challenge when Mattermost reports MFA required, rather than always exposing a TOTP field.
 - Windows DPAPI per-user encrypted session file for validated bearer tokens, automatic sign-in on restart and explicit session removal on logout. Password and OTP never persisted.
 - Live Windows shell, server-specific MFA behavior and latency/RAM measurement still require integration testing.
+
+## v0.23 — followed discussion pagination
+- Fetches only 40 followed discussions per API request, on explicit request for more.
+- Unread-only filtering uses server unread reply/mention counts on already loaded entries.
+- Enforces 6-page (240 thread) session RAM limit, deduplicates repeated IDs and ignores stale page events.
+- Refresh and follow/unfollow/update-unread reload page zero; no local or remote thread content is deleted.
+- Actual account-specific server ordering and large-account pagination still need integration tests.

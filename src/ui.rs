@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}, path::Path
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -55,6 +55,8 @@ pub struct LiteApp {
     custom_duration: String, custom_label: String,
     followed_open: bool, followed_team: String, followed_threads: Vec<FollowedThread>,
     followed_roots: HashSet<String>,
+    followed_page: usize, followed_total: i64, followed_has_more: bool,
+    followed_loading: bool, followed_unread_only: bool,
     settings_open: bool, settings_id: String, settings_title: String,
     settings_purpose: String, settings_header: String, settings_kind: String,
     settings_desktop: String,
@@ -160,6 +162,8 @@ impl Default for LiteApp {
             custom_label: String::new(),
             followed_open: false, followed_team: String::new(),
             followed_threads: vec![], followed_roots: HashSet::new(),
+            followed_page: 0, followed_total: 0, followed_has_more: false,
+            followed_loading: false, followed_unread_only: false,
             settings_open: false, settings_id: String::new(),
             settings_title: String::new(), settings_purpose: String::new(),
             settings_header: String::new(), settings_kind: String::new(),
@@ -1077,10 +1081,37 @@ impl LiteApp {
                     self.remove_member_confirm = None;
                     self.notice = "Участник удалён из канала".into();
                 }
-                Event::FollowedThreads { team_id, threads } => {
+                Event::FollowedThreads { team_id, page, total, threads } => {
                     if team_id == self.followed_team {
-                        self.followed_roots = threads.iter().map(|t| t.id.clone()).collect();
-                        self.followed_threads = threads;
+                        let page_full = threads.len() == FOLLOWED_THREADS_PAGE_SIZE;
+                        let accepted = if page == 0 {
+                            self.followed_threads = threads;
+                            self.followed_page = 1;
+                            true
+                        } else if page == self.followed_page
+                            && page < FOLLOWED_THREADS_MAX_PAGES {
+                            let mut seen: HashSet<String> = self.followed_threads
+                                .iter().map(|thread| thread.id.clone()).collect();
+                            self.followed_threads.extend(threads.into_iter()
+                                .filter(|thread| seen.insert(thread.id.clone())));
+                            self.followed_page += 1;
+                            true
+                        } else { false };
+                        if accepted {
+                            self.followed_total = total.max(0);
+                            self.followed_has_more = page_full
+                                && self.followed_page < FOLLOWED_THREADS_MAX_PAGES
+                                && (total <= 0 || (self.followed_threads.len() as i64) < total);
+                            self.followed_roots = self.followed_threads.iter()
+                                .map(|thread| thread.id.clone()).collect();
+                            self.followed_loading = false;
+                        }
+                    }
+                }
+                Event::FollowedThreadsError { team_id, message } => {
+                    if team_id == self.followed_team {
+                        self.followed_loading = false;
+                        self.notice = message;
                     }
                 }
                 Event::ThreadFollowingUpdated { team_id, root_id, following } => {
@@ -1449,6 +1480,9 @@ impl LiteApp {
                     self.custom_open = false; self.custom_label.clear();
                     self.followed_open = false; self.followed_team.clear();
                     self.followed_threads.clear(); self.followed_roots.clear();
+                    self.followed_page = 0; self.followed_total = 0;
+                    self.followed_has_more = false; self.followed_loading = false;
+                    self.followed_unread_only = false;
                     self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
                     self.avatar_requests.clear(); self.avatar_failures.clear();
@@ -2444,7 +2478,13 @@ impl LiteApp {
                     if !team_id.is_empty() {
                         self.followed_team = team_id.clone();
                         self.followed_open = true;
-                        self.command(Command::LoadFollowedThreads(team_id));
+                        self.followed_threads.clear();
+                        self.followed_roots.clear();
+                        self.followed_page = 0;
+                        self.followed_total = 0;
+                        self.followed_has_more = false;
+                        self.followed_loading = true;
+                        self.command(Command::LoadFollowedThreads { team_id, page: 0 });
                     } else { self.notice = "Сначала выбери команду".into(); }
                 }
                 if ui.small_button("Отложенные сообщения").on_hover_text("Отправка по расписанию на сервере").clicked() {
@@ -3297,6 +3337,13 @@ impl LiteApp {
                                 } else { self.team_id.clone() }
                             });
                         if !team_id.is_empty() && !self.thread_id.is_empty() {
+                            if self.followed_team != team_id {
+                                self.followed_threads.clear();
+                                self.followed_roots.clear();
+                                self.followed_page = 0;
+                                self.followed_total = 0;
+                                self.followed_has_more = false;
+                            }
                             self.followed_team = team_id.clone();
                             self.command(Command::SetThreadFollowing {
                                 team_id, root_id: self.thread_id.clone(), follow
@@ -3995,17 +4042,34 @@ impl LiteApp {
             egui::Window::new("Отслеживаемые обсуждения")
                 .open(&mut open).default_width(470.0).show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Обсуждения: {}", self.followed_threads.len()));
-                        if ui.small_button("↻ Обновить").clicked() {
-                            self.command(Command::LoadFollowedThreads(self.followed_team.clone()));
+                        let loaded = self.followed_threads.len();
+                        if self.followed_total > 0 {
+                            ui.label(format!("Загружено: {loaded} из {}", self.followed_total));
+                        } else {
+                            ui.label(format!("Загружено: {loaded}"));
+                        }
+                        if ui.add_enabled(!self.followed_loading,
+                            egui::Button::new("↻ Обновить")).clicked() {
+                            self.followed_loading = true;
+                            self.command(Command::LoadFollowedThreads {
+                                team_id: self.followed_team.clone(), page: 0
+                            });
                         }
                     });
+                    let unread = self.followed_threads.iter()
+                        .filter(|thread| thread.unread_replies > 0 || thread.unread_mentions > 0).count();
+                    ui.checkbox(&mut self.followed_unread_only,
+                        format!("Только непрочитанные ({unread})"));
                     ui.separator();
                     let mut selected: Option<(String, String)> = None;
                     let mut unfollow: Option<String> = None;
                     let mut unread: Option<(String, String)> = None;
                     egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
                         for thread in &self.followed_threads {
+                            if self.followed_unread_only
+                                && thread.unread_replies <= 0 && thread.unread_mentions <= 0 {
+                                continue;
+                            }
                             let Some(post) = &thread.post else { continue; };
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
@@ -4026,6 +4090,19 @@ impl LiteApp {
                             ui.separator();
                         }
                     });
+                    if self.followed_loading {
+                        ui.horizontal(|ui| { ui.spinner(); ui.weak("Загрузка обсуждений…"); });
+                    } else if self.followed_has_more {
+                        if ui.button("Загрузить ещё 40 обсуждений").clicked() {
+                            self.followed_loading = true;
+                            self.command(Command::LoadFollowedThreads {
+                                team_id: self.followed_team.clone(), page: self.followed_page
+                            });
+                        }
+                    } else if self.followed_page >= FOLLOWED_THREADS_MAX_PAGES
+                        && self.followed_total > self.followed_threads.len() as i64 {
+                        ui.weak("Показаны первые 240 обсуждений — лимит памяти клиента");
+                    }
                     if let Some(root_id) = unfollow {
                         self.command(Command::SetThreadFollowing {
                             team_id: self.followed_team.clone(),

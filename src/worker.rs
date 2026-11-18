@@ -41,7 +41,7 @@ pub enum Command {
     LoadSaved,
     PinPost { post_id: String, pin: bool },
     OpenThread(String),
-    LoadFollowedThreads(String),
+    LoadFollowedThreads { team_id: String, page: usize },
     MarkThreadUnread { team_id: String, root_id: String, post_id: String },
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
@@ -121,7 +121,8 @@ pub enum Event {
     FileInfoMissing(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
-    FollowedThreads { team_id: String, threads: Vec<FollowedThread> },
+    FollowedThreads { team_id: String, page: usize, total: i64, threads: Vec<FollowedThread> },
+    FollowedThreadsError { team_id: String, message: String },
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
     Sent { channel_id: String, root_id: Option<String>, message: String, paths: Vec<PathBuf> },
     ScheduledCreated { channel_id: String, root_id: String, message: String },
@@ -878,14 +879,18 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::LoadFollowedThreads(team_id)) => {
+            Ok(Command::LoadFollowedThreads { team_id, page }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.followed_threads(&team_id) {
-                        Ok(threads) => {
-                            let _ = events.send(Event::FollowedThreads { team_id, threads });
+                    match api.followed_threads(&team_id, page) {
+                        Ok(result) => {
+                            let _ = events.send(Event::FollowedThreads {
+                                team_id, page, total: result.total, threads: result.threads
+                            });
                         }
                         Err(err) => {
-                            let _ = events.send(Event::Error(format!("Отслеживаемые обсуждения: {err}")));
+                            let _ = events.send(Event::FollowedThreadsError {
+                                team_id, message: format!("Отслеживаемые обсуждения: {err}")
+                            });
                         }
                     }
                 }
@@ -897,8 +902,10 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             let _ = events.send(Event::OperationDone(
                                 "Обсуждение помечено непрочитанным".into()
                             ));
-                            if let Ok(threads) = api.followed_threads(&team_id) {
-                                let _ = events.send(Event::FollowedThreads { team_id, threads });
+                            if let Ok(result) = api.followed_threads(&team_id, 0) {
+                                let _ = events.send(Event::FollowedThreads {
+                                    team_id, page: 0, total: result.total, threads: result.threads
+                                });
                             }
                         }
                         Err(err) => {
@@ -914,8 +921,10 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             let _ = events.send(Event::ThreadFollowingUpdated {
                                 team_id: team_id.clone(), root_id, following: follow
                             });
-                            if let Ok(threads) = api.followed_threads(&team_id) {
-                                let _ = events.send(Event::FollowedThreads { team_id, threads });
+                            if let Ok(result) = api.followed_threads(&team_id, 0) {
+                                let _ = events.send(Event::FollowedThreads {
+                                    team_id, page: 0, total: result.total, threads: result.threads
+                                });
                             }
                         }
                         Err(err) => {
