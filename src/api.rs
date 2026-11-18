@@ -276,6 +276,27 @@ fn response_ok(response: Response) -> Result<Response> {
     bail!("HTTP {status}: {}", detail.chars().take(220).collect::<String>())
 }
 
+fn merged_channel_notify_props(original: &HashMap<String, String>,
+    desktop: &str, email: &str, push: &str, ignore_mentions: &str)
+    -> Result<HashMap<String, String>> {
+    if !matches!(desktop, "all" | "mention" | "none" | "default")
+        || !matches!(email, "true" | "false" | "default")
+        || !matches!(push, "all" | "mention" | "none" | "default")
+        || !matches!(ignore_mentions, "true" | "false" | "default") {
+        bail!("Некорректные параметры уведомлений канала");
+    }
+    if original.len() > 30 || original.iter().any(|(k,v)|
+        k.len() > 100 || v.len() > 2048) {
+        bail!("Некорректный размер настроек канала");
+    }
+    let mut props = original.clone();
+    props.insert("desktop".into(), desktop.into());
+    props.insert("email".into(), email.into());
+    props.insert("push".into(), push.into());
+    props.insert("ignore_channel_mentions".into(), ignore_mentions.into());
+    Ok(props)
+}
+
 /// Whitelist values before sending any account changes, and retain
 /// unknown server-owned notification keys across a partial update.
 fn merged_notify_props(original: &HashMap<String, String>, desktop: &str,
@@ -750,16 +771,20 @@ impl Api {
         self.get(&format!("/channels/{channel_id}/members/{}", self.me.id))
     }
 
-    pub fn set_channel_notifications(&self, channel_id: &str, desktop: &str) -> Result<()> {
+    /// Only the current user's per-channel notification properties. Preserve
+    /// existing channel prefs rather than overwriting unknown keys.
+    pub fn set_channel_notifications(&self, channel_id: &str,
+        desktop: &str, email: &str, push: &str, ignore_mentions: &str)
+        -> Result<HashMap<String, String>> {
         safe_file_id(channel_id)?;
-        if !matches!(desktop, "all" | "mention" | "none" | "default") {
-            bail!("Недопустимая настройка уведомлений");
-        }
+        let current = self.channel_my_member(channel_id)?;
+        let props = merged_channel_notify_props(&current.notify_props,
+            desktop, email, push, ignore_mentions)?;
         response_ok(self.client.put(self.url(
             &format!("/channels/{channel_id}/members/{}/notify_props", self.me.id)))
-            .bearer_auth(&self.token).json(&json!({"desktop": desktop}))
+            .bearer_auth(&self.token).json(&props)
             .send().context("Не удалось изменить уведомления канала")?)?;
-        Ok(())
+        Ok(self.channel_my_member(channel_id)?.notify_props)
     }
 
     pub fn channel_users(&self, channel_id: &str) -> Result<Vec<User>> {
@@ -1340,6 +1365,22 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::{normalize_base, emoji_name};
+
+    #[test]
+    fn per_channel_notifications_preserve_unknown_fields_and_reject_invalid() {
+        let old = HashMap::from([
+            ("mark_unread".to_owned(), "all".to_owned()),
+            ("desktop".to_owned(), "default".to_owned())
+        ]);
+        let props = super::merged_channel_notify_props(
+            &old, "none", "default", "mention", "false").unwrap();
+        assert_eq!(props.get("mark_unread").map(String::as_str), Some("all"));
+        assert_eq!(props.get("desktop").map(String::as_str), Some("none"));
+        assert_eq!(props.get("push").map(String::as_str), Some("mention"));
+        assert_eq!(old.get("desktop").map(String::as_str), Some("default"));
+        assert!(super::merged_channel_notify_props(
+            &old, "invalid", "false", "none", "true").is_err());
+    }
 
     #[test]
     fn account_notification_merge_preserves_unsupported_server_settings() {
