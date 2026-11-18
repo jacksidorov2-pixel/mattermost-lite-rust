@@ -2,7 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -65,6 +65,7 @@ pub struct LiteApp {
     mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
+    nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
     jump_target: Option<String>, jump_mode: bool,
     channel_filter: String, search_text: String,
@@ -90,10 +91,17 @@ pub struct LiteApp {
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
     avatar_requests: HashSet<String>,
+    avatar_failures: HashMap<String, Instant>,
     preview_requests: HashSet<String>,
+    preview_failures: HashSet<String>,
+    file_infos: HashMap<String, FileInfo>,
+    file_requests: HashSet<String>,
+    missing_files: HashSet<String>,
     markdown_cache: CommonMarkCache,
     notifications_enabled: bool,
     last_notification: Instant,
+    notification_feedback_tx: std::sync::mpsc::Sender<(bool, Result<(), String>)>,
+    notification_feedback_rx: std::sync::mpsc::Receiver<(bool, Result<(), String>)>,
     tray: Option<SystemTray>,
     tray_attempted: bool,
     tray_hidden: bool,
@@ -123,6 +131,7 @@ pub struct LiteApp {
 
 impl Default for LiteApp {
     fn default() -> Self {
+        let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
         Self {
             worker: Worker::start(),
             zoom_factor: 1.0, font_status: String::new(),
@@ -159,7 +168,9 @@ impl Default for LiteApp {
             mention_users: vec![], mention_query: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
-            channel_id: String::new(), posts: vec![], thread_id: String::new(), thread_posts: vec![],
+            channel_id: String::new(), posts: vec![],
+            nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
+            thread_id: String::new(), thread_posts: vec![],
             jump_target: None, jump_mode: false,
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
@@ -183,10 +194,14 @@ impl Default for LiteApp {
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
             avatars: HashMap::new(), previews: HashMap::new(),
-            avatar_requests: HashSet::new(), preview_requests: HashSet::new(),
+            avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
+            preview_requests: HashSet::new(), preview_failures: HashSet::new(),
+            file_infos: HashMap::new(), file_requests: HashSet::new(),
+            missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
-            notifications_enabled: false,
+            notifications_enabled: true,
             last_notification: Instant::now() - Duration::from_secs(30),
+            notification_feedback_tx, notification_feedback_rx,
             tray: None, tray_attempted: false, tray_hidden: false,
             close_to_tray: true, start_hidden: false, tray_quitting: false,
             last_alert_channel: None,
@@ -233,10 +248,19 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
     }
 }
 
+fn remember_channel(history: &mut Vec<String>, channel: &str) {
+    if channel.is_empty() || history.last().is_some_and(|id| id == channel) {
+        return;
+    }
+    history.push(channel.to_owned());
+    if history.len() > 32 { history.remove(0); }
+}
+
 fn initials(text: &str) -> String {
-    text.split_whitespace()
-        .filter_map(|word| word.chars().next())
-        .take(2).collect::<String>().to_uppercase()
+    text.trim_start_matches('@').trim().chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Parse a user-entered local wall-clock time. Reject DST gaps and ambiguous hours
@@ -661,6 +685,7 @@ fn presence_color(status: &str) -> Color32 {
 fn paint_sidebar_identity(
     ui: &mut egui::Ui, ch: &Channel, my_id: &str,
     avatars: &HashMap<String, egui::TextureHandle>,
+    users: &HashMap<String, String>,
     statuses: &HashMap<String, String>, dark: bool
 ) {
     let (rect, _response) = ui.allocate_exact_size(
@@ -683,8 +708,8 @@ fn paint_sidebar_identity(
             ];
             p.circle_filled(avatar_rect.center(), 8.2, palette[hash % palette.len()]);
             p.text(avatar_rect.center(), egui::Align2::CENTER_CENTER,
-                peer.chars().next().unwrap_or('U').to_ascii_uppercase().to_string(),
-                egui::FontId::proportional(9.0), Color32::WHITE);
+                users.get(peer).map(|name| initials(name)).unwrap_or_else(|| "?".into()),
+                egui::FontId::proportional(11.0), Color32::WHITE);
         }
         let status = statuses.get(peer).map(String::as_str).unwrap_or("offline");
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 4.0,
@@ -711,6 +736,16 @@ fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
 }
 
 impl LiteApp {
+    fn send_windows_notification(&self, message: &'static str, is_test: bool) {
+        let tx = self.notification_feedback_tx.clone();
+        std::thread::spawn(move || {
+            let result = notify_rust::Notification::new()
+                .summary("Mattermost Lite").body(message)
+                .show().map(|_| ()).map_err(|e| e.to_string());
+            let _ = tx.send((is_test, result));
+        });
+    }
+
     fn command(&self, cmd: Command) { let _ = self.worker.commands.send(cmd); }
 
     fn events(&mut self, ctx: &egui::Context) {
@@ -735,20 +770,17 @@ impl LiteApp {
                     let mode = self.membership.get(&channel_id)
                         .and_then(|m| m.notify_props.get("desktop"))
                         .map(String::as_str).unwrap_or("default");
+                    let direct = direct || self.channels.iter().any(|ch|
+                        ch.id == channel_id && (ch.kind == "D" || ch.kind == "G"));
                     let mention_worthy = mentioned || direct;
                     if self.notifications_enabled
                         && may_notify(mode, mentioned, direct, self.my_status == "dnd")
-                        && self.last_notification.elapsed() >= Duration::from_secs(10) {
+                        && self.last_notification.elapsed() >= Duration::from_secs(3) {
                         self.last_notification = Instant::now();
-                        // Store only the channel ID, never message text or sender details.
                         self.last_alert_channel = Some(channel_id.clone());
                         let text = if mention_worthy { "Новое упоминание или личное сообщение" }
                             else { "Новое сообщение" };
-                        // Never send message body, channel title or sender identity to the OS.
-                        std::thread::spawn(move || {
-                            let _ = notify_rust::Notification::new()
-                                .summary("Mattermost Lite").body(text).show();
-                        });
+                        self.send_windows_notification(text, false);
                     }
                 }
                 Event::CustomEmojis { page, emojis, creators } => {
@@ -968,6 +1000,7 @@ impl LiteApp {
                     self.posts = roots;
                     self.switch_thread(root_id);
                     self.thread_posts = replies;
+                    self.queue_visible_file_infos();
                     self.users.extend(users);
                     self.jump_target = Some(target_id);
                     self.jump_mode = true;
@@ -982,6 +1015,7 @@ impl LiteApp {
                         self.draft = self.drafts.get(&channel_id).cloned().unwrap_or_default();
                     }
                     self.posts = posts;
+                    self.queue_visible_file_infos();
                     self.users.extend(users);
                     self.jump_target = Some(post_id);
                     self.jump_mode = true;
@@ -1042,6 +1076,7 @@ impl LiteApp {
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
+                        self.queue_visible_file_infos();
                         // Honor the 75-second presence rate limit during busy chats.
                         self.refresh_dm_identities(false);
                     }
@@ -1051,6 +1086,7 @@ impl LiteApp {
                     if root_id == self.thread_id {
                         self.schedule_images(&posts);
                         self.thread_posts = posts;
+                        self.queue_visible_file_infos();
                     }
                     self.users.extend(users);
                 }
@@ -1080,18 +1116,62 @@ impl LiteApp {
                     }
                 }
                 Event::AvatarBytes { user_id, bytes } => {
-                    if self.avatars.len() < 50 {
-                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
-                            self.avatars.insert(user_id, texture);
+                    self.avatar_requests.remove(&user_id);
+                    if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
+                        if self.avatars.len() >= 128 && !self.avatars.contains_key(&user_id) {
+                            if let Some(old) = self.avatars.keys().next().cloned() {
+                                self.avatars.remove(&old);
+                            }
                         }
+                        self.avatars.insert(user_id.clone(), texture);
+                        self.avatar_failures.remove(&user_id);
+                    } else {
+                        self.avatar_failures.insert(user_id, Instant::now());
                     }
                 }
-                Event::ThumbnailBytes { file_id, bytes } => {
-                    if self.previews.len() < 15 {
-                        if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
-                            self.previews.insert(file_id, texture);
+                Event::AvatarMissing(user_id) => {
+                    self.avatar_requests.remove(&user_id);
+                    if self.avatar_failures.len() >= 75 { self.avatar_failures.clear(); }
+                    self.avatar_failures.insert(user_id, Instant::now());
+                }
+                Event::FileInfoLoaded(info) => {
+                    self.file_requests.remove(&info.id);
+                    if self.file_infos.len() >= 100 && !self.file_infos.contains_key(&info.id) {
+                        if let Some(old) = self.file_infos.keys().next().cloned() {
+                            self.file_infos.remove(&old);
                         }
                     }
+                    if info.previewable() && !self.previews.contains_key(&info.id)
+                        && !self.preview_failures.contains(&info.id)
+                        && self.preview_requests.len() < 15
+                        && self.preview_requests.insert(info.id.clone()) {
+                        self.command(Command::LoadThumbnail(info.id.clone()));
+                    }
+                    self.file_infos.insert(info.id.clone(), info);
+                    self.queue_visible_file_infos();
+                }
+                Event::FileInfoMissing(id) => {
+                    self.file_requests.remove(&id);
+                    if self.missing_files.len() >= 60 { self.missing_files.clear(); }
+                    self.missing_files.insert(id);
+                    self.queue_visible_file_infos();
+                }
+                Event::ThumbnailBytes { file_id, bytes } => {
+                    self.preview_requests.remove(&file_id);
+                    if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
+                        if self.previews.len() >= 15 && !self.previews.contains_key(&file_id) {
+                            if let Some(old) = self.previews.keys().next().cloned() {
+                                self.previews.remove(&old);
+                            }
+                        }
+                        self.previews.insert(file_id, texture);
+                    } else {
+                        self.preview_failures.insert(file_id);
+                    }
+                }
+                Event::ThumbnailMissing(id) => {
+                    self.preview_requests.remove(&id);
+                    self.preview_failures.insert(id);
                 }
                 Event::FileName { file_id, name } => {
                     let suggested = std::path::Path::new(&name).file_name()
@@ -1173,10 +1253,13 @@ impl LiteApp {
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.channel_id.clear(); self.thread_id.clear();
+                    self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
                     self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.avatar_failures.clear(); self.file_infos.clear(); self.file_requests.clear();
+                    self.missing_files.clear(); self.preview_failures.clear();
                     self.typing_users.clear(); self.last_typing_context.clear();
                     self.last_presence_refresh = Instant::now() - Duration::from_secs(120);
                     self.sidebar_team.clear(); self.sidebar_categories.clear();
@@ -1216,7 +1299,9 @@ impl LiteApp {
                     self.followed_threads.clear(); self.followed_roots.clear();
                     self.mention_users.clear(); self.mention_query.clear();
                     self.avatars.clear(); self.previews.clear();
-                    self.avatar_requests.clear(); self.preview_requests.clear();
+                    self.avatar_requests.clear(); self.avatar_failures.clear();
+                    self.preview_requests.clear(); self.preview_failures.clear();
+                    self.file_infos.clear(); self.file_requests.clear(); self.missing_files.clear();
                 }
                 Event::Error(e) => {
                     self.notice = e; self.connecting = false;
@@ -1224,28 +1309,80 @@ impl LiteApp {
                 }
             }
         }
+        for _ in 0..6 {
+            match self.notification_feedback_rx.try_recv() {
+                Ok((true, Ok(()))) => {
+                    self.notice = "Windows принял тестовое уведомление. Если его не видно — проверь настройки уведомлений Windows.".into();
+                }
+                Ok((false, Ok(()))) => {}
+                Ok((_, Err(err))) => {
+                    self.notice = format!("Не удалось показать уведомление Windows: {}",
+                        err.chars().take(140).collect::<String>());
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn request_avatar(&mut self, id: &str) {
+        if id.is_empty() || self.avatars.contains_key(id)
+            || self.avatar_requests.contains(id) || self.avatar_requests.len() >= 30 {
+            return;
+        }
+        if self.avatar_failures.get(id).is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+            return;
+        }
+        self.avatar_failures.remove(id);
+        self.avatar_requests.insert(id.to_owned());
+        self.command(Command::LoadAvatar(id.to_owned()));
     }
 
     fn refresh_dm_identities(&mut self, force: bool) {
         if !self.connected { return; }
-        if !force && self.last_presence_refresh.elapsed() < Duration::from_secs(75) {
-            return;
-        }
-        self.last_presence_refresh = Instant::now();
-        let mut ids = direct_peer_ids(&self.channels, &self.my_id, 30);
-        for post in self.posts.iter().rev().take(14)
-            .chain(self.thread_posts.iter().rev().take(6)) {
-            if !post.user_id.is_empty() { ids.push(post.user_id.clone()); }
-        }
-        ids.sort(); ids.dedup(); ids.truncate(48);
-        for id in &ids {
-            if self.avatar_requests.len() < 48 &&
-                self.avatar_requests.insert(id.clone()) {
-                self.command(Command::LoadAvatar(id.clone()));
+        let refresh_status = force || self.last_presence_refresh.elapsed() >= Duration::from_secs(75);
+        let mut ids = Vec::new();
+        if let Some(ch) = self.channels.iter().find(|c| c.id == self.channel_id) {
+            if let Some(peer) = direct_peer_id(ch, &self.my_id) {
+                ids.push(peer.to_owned());
             }
         }
-        if !ids.is_empty() {
-            self.command(Command::LoadStatuses(ids));
+        for post in self.posts.iter().rev().take(18)
+            .chain(self.thread_posts.iter().rev().take(8)) {
+            if !post.user_id.is_empty() { ids.push(post.user_id.clone()); }
+        }
+        ids.extend(direct_peer_ids(&self.channels, &self.my_id, 200));
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        // Image work can continue while the presence status refresh is throttled.
+        for id in ids.iter().take(100) { self.request_avatar(id); }
+        if refresh_status {
+            self.last_presence_refresh = Instant::now();
+            ids.truncate(48);
+            if !ids.is_empty() { self.command(Command::LoadStatuses(ids)); }
+        }
+    }
+
+    fn queue_visible_file_infos(&mut self) {
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        // Keep the newest visible discussion attachments first, without
+        // enumerating the entire message history or server file directory.
+        for post in self.thread_posts.iter().rev().take(45)
+            .chain(self.posts.iter().rev().take(90)) {
+            for id in post.file_ids.iter().take(8) {
+                if seen.insert(id.clone()) {
+                    ids.push(id.clone());
+                }
+                if ids.len() >= 90 { break; }
+            }
+            if ids.len() >= 90 { break; }
+        }
+        for id in ids {
+            if self.file_requests.len() >= 24 { break; }
+            if !self.file_infos.contains_key(&id) && !self.missing_files.contains(&id)
+                && self.file_requests.insert(id.clone()) {
+                self.command(Command::LoadFileInfo(id));
+            }
         }
     }
 
@@ -1270,17 +1407,8 @@ impl LiteApp {
             self.command(Command::ResolveInlineEmojis(chunk.to_vec()));
         }
         for id in image_ids { self.command(Command::LoadEmojiImage(id)); }
-        for post in posts {
-            if self.avatar_requests.len() < 48
-                && self.avatar_requests.insert(post.user_id.clone()) {
-                self.command(Command::LoadAvatar(post.user_id.clone()));
-            }
-            for id in &post.file_ids {
-                if self.preview_requests.len() >= 14 { break; }
-                if self.preview_requests.insert(id.clone()) {
-                    self.command(Command::LoadThumbnail(id.clone()));
-                }
-            }
+        for post in posts.iter().rev().take(90) {
+            self.request_avatar(&post.user_id);
         }
     }
 
@@ -1512,7 +1640,28 @@ impl LiteApp {
         }
     }
 
+    fn go_back(&mut self) {
+        if let Some(id) = self.nav_back.pop() {
+            remember_channel(&mut self.nav_forward, &self.channel_id);
+            self.nav_skip_record = true;
+            self.open_channel(id);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(id) = self.nav_forward.pop() {
+            remember_channel(&mut self.nav_back, &self.channel_id);
+            self.nav_skip_record = true;
+            self.open_channel(id);
+        }
+    }
+
     fn open_channel(&mut self, id: String) {
+        if self.channel_id == id { self.nav_skip_record = false; return; }
+        if !std::mem::take(&mut self.nav_skip_record) {
+            remember_channel(&mut self.nav_back, &self.channel_id);
+            self.nav_forward.clear();
+        }
         self.stash_thread_draft();
         if !self.channel_id.is_empty() {
             if self.draft.trim().is_empty() { self.drafts.remove(&self.channel_id); }
@@ -1802,6 +1951,14 @@ impl LiteApp {
                     });
                     ui.separator();
                     ui.label(RichText::new("Mattermost Lite").color(theme_color(self.dark, WHITE)).size(12.0));
+                    if ui.add_enabled(!self.nav_back.is_empty(),
+                        egui::Button::new("‹")).on_hover_text("Назад (Alt+←)").clicked() {
+                        self.go_back();
+                    }
+                    if ui.add_enabled(!self.nav_forward.is_empty(),
+                        egui::Button::new("›")).on_hover_text("Вперёд (Alt+→)").clicked() {
+                        self.go_forward();
+                    }
                     ui.add_space(7.0);
                     ui.add_space(5.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1818,6 +1975,14 @@ impl LiteApp {
                         ui.menu_button(format!("{display_name}"), |ui| {
                             ui.checkbox(&mut self.send_typing_enabled,
                                 "Показывать другим, когда я печатаю");
+                            ui.checkbox(&mut self.notifications_enabled,
+                                "Уведомления Windows");
+                            if ui.button("Проверить уведомления").clicked() {
+                                self.send_windows_notification("Проверка системных уведомлений", true);
+                                self.notice = "Проверяем системное уведомление Windows…".into();
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             for (status, title) in [
                                 ("online", "В сети"),
                                 ("away", "Отошёл"),
@@ -2115,7 +2280,7 @@ impl LiteApp {
                                 ui.horizontal(|ui| {
                                     let fg = if selected || mention > 0 || unread > 0 { theme_color(self.dark, WHITE) } else { theme_color(self.dark, MUTED) };
                                     paint_sidebar_identity(ui, ch, &self.my_id,
-                                        &self.avatars, &self.user_statuses, self.dark);
+                                        &self.avatars, &self.users, &self.user_statuses, self.dark);
                                     let text = RichText::new(label.clone())
                                         .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
@@ -2166,7 +2331,7 @@ impl LiteApp {
                             ui.horizontal(|ui| {
                                 let fg = if selected || mention > 0 || unread > 0 { theme_color(self.dark, WHITE) } else { theme_color(self.dark, MUTED) };
                                 paint_sidebar_identity(ui, ch, &self.my_id,
-                                    &self.avatars, &self.user_statuses, self.dark);
+                                    &self.avatars, &self.users, &self.user_statuses, self.dark);
                                 let label = RichText::new(text.clone())
                                     .color(fg).size(13.0);
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
@@ -2269,7 +2434,7 @@ impl LiteApp {
                         ui.add_space(7.0);
                     }
                 }
-                let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "Участник".into());
+                let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
                     if let Some(avatar) = self.avatars.get(&post.user_id) {
@@ -2304,13 +2469,40 @@ impl LiteApp {
                             // Remote image fetching is disabled at compile time.
                             self.show_post_markdown(ui, &post.message);
                         }
-                        for id in &post.file_ids {
-                            if let Some(texture) = self.previews.get(id) {
-                                ui.image((texture.id(), texture.size_vec2()));
-                            }
-                            if ui.small_button("Скачать вложение").on_hover_text(id).clicked() {
-                                action = Some(Action::File(id.clone()));
-                            }
+                        for id in post.file_ids.iter().take(12) {
+                            let info = self.file_infos.get(id);
+                            ui.group(|ui| {
+                                ui.set_max_width(ui.available_width().min(420.0).max(180.0));
+                                let title = info.map(FileInfo::display_name)
+                                    .unwrap_or_else(|| "Вложение (получаем имя…)".to_owned());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Файл").strong()
+                                        .color(theme_color(self.dark, MUTED)));
+                                    ui.label(RichText::new(title).strong());
+                                });
+                                if let Some(info) = info {
+                                    let kind = if info.mime_type.is_empty() { "Файл" }
+                                        else { info.mime_type.as_str() };
+                                    ui.small(format!("{kind} · {}", info.display_size()));
+                                } else if self.missing_files.contains(id) {
+                                    ui.small("Название и размер недоступны на сервере");
+                                } else {
+                                    ui.small("Загрузка сведений о файле…");
+                                }
+                                if let Some(texture) = self.previews.get(id) {
+                                    let available = ui.available_width().max(32.0).min(310.0);
+                                    let original = texture.size_vec2();
+                                    let scale = (available / original.x.max(1.0))
+                                        .min(220.0 / original.y.max(1.0)).min(1.0);
+                                    ui.image((texture.id(), original * scale));
+                                } else if info.is_some_and(FileInfo::previewable)
+                                    && !self.preview_failures.contains(id) {
+                                    ui.small("Загружаем превью…");
+                                }
+                                if ui.small_button("Скачать файл").clicked() {
+                                    action = Some(Action::File(id.clone()));
+                                }
+                            });
                         }
                         if !post.metadata.reactions.is_empty() {
                             let reactions = grouped_reactions(&post.metadata.reactions, &self.my_id);
@@ -3164,6 +3356,7 @@ impl LiteApp {
                     for (keys, action) in [
                         ("Ctrl+K", "Поиск канала"),
                         ("Ctrl+F", "Поиск сообщений"),
+                        ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
                         ("Ctrl+Tab", "Следующий канал"),
                         ("Ctrl+Shift+Tab", "Предыдущий канал"),
                         ("Ctrl+J", "Открыть черновики"),
@@ -3812,7 +4005,7 @@ impl eframe::App for LiteApp {
             }
         }
         if self.connected {
-            let (channels, search, dm, reload, escape, next, prev, drafts, help) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -3824,8 +4017,12 @@ impl eframe::App for LiteApp {
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab),
                     ctrl && i.key_pressed(egui::Key::J),
                     i.key_pressed(egui::Key::F1),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
                 )
             });
+            if back { self.go_back(); }
+            if forward { self.go_forward(); }
             if next { self.cycle_channel(false); }
             if prev { self.cycle_channel(true); }
             if drafts { self.draft_browser_open = true; }
@@ -4109,7 +4306,26 @@ mod tests {
     }
 
     #[test]
-    fn unicode_initials() { assert_eq!(initials("Иван Сидоров"), "ИС"); }
+    fn channel_history_is_bounded_and_avoids_consecutive_duplicates() {
+        let mut history = vec![];
+        for i in 0..50 { super::remember_channel(&mut history, &i.to_string()); }
+        super::remember_channel(&mut history, "49");
+        assert_eq!(history.len(), 32);
+        assert_eq!(history.first().unwrap(), "18");
+        assert_eq!(history.last().unwrap(), "49");
+    }
+
+    #[test]
+    fn avatar_uses_first_character_of_actual_display_name() {
+        assert_eq!(super::initials("Александр Смирнов"), "А");
+        assert_eq!(super::initials("@павел"), "П");
+        assert_eq!(super::initials("Sidorov"), "S");
+        assert_eq!(super::initials(""), "?");
+        assert_eq!(super::initials("!!"), "?");
+    }
+
+    #[test]
+    fn unicode_initials() { assert_eq!(initials("Иван Сидоров"), "И"); }
 
     #[test]
     fn channel_team_filter() {

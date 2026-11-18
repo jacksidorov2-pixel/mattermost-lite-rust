@@ -23,3 +23,9 @@ The client now parses authenticated Mattermost websocket posted events, includin
 - Notifications remain opt-in and rate limited to one every 10 seconds.
 
 Unsupported/faulty websocket mention metadata is treated as no verified mention instead of guessing based on message contents. This is limited to desktop client alerts, not a replacement for server push notifications.
+
+## v0.19 diagnostics
+- Local notifications are enabled by default; the bell and tray menu still allow disabling them. Channel-specific desktop=none / mention and DND filters remain authoritative.
+- In the profile menu, "Проверить уведомления" requests a generic Windows test toast. Success only confirms the notification API accepted it; user must check Windows settings and Focus Assist if not visible.
+- Real notification failures now surface an error in the client instead of disappearing silently.
+- Toasts never contain message text, internal channel names, sender identity, or server URLs. A channel can be visited from the tray's last-alert action.

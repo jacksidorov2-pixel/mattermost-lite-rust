@@ -1,5 +1,5 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
-use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, UserStatus, CustomEmoji, ChannelBookmark, ScheduledPost}, realtime::{self, Signal}};
+use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, UserStatus, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, realtime::{self, Signal}};
 
 pub enum Command {
     Connect { server: String, auth: Authentication },
@@ -60,6 +60,7 @@ pub enum Command {
     LoadStatuses(Vec<String>),
     LoadAvatar(String),
     LoadThumbnail(String),
+    LoadFileInfo(String),
     UploadFile { channel_id: String, path: PathBuf, root_id: Option<String> },
     FileName(String),
     DownloadFile { file_id: String, path: PathBuf },
@@ -111,7 +112,11 @@ pub enum Event {
     FileName { file_id: String, name: String },
     UserStatuses(Vec<UserStatus>),
     AvatarBytes { user_id: String, bytes: Vec<u8> },
+    AvatarMissing(String),
     ThumbnailBytes { file_id: String, bytes: Vec<u8> },
+    ThumbnailMissing(String),
+    FileInfoLoaded(FileInfo),
+    FileInfoMissing(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     FollowedThreads { team_id: String, threads: Vec<FollowedThread> },
@@ -192,6 +197,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     let mut socket_stop: Option<Arc<AtomicBool>> = None;
     let mut asset_stop: Option<Arc<AtomicBool>> = None;
     let mut asset_tx: Option<Sender<(u8, String)>> = None;
+    let mut file_tx: Option<Sender<(u8, String)>> = None;
 
     while !stop.load(Ordering::Relaxed) {
         match input.recv_timeout(Duration::from_millis(250)) {
@@ -203,6 +209,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     flag.store(true, Ordering::Relaxed);
                 }
                 asset_tx = None;
+                file_tx = None;
                 api = None;
                 channel.clear();
                 thread_root.clear();
@@ -256,14 +263,27 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                 match images_rx.recv_timeout(Duration::from_millis(250)) {
                                     Ok((kind, id)) => {
                                         match kind {
-                                            1 => if let Ok(bytes) = asset_client.avatar_bytes(&id) {
-                                                let _ = asset_events.send(Event::AvatarBytes { user_id: id, bytes });
+                                            1 => match asset_client.avatar_bytes(&id) {
+                                                Ok(bytes) => {
+                                                    let _ = asset_events.send(Event::AvatarBytes { user_id: id, bytes });
+                                                },
+                                                Err(_) => {
+                                                    let _ = asset_events.send(Event::AvatarMissing(id));
+                                                }
                                             },
                                             2 => if let Ok(bytes) = asset_client.custom_emoji_image(&id) {
                                                 if let Some(frames) = gif_preview(&bytes) {
                                                     let _ = asset_events.send(Event::EmojiGifFrames { emoji_id: id, frames });
                                                 } else {
                                                     let _ = asset_events.send(Event::EmojiImageBytes { emoji_id: id, bytes });
+                                                }
+                                            },
+                                            4 => match asset_client.file_info(&id) {
+                                                Ok(info) => {
+                                                    let _ = asset_events.send(Event::FileInfoLoaded(info));
+                                                },
+                                                Err(_) => {
+                                                    let _ = asset_events.send(Event::FileInfoMissing(id));
                                                 }
                                             },
                                             3 => {
@@ -274,8 +294,13 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                     name: id, emoji: found
                                                 });
                                             },
-                                            _ => if let Ok(bytes) = asset_client.thumbnail_bytes(&id) {
-                                                let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                            _ => match asset_client.thumbnail_bytes(&id) {
+                                                Ok(bytes) => {
+                                                    let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
+                                                }
+                                                Err(_) => {
+                                                    let _ = asset_events.send(Event::ThumbnailMissing(id));
+                                                }
                                             },
                                         }
                                     }
@@ -284,6 +309,30 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                 }
                             }
                         });
+                        // Files and previews have their own queue, so servers without
+                        // user photographs cannot delay attachment metadata indefinitely.
+                        let file_client = connected.clone();
+                        let file_events = events.clone();
+                        let (files_tx, files_rx) = mpsc::channel::<(u8, String)>();
+                        let files_quit = Arc::clone(&asset_quit);
+                        thread::spawn(move || {
+                            while !files_quit.load(Ordering::Relaxed) {
+                                match files_rx.recv_timeout(Duration::from_millis(250)) {
+                                    Ok((4, id)) => match file_client.file_info(&id) {
+                                        Ok(info) => { let _ = file_events.send(Event::FileInfoLoaded(info)); }
+                                        Err(_) => { let _ = file_events.send(Event::FileInfoMissing(id)); }
+                                    },
+                                    Ok((0, id)) => match file_client.thumbnail_bytes(&id) {
+                                        Ok(bytes) => { let _ = file_events.send(Event::ThumbnailBytes { file_id: id, bytes }); }
+                                        Err(_) => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
+                                    },
+                                    Ok(_) => {},
+                                    Err(RecvTimeoutError::Timeout) => {},
+                                    Err(RecvTimeoutError::Disconnected) => break,
+                                }
+                            }
+                        });
+                        file_tx = Some(files_tx);
                         asset_tx = Some(images_tx);
                         asset_stop = Some(asset_quit);
                         api = Some(connected);
@@ -1064,13 +1113,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((1, id)); }
             }
             Ok(Command::LoadThumbnail(id)) => {
-                if let Some(tx) = asset_tx.as_ref() { let _ = tx.send((0, id)); }
+                if let Some(tx) = file_tx.as_ref() { let _ = tx.send((0, id)); }
+            }
+            Ok(Command::LoadFileInfo(id)) => {
+                if let Some(tx) = file_tx.as_ref() { let _ = tx.send((4, id)); }
             }
             Ok(Command::Disconnect) => {
                 if let Some(flag) = asset_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
                 asset_tx = None;
+                file_tx = None;
                 if let Some(flag) = socket_stop.take() {
                     flag.store(true, Ordering::Relaxed);
                 }

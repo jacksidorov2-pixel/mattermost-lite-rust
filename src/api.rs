@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost};
+use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo};
 
 #[derive(Clone)]
 pub enum Authentication {
@@ -803,6 +803,11 @@ impl Api {
         Ok(())
     }
 
+    pub fn file_info(&self, file_id: &str) -> Result<FileInfo> {
+        safe_file_id(file_id)?;
+        self.get(&format!("/files/{file_id}/info"))
+    }
+
     pub fn file_name(&self, file_id: &str) -> Result<String> {
         safe_file_id(file_id)?;
         let info: FileDetails = self.get(&format!("/files/{file_id}/info"))?;
@@ -822,6 +827,7 @@ impl Api {
     pub fn thumbnail_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
         safe_file_id(file_id)?;
         self.read_small_image(&format!("/files/{file_id}/preview"))
+            .or_else(|_| self.read_small_image(&format!("/files/{file_id}/thumbnail")))
     }
 
     pub fn avatar_bytes(&self, user_id: &str) -> Result<Vec<u8>> {

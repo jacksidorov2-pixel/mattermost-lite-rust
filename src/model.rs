@@ -163,6 +163,38 @@ impl Channel {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct FileInfo {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub extension: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub has_preview_image: bool,
+}
+
+impl FileInfo {
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() { "Вложение".to_owned() }
+        else { name.chars().take(120).collect() }
+    }
+    pub fn display_size(&self) -> String {
+        let size = self.size.max(0) as f64;
+        if size >= 1_048_576.0 { format!("{:.1} МБ", size / 1_048_576.0) }
+        else if size >= 1024.0 { format!("{:.1} КБ", size / 1024.0) }
+        else { format!("{} Б", self.size.max(0)) }
+    }
+    pub fn previewable(&self) -> bool {
+        self.has_preview_image || self.mime_type.starts_with("image/")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Default)]
 pub struct PostMetadata {
     #[serde(default)]
@@ -281,6 +313,20 @@ mod tests {
         assert_eq!(map["chan1"][0].message, "Hello");
         assert_eq!(map["chan1"][0].scheduled_at, 1_795_000_000_000);
         assert!(map["chan2"].is_empty());
+    }
+
+    #[test]
+    fn file_info_displays_name_size_and_preview_capability() {
+        let file: FileInfo = serde_json::from_str(
+            r#"{"id":"f","name":"отчёт.pdf","mime_type":"application/pdf","size":2048,"has_preview_image":false}"#
+        ).unwrap();
+        assert_eq!(file.display_name(), "отчёт.pdf");
+        assert_eq!(file.display_size(), "2.0 КБ");
+        assert!(!file.previewable());
+        let image: FileInfo = serde_json::from_str(
+            r#"{"id":"i","name":"photo.png","mime_type":"image/png","has_preview_image":true}"#
+        ).unwrap();
+        assert!(image.previewable());
     }
 
     #[test]
