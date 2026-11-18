@@ -47,6 +47,29 @@ fn validate_bookmark(name: &str, link: &str) -> Result<()> {
     Ok(())
 }
 
+fn scheduled_edit_body(post: &ScheduledPost, message: &str, scheduled_at: i64)
+    -> Result<serde_json::Value> {
+    safe_file_id(&post.id)?;
+    safe_file_id(&post.user_id)?;
+    safe_file_id(&post.channel_id)?;
+    if !post.root_id.is_empty() { safe_file_id(&post.root_id)?; }
+    if !post.can_edit_as_text() {
+        bail!("Редактирование вложений, повторяющихся и специальных сообщений пока не поддерживается");
+    }
+    let message = message.trim();
+    if message.is_empty() || message.len() > 16 * 1024 {
+        bail!("Сообщение должно содержать от 1 до 16 КиБ");
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    if scheduled_at < now + 60_000 || scheduled_at > now + 365_i64 * 86_400_000 {
+        bail!("Время отправки должно быть минимум через минуту и не далее чем через год");
+    }
+    let mut payload = serde_json::to_value(post).context("Ошибка подготовки изменений")?;
+    payload["message"] = serde_json::Value::String(message.to_owned());
+    payload["scheduled_at"] = serde_json::json!(scheduled_at);
+    Ok(payload)
+}
+
 fn safe_file_id(id: &str) -> Result<()> {
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
         bail!("Некорректный идентификатор вложения");
@@ -259,6 +282,19 @@ impl Api {
         results.sort_by_key(|post| (post.scheduled_at, post.id.clone()));
         results.truncate(80);
         Ok(results)
+    }
+
+    pub fn update_scheduled_post(&self, post: &ScheduledPost, message: &str, at: i64)
+        -> Result<()> {
+        if post.user_id != self.me.id {
+            bail!("Нельзя изменить сообщение другого пользователя");
+        }
+        let payload = scheduled_edit_body(post, message, at)?;
+        response_ok(self.client.put(self.url(&format!("/posts/schedule/{}", post.id)))
+            .bearer_auth(&self.token)
+            .json(&payload)
+            .send().context("Не удалось изменить отложенное сообщение")?)?;
+        Ok(())
     }
 
     pub fn delete_scheduled_post(&self, scheduled_id: &str) -> Result<()> {
@@ -871,6 +907,22 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::{normalize_base, emoji_name};
+
+    #[test]
+    fn scheduled_update_preserves_context_and_rejects_invalid_text() {
+        let post: crate::model::ScheduledPost = serde_json::from_str(
+            r#"{"id":"schedule123","user_id":"owner","channel_id":"channel123","root_id":"thread1","message":"old","scheduled_at":1900000000000,"props":{"foo":"kept"},"file_ids":[]}"#
+        ).unwrap();
+        let at = chrono::Utc::now().timestamp_millis() + 3600_000;
+        let payload = super::scheduled_edit_body(&post, "new", at).unwrap();
+        assert_eq!(payload["message"], "new");
+        assert_eq!(payload["props"]["foo"], "kept");
+        assert_eq!(payload["root_id"], "thread1");
+        assert_eq!(payload["channel_id"], "channel123");
+        assert_eq!(payload["scheduled_at"].as_i64(), Some(at));
+        assert!(super::scheduled_edit_body(&post, "", at).is_err());
+        assert!(super::scheduled_edit_body(&post, "test", 0).is_err());
+    }
 
     #[test]
     fn validates_bookmark_urls_and_names() {
