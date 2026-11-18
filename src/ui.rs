@@ -1118,7 +1118,7 @@ impl LiteApp {
                 Event::AvatarBytes { user_id, bytes } => {
                     self.avatar_requests.remove(&user_id);
                     if let Some(texture) = texture_from_bytes(ctx, &bytes, 40, &format!("avatar-{user_id}")) {
-                        if self.avatars.len() >= 50 && !self.avatars.contains_key(&user_id) {
+                        if self.avatars.len() >= 128 && !self.avatars.contains_key(&user_id) {
                             if let Some(old) = self.avatars.keys().next().cloned() {
                                 self.avatars.remove(&old);
                             }
@@ -1354,7 +1354,7 @@ impl LiteApp {
         let mut seen = HashSet::new();
         ids.retain(|id| seen.insert(id.clone()));
         // Image work can continue while the presence status refresh is throttled.
-        for id in ids.iter().take(200) { self.request_avatar(id); }
+        for id in ids.iter().take(100) { self.request_avatar(id); }
         if refresh_status {
             self.last_presence_refresh = Instant::now();
             ids.truncate(48);

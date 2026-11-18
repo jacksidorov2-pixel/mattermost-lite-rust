@@ -82,7 +82,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - File cards use authenticated `/files/{file_id}/info` metadata (actual filename, MIME type and human-readable size). Previews are fetched only for previewable files; fallback to the thumbnail endpoint, cap 15 decoded thumbnails.
 - File metadata and images use a dedicated background worker so absent user avatars do not indefinitely block file cards.
 - DM fallback avatar uses first Unicode character of resolved display name; unknown names display ? instead of leaking a character from internal user IDs.
-- Avatar fetching prioritizes active DM and recent post authors; negative results retry after 2 minutes and caching is bounded to 50 textures.
+- Avatar fetching prioritizes active DM and recent post authors; negative results retry after 2 minutes and caching is bounded to 128 decoded textures.
 - Windows alerts on by default, opt-out remains in toolbar/tray; diagnostic test via profile menu and visible error when the OS rejects a toast. No message content in OS notifications.
 - Per-session back/forward navigation between channels with Alt+Left / Alt+Right, a max 32-item history.
 - No SSO or corporate-specific server details. Desktop notification visibility, real-server previews, and memory must still be checked on a workstation.
