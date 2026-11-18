@@ -33,7 +33,7 @@ pub fn search(channels: &[Channel], users: &HashMap<String, String>,
     my_id: &str, team_id: &str, query: &str,
     favorites: &HashSet<String>, membership: &HashMap<String, ChannelMember>,
     limit: usize) -> Vec<SwitchResult> {
-    let query = query.trim().trim_start_matches(['#', '@']).trim()
+    let query = query.trim().trim_start_matches(|ch: char| ch == '#' || ch == '@').trim()
         .to_lowercase().chars().take(120).collect::<String>();
     let mut results = Vec::new();
     for channel in channels {
