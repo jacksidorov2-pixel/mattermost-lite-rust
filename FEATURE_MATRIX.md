@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.29 status |
+| Area | Current v0.30 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -30,8 +30,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search highlighting | Basic plain-text search-match highlights in bounded snippets; full Markdown-highlight fidelity is not yet implemented | 
 | Jump to a specific search/saved post | Implemented with bounded before/after context and scrolling |
 | Mark individual post unread | Implemented via server API |
-| Desktop notifications | Opt-in generic Windows toasts for background messages, exact server mention recipient IDs and direct/group channels; per-channel notification preferences and DND honoured, no body/channel in toast |
-| Encrypted local account storage, keychain, auto-login | Planned; currently no credential persistence |
+| Desktop notifications | Native toasts contain sender/channel and optional bounded message excerpt; click-through when app runs, and privacy/mute setting persists locally |
+| Encrypted local account storage, keychain, auto-login | Windows DPAPI session auto-restoration (v0.22), DPAPI-protected drafts; v0.30 non-secret local preferences are stored separately |
 | SSO/Keycloak/SAML | Explicitly out of scope by user request |
 | Calls, screen sharing, Boards, Playbooks | Not yet supported, would require dedicated native integrations |
 | Enterprise and plugin-specific features | Not supported |
@@ -169,3 +169,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 ### v0.29 composer and image viewing
 - The full native emoji picker now inserts selected Unicode and corporate :shortcode: emoji into the selected channel/thread draft; stale picker context cannot alter another draft.
 - Enlarged authenticated image preview supports 50%-400% zoom and direct download.
+
+## v0.30 — persistent UI preferences
+- Local per-user JSON preserves theme, DM recent count, notification display/privacy toggles, close-to-tray, typing status and UI zoom between launches.
+- Maximum 4 KiB on read; invalid input falls back to defaults; only changed settings are written (debounced) and a final save happens on graceful exit.
+- Preferences store no credentials, token, server URL, user IDs, message body or attachment paths; authentication and drafts remain DPAPI-protected separately.
