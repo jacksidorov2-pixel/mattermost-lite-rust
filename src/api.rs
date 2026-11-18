@@ -835,12 +835,18 @@ impl Api {
     /// Persist a category's expand/collapse setting for this user and team.
     /// Keep every existing channel assignment intact in the PUT body.
     pub fn set_sidebar_collapsed(&self, team_id: &str,
-        category: &SidebarCategory, collapsed: bool) -> Result<()> {
-        let body = sidebar_collapse_body(&self.me.id, team_id, category, collapsed)?;
-        response_ok(self.client.put(self.url(&format!(
-            "/users/{}/teams/{team_id}/channels/categories/{}", self.me.id, category.id
-        ))).bearer_auth(&self.token).json(&body)
-            .send().context("Не удалось сохранить состояние категории")?)?;
+        category_id: &str, collapsed: bool) -> Result<()> {
+        safe_file_id(team_id)?;
+        safe_file_id(category_id)?;
+        let route = format!(
+            "/users/{}/teams/{team_id}/channels/categories/{category_id}", self.me.id
+        );
+        // Fetch immediately before PUT: another Mattermost client may have
+        // changed channel assignments since we loaded the sidebar.
+        let current: SidebarCategory = self.get(&route)?;
+        let body = sidebar_collapse_body(&self.me.id, team_id, &current, collapsed)?;
+        response_ok(self.client.put(self.url(&route)).bearer_auth(&self.token)
+            .json(&body).send().context("Не удалось сохранить состояние категории")?)?;
         Ok(())
     }
 
