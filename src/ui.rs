@@ -119,7 +119,7 @@ pub struct LiteApp {
     preview_failures: HashMap<String, Instant>,
     file_infos: HashMap<String, FileInfo>,
     file_requests: HashSet<String>,
-    missing_files: HashSet<String>,
+    missing_files: HashMap<String, Instant>,
     markdown_cache: CommonMarkCache,
     color_emojis: ColoredEmojiCache,
     notifications_enabled: bool,
@@ -255,7 +255,7 @@ impl Default for LiteApp {
             avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
             preview_requests: HashSet::new(), preview_failures: HashMap::new(),
             file_infos: HashMap::new(), file_requests: HashSet::new(),
-            missing_files: HashSet::new(),
+            missing_files: HashMap::new(),
             markdown_cache: CommonMarkCache::default(),
             color_emojis: ColoredEmojiCache::default(),
             notifications_enabled: preferences.notifications_enabled,
@@ -1583,6 +1583,7 @@ impl LiteApp {
                 }
                 Event::FileInfoLoaded(info) => {
                     self.file_requests.remove(&info.id);
+                    self.missing_files.remove(&info.id);
                     if self.file_infos.len() >= 100 && !self.file_infos.contains_key(&info.id) {
                         if let Some(old) = self.file_infos.keys().next().cloned() {
                             self.file_infos.remove(&old);
@@ -1602,7 +1603,7 @@ impl LiteApp {
                 Event::FileInfoMissing(id) => {
                     self.file_requests.remove(&id);
                     if self.missing_files.len() >= 60 { self.missing_files.clear(); }
-                    self.missing_files.insert(id);
+                    self.missing_files.insert(id, Instant::now());
                     self.queue_visible_file_infos();
                 }
                 Event::ThumbnailBytes { file_id, bytes } => {
@@ -1905,7 +1906,9 @@ impl LiteApp {
         }
         for id in ids {
             if self.file_requests.len() >= 24 { break; }
-            if !self.file_infos.contains_key(&id) && !self.missing_files.contains(&id)
+            if !self.file_infos.contains_key(&id)
+                && !self.missing_files.get(&id)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
                 && self.file_requests.insert(id.clone()) {
                 self.command(Command::LoadFileInfo(id));
             }
@@ -3419,8 +3422,9 @@ impl LiteApp {
                                     let kind = if info.mime_type.is_empty() { "Файл" }
                                         else { info.mime_type.as_str() };
                                     ui.small(format!("{kind} · {}", info.display_size()));
-                                } else if self.missing_files.contains(id) {
-                                    ui.small("Название и размер недоступны на сервере");
+                                } else if self.missing_files.get(id)
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+                                    ui.small("Информация о файле временно недоступна");
                                 } else {
                                     ui.small("Загрузка сведений о файле…");
                                 }
@@ -3457,11 +3461,21 @@ impl LiteApp {
                                     self.preview_failures.remove(id);
                                 }
                             });
-                            // Request only attachments actually visible in the
-                            // scroll area; don't occupy the 15 worker slots with
-                            // offscreen images while the user scrolls.
+                            // Old-history attachments also need metadata even
+                            // when they fall outside the newest 90 messages.
+                            let in_view = ui.is_rect_visible(file_card.response.rect);
+                            if in_view && !self.file_infos.contains_key(id)
+                                && !self.file_requests.contains(id)
+                                && self.file_requests.len() < 24
+                                && !self.missing_files.get(id)
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+                                self.missing_files.remove(id);
+                                self.file_requests.insert(id.clone());
+                                self.command(Command::LoadFileInfo(id.clone()));
+                            }
+                            // Only visible images occupy the thumbnail queue.
                             if self.show_image_previews
-                                && ui.is_rect_visible(file_card.response.rect)
+                                && in_view
                                 && self.file_infos.get(id).is_some_and(FileInfo::previewable)
                                 && !self.previews.contains_key(id)
                                 && !self.preview_failures.get(id)
