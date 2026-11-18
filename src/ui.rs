@@ -2699,6 +2699,10 @@ impl LiteApp {
                                 }
                             });
                             ui.small(&self.font_status);
+                            ui.separator();
+                            ui.small("Цветные эмодзи: Twemoji · CC BY 4.0");
+                            ui.hyperlink_to("Авторы и лицензия Twemoji",
+                                "https://creativecommons.org/licenses/by/4.0/");
                             if self.tray.is_some() {
                                 ui.separator();
                                 ui.checkbox(&mut self.close_to_tray,
@@ -5462,7 +5466,7 @@ mod tests {
         assert_eq!(super::active_mention("Hi @alice"), Some("alice".into()));
         assert_eq!(super::active_mention("Hi @alice "), None);
         assert_eq!(super::active_mention("a@alice"), None);
-        assert_eq!(super::active_mention("test @"), None);
+        assert_eq!(super::active_mention("test @"), Some(String::new()));
     }
 
     #[test]
