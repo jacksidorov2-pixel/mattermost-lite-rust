@@ -65,6 +65,7 @@ pub struct LiteApp {
     mention_users: Vec<User>, mention_query: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
+    nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
     jump_target: Option<String>, jump_mode: bool,
     channel_filter: String, search_text: String,
@@ -167,7 +168,9 @@ impl Default for LiteApp {
             mention_users: vec![], mention_query: String::new(),
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
-            channel_id: String::new(), posts: vec![], thread_id: String::new(), thread_posts: vec![],
+            channel_id: String::new(), posts: vec![],
+            nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
+            thread_id: String::new(), thread_posts: vec![],
             jump_target: None, jump_mode: false,
             channel_filter: String::new(), search_text: String::new(),
             search_open: false, search_loading: false, search_posts: vec![],
@@ -243,6 +246,14 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
     } else {
         format!(":{name}:")
     }
+}
+
+fn remember_channel(history: &mut Vec<String>, channel: &str) {
+    if channel.is_empty() || history.last().is_some_and(|id| id == channel) {
+        return;
+    }
+    history.push(channel.to_owned());
+    if history.len() > 32 { history.remove(0); }
 }
 
 fn initials(text: &str) -> String {
@@ -1236,6 +1247,7 @@ impl LiteApp {
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.channel_id.clear(); self.thread_id.clear();
+                    self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
@@ -1605,7 +1617,28 @@ impl LiteApp {
         }
     }
 
+    fn go_back(&mut self) {
+        if let Some(id) = self.nav_back.pop() {
+            remember_channel(&mut self.nav_forward, &self.channel_id);
+            self.nav_skip_record = true;
+            self.open_channel(id);
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(id) = self.nav_forward.pop() {
+            remember_channel(&mut self.nav_back, &self.channel_id);
+            self.nav_skip_record = true;
+            self.open_channel(id);
+        }
+    }
+
     fn open_channel(&mut self, id: String) {
+        if self.channel_id == id { self.nav_skip_record = false; return; }
+        if !std::mem::take(&mut self.nav_skip_record) {
+            remember_channel(&mut self.nav_back, &self.channel_id);
+            self.nav_forward.clear();
+        }
         self.stash_thread_draft();
         if !self.channel_id.is_empty() {
             if self.draft.trim().is_empty() { self.drafts.remove(&self.channel_id); }
@@ -1895,6 +1928,14 @@ impl LiteApp {
                     });
                     ui.separator();
                     ui.label(RichText::new("Mattermost Lite").color(theme_color(self.dark, WHITE)).size(12.0));
+                    if ui.add_enabled(!self.nav_back.is_empty(),
+                        egui::Button::new("‹")).on_hover_text("Назад (Alt+←)").clicked() {
+                        self.go_back();
+                    }
+                    if ui.add_enabled(!self.nav_forward.is_empty(),
+                        egui::Button::new("›")).on_hover_text("Вперёд (Alt+→)").clicked() {
+                        self.go_forward();
+                    }
                     ui.add_space(7.0);
                     ui.add_space(5.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3292,6 +3333,7 @@ impl LiteApp {
                     for (keys, action) in [
                         ("Ctrl+K", "Поиск канала"),
                         ("Ctrl+F", "Поиск сообщений"),
+                        ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
                         ("Ctrl+Tab", "Следующий канал"),
                         ("Ctrl+Shift+Tab", "Предыдущий канал"),
                         ("Ctrl+J", "Открыть черновики"),
@@ -3940,7 +3982,7 @@ impl eframe::App for LiteApp {
             }
         }
         if self.connected {
-            let (channels, search, dm, reload, escape, next, prev, drafts, help) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -3952,8 +3994,12 @@ impl eframe::App for LiteApp {
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab),
                     ctrl && i.key_pressed(egui::Key::J),
                     i.key_pressed(egui::Key::F1),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
+                    i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
                 )
             });
+            if back { self.go_back(); }
+            if forward { self.go_forward(); }
             if next { self.cycle_channel(false); }
             if prev { self.cycle_channel(true); }
             if drafts { self.draft_browser_open = true; }
@@ -4234,6 +4280,16 @@ mod tests {
             "Привет 🚀 `лог :rocket:` :my_company_emoji:");
         assert_eq!(super::emoji_symbol("rocket"), "🚀");
         assert_eq!(super::emoji_symbol("nonexistent_custom"), ":nonexistent_custom:");
+    }
+
+    #[test]
+    fn channel_history_is_bounded_and_avoids_consecutive_duplicates() {
+        let mut history = vec![];
+        for i in 0..50 { super::remember_channel(&mut history, &i.to_string()); }
+        super::remember_channel(&mut history, "49");
+        assert_eq!(history.len(), 32);
+        assert_eq!(history.first().unwrap(), "18");
+        assert_eq!(history.last().unwrap(), "49");
     }
 
     #[test]
