@@ -14,6 +14,7 @@ mod system_tray;
 mod local_preview;
 mod ui_preferences;
 mod color_emoji;
+mod linkify;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
