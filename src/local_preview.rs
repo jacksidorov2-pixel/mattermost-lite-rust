@@ -59,6 +59,29 @@ fn decode(path: &Path) -> Option<PreviewPixels> {
     })
 }
 
+/// Decode a server image or original-file fallback off the UI thread.
+/// The input may be larger than Mattermost's thumbnail (for instance 5000px
+/// phone photos); the resulting texture is always at most 320 by 240 pixels.
+pub fn decode_remote_thumbnail(bytes: &[u8]) -> Option<PreviewPixels> {
+    if bytes.is_empty() || bytes.len() > 6 * 1024 * 1024 { return None; }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?;
+    if !matches!(reader.format(), Some(
+        image::ImageFormat::Png | image::ImageFormat::Jpeg |
+        image::ImageFormat::WebP | image::ImageFormat::Gif
+    )) { return None; }
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 ||
+        width > 12_000 || height > 12_000 ||
+        u64::from(width) * u64::from(height) > 24_000_000 { return None; }
+    let thumbnail = image::load_from_memory(bytes).ok()?
+        .thumbnail(320, 240).to_rgba8();
+    Some(PreviewPixels {
+        size: [thumbnail.width() as usize, thumbnail.height() as usize],
+        rgba: thumbnail.into_raw(),
+    })
+}
+
 /// Decode an authenticated server image for modal viewing off the UI thread.
 pub fn decode_large_image(bytes: &[u8]) -> Option<PreviewPixels> {
     if bytes.is_empty() || bytes.len() > 12 * 1024 * 1024 { return None; }
@@ -143,6 +166,17 @@ mod tests {
         assert_eq!(decoded.rgba.len(), decoded.size[0] * decoded.size[1] * 4);
         assert!(super::decode_large_image(b"not an image").is_none());
         assert!(super::decode_large_image(&vec![0u8; 12 * 1024 * 1024 + 1]).is_none());
+    }
+
+    #[test]
+    fn remote_thumbnail_accepts_large_dimensions_with_bounded_texture() {
+        let source = image::DynamicImage::new_rgba8(5000, 1800);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        source.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let image = decode_remote_thumbnail(bytes.get_ref()).unwrap();
+        assert!(image.size[0] <= 320 && image.size[1] <= 240);
+        assert_eq!(image.rgba.len(), image.size[0] * image.size[1] * 4);
+        assert!(decode_remote_thumbnail(b"<html>bad preview</html>").is_none());
     }
 
     #[test]
