@@ -83,6 +83,7 @@ pub struct LiteApp {
     thread_id: String, thread_posts: Vec<Post>,
     jump_target: Option<String>, jump_mode: bool,
     channel_filter: String, search_text: String,
+    quick_switch_open: bool, quick_switch_query: String, quick_switch_selected: usize,
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
     search_filters_open: bool, search_only_me: bool, search_only_channel: bool,
     search_has_files: bool, active_search_query: String,
@@ -228,6 +229,7 @@ impl Default for LiteApp {
             thread_id: String::new(), thread_posts: vec![],
             jump_target: None, jump_mode: false,
             channel_filter: String::new(), search_text: String::new(),
+            quick_switch_open: false, quick_switch_query: String::new(), quick_switch_selected: 0,
             search_open: false, search_loading: false, search_posts: vec![],
             search_filters_open: false, search_only_me: false, search_only_channel: false,
             search_has_files: false, active_search_query: String::new(),
@@ -4717,7 +4719,7 @@ impl LiteApp {
                             ui.separator();
                             ui.label("Горячие клавиши:");
                             ui.small("Ctrl+Enter — отправить сообщение");
-                            ui.small("Ctrl+K — выбрать канал");
+                            ui.small("Ctrl+K — быстрый переход по каналам и диалогам");
                             ui.small("Ctrl+J — черновики");
                             ui.small("Alt+← / Alt+→ — история переходов");
                             if ui.button("Все сочетания…").clicked() {
@@ -4752,6 +4754,80 @@ impl LiteApp {
                 });
             });
         self.user_settings_open &= opened;
+    }
+
+    fn quick_switch_dialog(&mut self, ctx: &egui::Context) {
+        if !self.quick_switch_open { return; }
+        let mut open = true;
+        let mut navigate_to: Option<String> = None;
+        egui::Window::new("Быстрый переход · Ctrl+K")
+            .id(egui::Id::new("quick_switch_window"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 75.0])
+            .default_width(515.0)
+            .collapsible(false).resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                let before = self.quick_switch_query.clone();
+                ui.add(egui::TextEdit::singleline(&mut self.quick_switch_query)
+                    .id(egui::Id::new("quick_switch_query"))
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Канал, имя участника или часть названия…"));
+                if before != self.quick_switch_query { self.quick_switch_selected = 0; }
+                let candidates = crate::quick_switch::search(&self.channels, &self.users,
+                    &self.my_id, &self.team_id, &self.quick_switch_query,
+                    &self.favorites, &self.membership, 12);
+                self.quick_switch_selected = self.quick_switch_selected
+                    .min(candidates.len().saturating_sub(1));
+                // The focused text field may consume arrows/Enter in processed input.
+                let (up, down, enter) = ui.input(|input| {
+                    let pressed = |key| input.raw.events.iter().any(|event|
+                        matches!(event, egui::Event::Key {
+                            key: pressed_key, pressed: true, ..
+                        } if *pressed_key == key));
+                    (pressed(egui::Key::ArrowUp),
+                     pressed(egui::Key::ArrowDown),
+                     pressed(egui::Key::Enter))
+                });
+                if !candidates.is_empty() {
+                    if down {
+                        self.quick_switch_selected =
+                            (self.quick_switch_selected + 1) % candidates.len();
+                    } else if up {
+                        self.quick_switch_selected =
+                            (self.quick_switch_selected + candidates.len() - 1) % candidates.len();
+                    }
+                    if enter {
+                        navigate_to = Some(candidates[self.quick_switch_selected].id.clone());
+                    }
+                }
+                ui.add_space(4.0);
+                if candidates.is_empty() {
+                    ui.weak("Совпадений среди доступных диалогов и каналов нет.");
+                } else {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (index, item) in candidates.iter().enumerate() {
+                            let mut title = format!("{}   · {}", item.title, item.kind);
+                            if item.unread { title.push_str(" · новое"); }
+                            if item.favorite { title.push_str(" · избранное"); }
+                            let response = ui.selectable_label(
+                                self.quick_switch_selected == index, title);
+                            if response.clicked() { navigate_to = Some(item.id.clone()); }
+                            if (up || down) && index == self.quick_switch_selected {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.small("↑/↓ — выбрать   ·   Enter — перейти   ·   Esc — закрыть");
+            });
+        self.quick_switch_open = open;
+        if let Some(channel_id) = navigate_to {
+            self.quick_switch_open = false;
+            self.quick_switch_query.clear();
+            self.quick_switch_selected = 0;
+            self.open_channel(channel_id);
+        }
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
@@ -4969,7 +5045,7 @@ impl LiteApp {
             egui::Window::new("Горячие клавиши")
                 .open(&mut open).default_width(390.0).show(ctx, |ui| {
                     for (keys, action) in [
-                        ("Ctrl+K", "Поиск канала"),
+                        ("Ctrl+K", "Быстрый переход по каналам и диалогам"),
                         ("Ctrl+F", "Поиск сообщений"),
                         ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
                         ("Alt+Shift+↓ / ↑", "Следующий / предыдущий непрочитанный канал"),
@@ -5788,7 +5864,10 @@ impl eframe::App for LiteApp {
             if drafts { self.draft_browser_open = true; }
             if help { self.shortcuts_open = !self.shortcuts_open; }
             if channels {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("channel_filter")));
+                self.quick_switch_open = true;
+                self.quick_switch_query.clear();
+                self.quick_switch_selected = 0;
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("quick_switch_query")));
             }
             if search {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("global_search")));
@@ -5804,11 +5883,16 @@ impl eframe::App for LiteApp {
                 }
             }
             if escape {
-                self.new_dm = false;
-                self.search_open = false;
-                self.switch_thread(String::new());
-                self.thread_posts.clear();
-                self.command(Command::CloseThread);
+                if self.quick_switch_open {
+                    self.quick_switch_open = false;
+                    self.quick_switch_query.clear();
+                } else {
+                    self.new_dm = false;
+                    self.search_open = false;
+                    self.switch_thread(String::new());
+                    self.thread_posts.clear();
+                    self.command(Command::CloseThread);
+                }
             }
         }
         let requested_zoom = ctx.input(|i| {
@@ -5835,7 +5919,11 @@ impl eframe::App for LiteApp {
             self.right(ctx);
             self.center(ctx);
             self.overlays(ctx);
-        } else { self.login_screen(ctx); }
+            self.quick_switch_dialog(ctx);
+        } else {
+            self.quick_switch_open = false;
+            self.login_screen(ctx);
+        }
         self.persist_preferences(false);
         ctx.request_repaint_after(if self.tray_hidden {
             Duration::from_secs(2)
