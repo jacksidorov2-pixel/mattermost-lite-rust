@@ -4319,7 +4319,161 @@ impl LiteApp {
         }
     }
 
+    /// Native counterpart to the main Mattermost preference sections.
+    /// Only functional, supported controls are editable; organization-level
+    /// settings remain governed by the connected Mattermost server.
+    fn user_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.user_settings_open { return; }
+        let mut opened = true;
+        egui::Window::new("Настройки пользователя — Mattermost Lite")
+            .id(egui::Id::new("user_settings_v032"))
+            .open(&mut opened).resizable(true)
+            .default_width(620.0).min_width(410.0).max_height(660.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, label) in ["Профиль", "Уведомления", "Отображение",
+                        "Боковая панель", "Рабочий стол", "Безопасность"]
+                        .iter().enumerate() {
+                        ui.selectable_value(&mut self.user_settings_tab, index, *label);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+                    match self.user_settings_tab {
+                        0 => {
+                            ui.heading("Учётная запись");
+                            ui.label(format!("Имя: {}", self.me));
+                            ui.horizontal(|ui| {
+                                ui.small("Mattermost User ID:");
+                                ui.monospace(&self.my_id);
+                                if ui.small_button("Скопировать").clicked() {
+                                    ui.ctx().copy_text(self.my_id.clone());
+                                }
+                            });
+                            if ui.button("Открыть свой профиль").clicked() {
+                                self.command(Command::LoadUserProfile(self.my_id.clone()));
+                            }
+                            ui.separator();
+                            ui.heading("Статус присутствия");
+                            ui.label(format!("Текущий статус: {}", self.my_status));
+                            ui.horizontal_wrapped(|ui| {
+                                for (value, name) in [("online", "В сети"),
+                                    ("away", "Отошёл"), ("dnd", "Не беспокоить"),
+                                    ("offline", "Не в сети")] {
+                                    if ui.selectable_label(self.my_status == value, name).clicked() {
+                                        self.command(Command::SetMyStatus(value.into()));
+                                    }
+                                }
+                            });
+                            if ui.button("Задать пользовательский статус…").clicked() {
+                                self.custom_open = true;
+                            }
+                            ui.weak("Изменение пароля и корпоративной учётной записи подчинено правилам сервера.");
+                        }
+                        1 => {
+                            ui.heading("Уведомления");
+                            ui.checkbox(&mut self.notifications_enabled,
+                                "Показывать системные уведомления Windows");
+                            ui.checkbox(&mut self.notifications_show_previews,
+                                "Показывать текст новых сообщений");
+                            ui.weak("Содержание может быть видно на экране блокировки Windows.");
+                            ui.separator();
+                            ui.checkbox(&mut self.send_typing_enabled,
+                                "Передавать участникам индикатор набора текста");
+                            if ui.button("Отправить тестовое уведомление").clicked() {
+                                self.send_windows_notification("Mattermost Lite".into(),
+                                    "Тест уведомлений Windows".into(), None, true);
+                            }
+                            ui.separator();
+                            ui.weak("Уведомления отдельных каналов настраиваются в меню канала. Глобальные push, мобильные и email-настройки управляются сервером Mattermost.");
+                        }
+                        2 => {
+                            ui.heading("Отображение сообщений");
+                            ui.horizontal(|ui| {
+                                ui.label("Оформление:");
+                                ui.selectable_value(&mut self.dark, true, "Тёмное");
+                                ui.selectable_value(&mut self.dark, false, "Светлое");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Масштаб интерфейса");
+                                if ui.add(egui::Slider::new(&mut self.zoom_factor,
+                                    0.8..=1.6).step_by(0.05)).changed() {
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                                if ui.small_button("100%").clicked() {
+                                    self.zoom_factor = 1.0;
+                                    ctx.set_zoom_factor(1.0);
+                                }
+                            });
+                            ui.separator();
+                            ui.checkbox(&mut self.compact_messages,
+                                "Компактное отображение сообщений");
+                            ui.checkbox(&mut self.show_avatars,
+                                "Показывать аватары участников");
+                            ui.checkbox(&mut self.show_image_previews,
+                                "Разворачивать изображения в сообщениях");
+                            ui.checkbox(&mut self.show_system_messages,
+                                "Показывать системные события (приглашения, вход, выход)");
+                            ui.checkbox(&mut self.clock_24h,
+                                "24-часовой формат времени");
+                            ui.weak("Системные события показываются приглушённо, без аватаров и кнопок ответа.");
+                        }
+                        3 => {
+                            ui.heading("Боковая панель");
+                            ui.label("Количество последних личных и групповых переписок:");
+                            ui.horizontal_wrapped(|ui| {
+                                for count in [10, 20, 40, 100] {
+                                    ui.selectable_value(&mut self.dm_sidebar_limit,
+                                        count, count.to_string());
+                                }
+                            });
+                            ui.checkbox(&mut self.unread_only,
+                                "Показывать только непрочитанные каналы");
+                            ui.weak("Личные беседы, помещённые в созданные вами категории, сохраняются в списке независимо от лимита.");
+                            ui.separator();
+                            ui.weak("Категории, порядок и настройки отдельных каналов синхронизируются с сервером.");
+                        }
+                        4 => {
+                            ui.heading("Рабочий стол");
+                            if self.tray.is_some() {
+                                ui.checkbox(&mut self.close_to_tray,
+                                    "При закрытии окна сворачивать приложение в трей");
+                                if ui.button("Свернуть в трей").clicked() {
+                                    self.hide_to_tray(ctx);
+                                }
+                            } else {
+                                ui.weak("Системный трей недоступен в текущем окружении.");
+                            }
+                            ui.separator();
+                            ui.label("Горячие клавиши:");
+                            ui.small("Ctrl+Enter — отправить сообщение");
+                            ui.small("Ctrl+K — выбрать канал");
+                            ui.small("Ctrl+J — черновики");
+                            ui.small("Alt+← / Alt+→ — история переходов");
+                            if ui.button("Все сочетания…").clicked() {
+                                self.shortcuts_open = true;
+                            }
+                        }
+                        _ => {
+                            ui.heading("Безопасность и данные");
+                            ui.label("Пароль и одноразовый код MFA не сохраняются.");
+                            ui.label("Сессия и черновики защищены Windows DPAPI.");
+                            ui.label("Настройки интерфейса хранятся локально без токенов и текстов переписок.");
+                            ui.separator();
+                            if ui.button("Отключиться от сервера и завершить сеанс").clicked() {
+                                self.command(Command::Disconnect);
+                                self.user_settings_open = false;
+                            }
+                            ui.weak("Разрешения, политики безопасности, 2FA и управление паролями задаются администратором Mattermost.");
+                        }
+                    }
+                });
+            });
+        self.user_settings_open &= opened;
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.user_settings_dialog(ctx);
         self.draft_browser(ctx);
         if !self.image_view_id.is_empty() {
             let mut open = true;
