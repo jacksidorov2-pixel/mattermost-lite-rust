@@ -9,6 +9,10 @@ mod font_support;
 mod native_icons;
 mod draft_store;
 mod session_store;
+mod windows_identity;
 mod system_tray;
 
-fn main() -> eframe::Result<()> { ui::launch() }
+fn main() -> eframe::Result<()> {
+    let _ = windows_identity::register();
+    ui::launch()
+}
