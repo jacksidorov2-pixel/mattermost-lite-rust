@@ -359,19 +359,24 @@ impl Api {
     }
 
     pub fn posts(&mut self, channel_id: &str) -> Result<Vec<Post>> {
-        self.posts_page(channel_id, 0)
+        self.posts_page(channel_id, 0).map(|(posts, _)| posts)
     }
 
-    pub fn posts_page(&mut self, channel_id: &str, page_number: usize) -> Result<Vec<Post>> {
-        // Bound the maximum history retrieved in one session.
-        if page_number > 20 { bail!("Превышен лимит страниц истории"); }
+    pub fn posts_page(&mut self, channel_id: &str, page_number: usize)
+        -> Result<(Vec<Post>, bool)> {
+        safe_file_id(channel_id)?;
+        // Bound requests per active channel, not the local in-memory window.
+        if page_number > 100 { bail!("Превышен предел страниц истории"); }
         let page: PostsPage = self.get(
             &format!("/channels/{channel_id}/posts?page={page_number}&per_page=60")
         )?;
+        // Some API pages contain only replies. The worker can advance past
+        // them instead of incorrectly treating them as the beginning of history.
+        let possibly_more = page.order.len() >= 60;
         let result: Vec<Post> = page.chronological().into_iter()
             .filter(Post::is_channel_root).collect();
         self.resolve_post_authors(&result)?;
-        Ok(result)
+        Ok((result, possibly_more))
     }
 
     pub fn posts_around(&mut self, channel_id: &str, post_id: &str) -> Result<Vec<Post>> {
@@ -401,7 +406,9 @@ impl Api {
     }
 
     fn resolve_post_authors(&mut self, posts: &[Post]) -> Result<()> {
-        let unknown = posts.iter().filter(|p| !self.user_cache.contains_key(&p.user_id))
+        let unknown = posts.iter().filter(|p|
+            !p.is_system() && !p.user_id.is_empty()
+                && !self.user_cache.contains_key(&p.user_id))
             .map(|p| p.user_id.clone()).collect::<HashSet<_>>();
         self.resolve_users(unknown)
     }
@@ -1177,8 +1184,46 @@ impl Api {
 
     pub fn thumbnail_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
         safe_file_id(file_id)?;
-        self.read_small_image(&format!("/files/{file_id}/preview"))
-            .or_else(|_| self.read_small_image(&format!("/files/{file_id}/thumbnail")))
+        for path in [format!("/files/{file_id}/preview"),
+            format!("/files/{file_id}/thumbnail")] {
+            if let Ok(bytes) = self.read_small_image(&path) {
+                if matches!(image::guess_format(&bytes),
+                    Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg |
+                        image::ImageFormat::WebP | image::ImageFormat::Gif)) {
+                    return Ok(bytes);
+                }
+            }
+        }
+        // Mattermost might not have generated a thumbnail yet (large JPEG,
+        // delayed preview jobs, legacy files). Fall back to the original
+        // only for supported raster images, and with a strict 6 MiB cap.
+        let metadata = self.file_info(file_id)?;
+        let ext = metadata.extension.to_ascii_lowercase();
+        let allowed = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+            || matches!(metadata.mime_type.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+        if !allowed { bail!("Для формата файла недоступно превью"); }
+        if metadata.size > 6 * 1024 * 1024 {
+            bail!("Оригинал слишком большой для безопасного превью");
+        }
+        let response = response_ok(self.client.get(self.url(&format!("/files/{file_id}")))
+            .bearer_auth(&self.token).timeout(Duration::from_secs(25))
+            .send().context("Не удалось получить исходное изображение")?)?;
+        const MAX: u64 = 6 * 1024 * 1024;
+        if response.content_length().is_some_and(|size| size > MAX) {
+            bail!("Превышен лимит резервного превью");
+        }
+        let mut bytes = Vec::new();
+        response.take(MAX + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX {
+            bail!("Превышен лимит резервного превью");
+        }
+        if !matches!(image::guess_format(&bytes),
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg |
+                image::ImageFormat::WebP | image::ImageFormat::Gif)) {
+            bail!("Ответ сервера не содержит поддерживаемое изображение");
+        }
+        Ok(bytes)
     }
 
     pub fn avatar_bytes(&self, user_id: &str) -> Result<Vec<u8>> {

@@ -129,13 +129,14 @@ pub enum Event {
     UserStatuses(Vec<UserStatus>),
     AvatarBytes { user_id: String, bytes: Vec<u8> },
     AvatarMissing(String),
-    ThumbnailBytes { file_id: String, bytes: Vec<u8> },
+    ThumbnailReady { file_id: String, image: crate::local_preview::PreviewPixels },
     ThumbnailMissing(String),
     ImageViewerReady { file_id: String, image: crate::local_preview::PreviewPixels },
     ImageViewerUnavailable(String),
     FileInfoLoaded(FileInfo),
     FileInfoMissing(String),
     Posts { channel_id: String, posts: Vec<Post>, users: HashMap<String, String> },
+    OlderHistoryDone { channel_id: String, has_more: bool },
     Thread { root_id: String, posts: Vec<Post>, users: HashMap<String, String> },
     FollowedThreads { team_id: String, page: usize, total: i64, threads: Vec<FollowedThread> },
     FollowedThreadsError { team_id: String, message: String },
@@ -183,6 +184,17 @@ fn merge_history(new_posts: Vec<Post>, previous: &[Post]) -> Vec<Post> {
     if merged.len() > 360 {
         merged.drain(..merged.len() - 360);
     }
+    merged
+}
+
+/// Keep an old-history reading window bounded by discarding newer posts.
+fn merge_older_history(new_posts: Vec<Post>, previous: &[Post]) -> Vec<Post> {
+    let mut by_id: HashMap<String, Post> = previous.iter()
+        .cloned().map(|post| (post.id.clone(), post)).collect();
+    for post in new_posts { by_id.insert(post.id.clone(), post); }
+    let mut merged: Vec<Post> = by_id.into_values().collect();
+    merged.sort_by(|a,b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
+    merged.truncate(360);
     merged
 }
 
@@ -327,12 +339,15 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                                     name: id, emoji: found
                                                 });
                                             },
-                                            _ => match asset_client.thumbnail_bytes(&id) {
-                                                Ok(bytes) => {
-                                                    let _ = asset_events.send(Event::ThumbnailBytes { file_id: id, bytes });
-                                                }
-                                                Err(_) => {
-                                                    let _ = asset_events.send(Event::ThumbnailMissing(id));
+                                            _ => {
+                                                let decoded = asset_client.thumbnail_bytes(&id).ok()
+                                                    .and_then(|bytes|
+                                                        crate::local_preview::decode_remote_thumbnail(&bytes));
+                                                match decoded {
+                                                    Some(image) => {
+                                                        let _ = asset_events.send(Event::ThumbnailReady { file_id: id, image });
+                                                    }
+                                                    None => { let _ = asset_events.send(Event::ThumbnailMissing(id)); }
                                                 }
                                             },
                                         }
@@ -370,9 +385,16 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                             }
                                         }
                                     }
-                                    Ok((0, id)) => match file_client.thumbnail_bytes(&id) {
-                                        Ok(bytes) => { let _ = file_events.send(Event::ThumbnailBytes { file_id: id, bytes }); }
-                                        Err(_) => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
+                                    Ok((0, id)) => {
+                                        let decoded = file_client.thumbnail_bytes(&id).ok()
+                                            .and_then(|bytes|
+                                                crate::local_preview::decode_remote_thumbnail(&bytes));
+                                        match decoded {
+                                            Some(image) => {
+                                                let _ = file_events.send(Event::ThumbnailReady { file_id: id, image });
+                                            }
+                                            None => { let _ = file_events.send(Event::ThumbnailMissing(id)); }
+                                        }
                                     },
                                     Ok(_) => {},
                                     Err(RecvTimeoutError::Timeout) => {},
@@ -463,23 +485,41 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
             }
             Ok(Command::LoadOlder) => {
                 if let Some(api) = api.as_mut() {
-                    if !channel.is_empty() && older_page < 20 {
+                    if channel.is_empty() { continue; }
+                    let mut has_more = older_page < 100;
+                    let mut loaded = false;
+                    // A page may contain only thread replies; advance past it.
+                    for _ in 0..4 {
+                        if !has_more || older_page >= 100 { has_more = false; break; }
                         match api.posts_page(&channel, older_page + 1) {
-                            Ok(batch) => {
+                            Ok((batch, more)) => {
+                                older_page += 1;
+                                has_more = more && older_page < 100;
                                 if !batch.is_empty() {
-                                    older_page += 1;
-                                    last_posts = merge_history(batch, &last_posts);
-                                    let _ = events.send(Event::Posts {
-                                        channel_id: channel.clone(),
-                                        posts: last_posts.clone(),
-                                        users: api.user_labels(),
-                                    });
-                                } else {
-                                    let _ = events.send(Event::OperationDone("Начало истории канала".into()));
+                                    let updated = merge_older_history(batch, &last_posts);
+                                    if updated != last_posts {
+                                        last_posts = updated;
+                                        let _ = events.send(Event::Posts {
+                                            channel_id: channel.clone(),
+                                            posts: last_posts.clone(), users: api.user_labels()
+                                        });
+                                        loaded = true;
+                                    }
+                                    break;
                                 }
                             }
-                            Err(err) => { let _ = events.send(Event::Error(format!("История: {err}"))); }
+                            Err(err) => {
+                                let _ = events.send(Event::Error(format!("История: {err}")));
+                                break;
+                            }
                         }
+                    }
+                    let _ = events.send(Event::OlderHistoryDone {
+                        channel_id: channel.clone(), has_more
+                    });
+                    if !loaded && !has_more {
+                        let _ = events.send(Event::OperationDone(
+                            "Достигнуто начало доступной истории канала".into()));
                     }
                 }
             }
@@ -1344,7 +1384,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if last_refresh.elapsed() >= Duration::from_secs(8) {
                     last_refresh = Instant::now();
                     if let Some(api) = api.as_mut() {
-                        let result = if !channel.is_empty() {
+                        // Preserve the old reading window instead of jumping
+                        // to recent posts on an eight-second refresh.
+                        let result = if !channel.is_empty() && older_page == 0 {
                             emit_posts(api, &channel, &events, &mut last_posts)
                         } else { Ok(()) };
                         let result = result.and_then(|_| if !thread_root.is_empty() {
@@ -1412,7 +1454,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
         }
         if let Some(api) = api.as_mut() {
             if refresh_posts && !channel.is_empty() {
-                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                if older_page == 0 {
+                    let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                }
                 if !thread_root.is_empty() {
                     let _ = emit_thread(api, &thread_root, &events, &mut last_thread);
                 }
@@ -1429,4 +1473,38 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
     }
     if let Some(flag) = socket_stop.take() { flag.store(true, Ordering::Relaxed); }
     if let Some(flag) = asset_stop.take() { flag.store(true, Ordering::Relaxed); }
+}
+
+#[cfg(test)]
+mod history_window_tests {
+    use super::*;
+
+    fn fixture(index: usize) -> Post {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("post{index:04}"),
+            "user_id": "u",
+            "channel_id": "c",
+            "create_at": index as i64 * 1000,
+            "message": "test"
+        })).unwrap()
+    }
+
+    #[test]
+    fn reading_older_messages_preserves_oldest_and_bounded_memory() {
+        let previous: Vec<Post> = (200..560).map(fixture).collect();
+        let earlier: Vec<Post> = (100..200).map(fixture).collect();
+        let merged = merge_older_history(earlier, &previous);
+        assert_eq!(merged.len(), 360);
+        assert_eq!(merged.first().unwrap().id, "post0100");
+        assert_eq!(merged.last().unwrap().id, "post0459");
+        assert!(merged.windows(2).all(|w| w[0].create_at <= w[1].create_at));
+    }
+
+    #[test]
+    fn older_window_deduplicates_pages() {
+        let last = vec![fixture(3), fixture(4)];
+        let result = merge_older_history(vec![fixture(1), fixture(3)], &last);
+        assert_eq!(result.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["post0001","post0003","post0004"]);
+    }
 }

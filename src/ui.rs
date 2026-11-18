@@ -74,6 +74,9 @@ pub struct LiteApp {
     mention_active: bool, mention_context: String,
     new_dm: bool, dm_query: String, dm_users: Vec<User>, dm_selected: HashSet<String>,
     channel_id: String, posts: Vec<Post>,
+    history_loading: bool, history_exhausted: bool, history_browsing: bool,
+    history_anchor_pending: Option<String>, history_anchor: Option<String>,
+    history_scroll_latest: bool,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
@@ -104,6 +107,9 @@ pub struct LiteApp {
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
+    user_settings_open: bool, user_settings_tab: usize,
+    compact_messages: bool, show_image_previews: bool,
+    show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
     image_view_id: String, image_view_zoom: f32, image_view_loading: bool,
@@ -111,10 +117,10 @@ pub struct LiteApp {
     avatar_requests: HashSet<String>,
     avatar_failures: HashMap<String, Instant>,
     preview_requests: HashSet<String>,
-    preview_failures: HashSet<String>,
+    preview_failures: HashMap<String, Instant>,
     file_infos: HashMap<String, FileInfo>,
     file_requests: HashSet<String>,
-    missing_files: HashSet<String>,
+    missing_files: HashMap<String, Instant>,
     markdown_cache: CommonMarkCache,
     color_emojis: ColoredEmojiCache,
     notifications_enabled: bool,
@@ -205,6 +211,9 @@ impl Default for LiteApp {
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
+            history_loading: false, history_exhausted: false, history_browsing: false,
+            history_anchor_pending: None, history_anchor: None,
+            history_scroll_latest: false,
             recent_posts: HashMap::new(), dm_sidebar_limit: preferences.dm_limit,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
@@ -236,13 +245,19 @@ impl Default for LiteApp {
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: preferences.dark,
+            user_settings_open: false, user_settings_tab: 0,
+            compact_messages: preferences.compact_messages,
+            show_image_previews: preferences.show_image_previews,
+            show_system_messages: preferences.show_system_messages,
+            show_avatars: preferences.show_avatars,
+            clock_24h: preferences.clock_24h,
             avatars: HashMap::new(), previews: HashMap::new(),
             image_view_id: String::new(), image_view_zoom: 1.0, image_view_loading: false,
             image_view_texture: None, image_view_failed: false,
             avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
-            preview_requests: HashSet::new(), preview_failures: HashSet::new(),
+            preview_requests: HashSet::new(), preview_failures: HashMap::new(),
             file_infos: HashMap::new(), file_requests: HashSet::new(),
-            missing_files: HashSet::new(),
+            missing_files: HashMap::new(),
             markdown_cache: CommonMarkCache::default(),
             color_emojis: ColoredEmojiCache::default(),
             notifications_enabled: preferences.notifications_enabled,
@@ -416,8 +431,13 @@ fn parse_schedule_local(date: &str, clock: &str, now_ms: i64) -> Result<i64, &'s
 }
 
 fn time_label(timestamp: i64) -> String {
+    format_time(timestamp, true)
+}
+
+fn format_time(timestamp: i64, use_24h: bool) -> String {
     DateTime::<Utc>::from_timestamp_millis(timestamp)
-        .map(|date| date.with_timezone(&Local).format("%H:%M").to_string())
+        .map(|date| date.with_timezone(&Local)
+            .format(if use_24h { "%H:%M" } else { "%I:%M %p" }).to_string())
         .unwrap_or_default()
 }
 
@@ -583,6 +603,11 @@ fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, 
     }
     if files { terms.push("has:files".into()); }
     terms.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn should_request_older_history(offset: f32, wheel_y: f32,
+    pointer_inside: bool, loading: bool, exhausted: bool) -> bool {
+    pointer_inside && wheel_y > 0.0 && offset < 115.0 && !loading && !exhausted
 }
 
 fn active_mention(text: &str) -> Option<String> {
@@ -993,6 +1018,11 @@ impl LiteApp {
             close_to_tray: self.close_to_tray,
             send_typing_enabled: self.send_typing_enabled,
             zoom_factor: self.zoom_factor,
+            compact_messages: self.compact_messages,
+            show_image_previews: self.show_image_previews,
+            show_system_messages: self.show_system_messages,
+            show_avatars: self.show_avatars,
+            clock_24h: self.clock_24h,
         }.normalized()
     }
 
@@ -1346,6 +1376,7 @@ impl LiteApp {
                     }
                 }
                 Event::JumpedThread { channel_id, root_id, target_id, roots, replies, users } => {
+                    self.reset_history_state();
                     if self.channel_id != channel_id {
                         if !self.channel_id.is_empty() && !self.draft.trim().is_empty() {
                             self.drafts.insert(self.channel_id.clone(), self.draft.clone());
@@ -1363,6 +1394,7 @@ impl LiteApp {
                     self.search_open = false;
                 }
                 Event::Jumped { channel_id, post_id, posts, users } => {
+                    self.reset_history_state();
                     if self.channel_id != channel_id {
                         if !self.channel_id.is_empty() && !self.draft.is_empty() {
                             self.drafts.insert(self.channel_id.clone(), self.draft.clone());
@@ -1478,13 +1510,23 @@ impl LiteApp {
                     self.membership = members.into_iter().map(|m| (m.channel_id.clone(),m)).collect();
                 }
                 Event::Posts { channel_id, posts, users } => {
-                    if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
-                        if let Some(old) = self.recent_posts.keys().next().cloned() {
-                            self.recent_posts.remove(&old);
-                        }
+                    if channel_id == self.channel_id && self.history_loading
+                        && posts.first().map(|p| &p.id) != self.posts.first().map(|p| &p.id) {
+                        self.history_anchor = self.history_anchor_pending.take();
+                        self.history_browsing = true;
                     }
-                    let first = posts.len().saturating_sub(120);
-                    self.recent_posts.insert(channel_id.clone(), posts[first..].to_vec());
+                    // Browsing older pages must never replace the recent-chat
+                    // cache with an old history window. Otherwise switching
+                    // away and back flashes stale messages before REST loads.
+                    if !self.history_browsing {
+                        if self.recent_posts.len() >= 5 && !self.recent_posts.contains_key(&channel_id) {
+                            if let Some(old) = self.recent_posts.keys().next().cloned() {
+                                self.recent_posts.remove(&old);
+                            }
+                        }
+                        let first = posts.len().saturating_sub(120);
+                        self.recent_posts.insert(channel_id.clone(), posts[first..].to_vec());
+                    }
                     if channel_id == self.channel_id {
                         self.schedule_images(&posts);
                         self.posts = posts;
@@ -1493,6 +1535,13 @@ impl LiteApp {
                         self.refresh_dm_identities(false);
                     }
                     self.users.extend(users);
+                }
+                Event::OlderHistoryDone { channel_id, has_more } => {
+                    if channel_id == self.channel_id {
+                        self.history_loading = false;
+                        self.history_exhausted = !has_more;
+                        self.history_anchor_pending = None;
+                    }
                 }
                 Event::Thread { root_id, posts, users } => {
                     if root_id == self.thread_id {
@@ -1548,13 +1597,16 @@ impl LiteApp {
                 }
                 Event::FileInfoLoaded(info) => {
                     self.file_requests.remove(&info.id);
+                    self.missing_files.remove(&info.id);
                     if self.file_infos.len() >= 100 && !self.file_infos.contains_key(&info.id) {
                         if let Some(old) = self.file_infos.keys().next().cloned() {
                             self.file_infos.remove(&old);
                         }
                     }
-                    if info.previewable() && !self.previews.contains_key(&info.id)
-                        && !self.preview_failures.contains(&info.id)
+                    if self.show_image_previews
+                        && info.previewable() && !self.previews.contains_key(&info.id)
+                        && !self.preview_failures.get(&info.id)
+                            .is_some_and(|when| when.elapsed() < Duration::from_secs(90))
                         && self.preview_requests.len() < 15
                         && self.preview_requests.insert(info.id.clone()) {
                         self.command(Command::LoadThumbnail(info.id.clone()));
@@ -1565,25 +1617,30 @@ impl LiteApp {
                 Event::FileInfoMissing(id) => {
                     self.file_requests.remove(&id);
                     if self.missing_files.len() >= 60 { self.missing_files.clear(); }
-                    self.missing_files.insert(id);
+                    self.missing_files.insert(id, Instant::now());
                     self.queue_visible_file_infos();
                 }
-                Event::ThumbnailBytes { file_id, bytes } => {
+                Event::ThumbnailReady { file_id, image } => {
                     self.preview_requests.remove(&file_id);
-                    if let Some(texture) = texture_from_bytes(ctx, &bytes, 320, &format!("preview-{file_id}")) {
+                    if self.connected {
                         if self.previews.len() >= 15 && !self.previews.contains_key(&file_id) {
                             if let Some(old) = self.previews.keys().next().cloned() {
                                 self.previews.remove(&old);
                             }
                         }
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            image.size, &image.rgba);
+                        let texture = ctx.load_texture(
+                            format!("preview-{file_id}"), color,
+                            egui::TextureOptions::LINEAR);
+                        self.preview_failures.remove(&file_id);
                         self.previews.insert(file_id, texture);
-                    } else {
-                        self.preview_failures.insert(file_id);
+                        ctx.request_repaint();
                     }
                 }
                 Event::ThumbnailMissing(id) => {
                     self.preview_requests.remove(&id);
-                    self.preview_failures.insert(id);
+                    self.preview_failures.insert(id, Instant::now());
                 }
                 Event::ImageViewerReady { file_id, image } => {
                     if self.connected && self.image_view_id == file_id {
@@ -1719,6 +1776,8 @@ impl LiteApp {
                     self.mfa_phase = false;
                     self.password.clear(); self.otp.clear(); self.token.clear();
                     self.channel_id.clear(); self.thread_id.clear();
+                    self.reset_history_state();
+                    self.user_settings_open = false;
                     self.nav_back.clear(); self.nav_forward.clear(); self.nav_skip_record = false;
                     self.jump_target = None; self.jump_mode = false;
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
@@ -1867,7 +1926,9 @@ impl LiteApp {
         }
         for id in ids {
             if self.file_requests.len() >= 24 { break; }
-            if !self.file_infos.contains_key(&id) && !self.missing_files.contains(&id)
+            if !self.file_infos.contains_key(&id)
+                && !self.missing_files.get(&id)
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
                 && self.file_requests.insert(id.clone()) {
                 self.command(Command::LoadFileInfo(id));
             }
@@ -2205,6 +2266,28 @@ impl LiteApp {
         }
     }
 
+    fn request_older_history(&mut self) {
+        if self.channel_id.is_empty() || self.history_loading || self.history_exhausted {
+            return;
+        }
+        // Anchor the previously oldest row when a new page arrives,
+        // preventing jump-to-top after prepending history.
+        self.history_anchor_pending = self.posts.iter()
+            .find(|post| post.delete_at == 0 && post.is_channel_root())
+            .map(|post| post.id.clone());
+        self.history_loading = true;
+        self.command(Command::LoadOlder);
+    }
+
+    fn reset_history_state(&mut self) {
+        self.history_loading = false;
+        self.history_exhausted = false;
+        self.history_browsing = false;
+        self.history_anchor_pending = None;
+        self.history_anchor = None;
+        self.history_scroll_latest = false;
+    }
+
     fn open_channel(&mut self, id: String) {
         if self.channel_id == id { self.nav_skip_record = false; return; }
         if !std::mem::take(&mut self.nav_skip_record) {
@@ -2218,6 +2301,7 @@ impl LiteApp {
         }
         let restore = self.drafts.get(&id).cloned().unwrap_or_default();
         self.channel_id = id.clone();
+        self.reset_history_state();
         self.thread_id.clear(); self.thread_posts.clear();
         self.posts = self.recent_posts.get(&id).cloned().unwrap_or_default();
         self.search_open = false; self.saved_view = false; self.pinned_view = false;
@@ -2648,6 +2732,12 @@ impl LiteApp {
                         } else { format!("{} · {}", self.me, self.custom_label.chars().take(28).collect::<String>()) };
                         ui.colored_label(status_color, "●").on_hover_text(status_name);
                         ui.menu_button(format!("{display_name}"), |ui| {
+                            if ui.button("Настройки пользователя…").clicked() {
+                                self.user_settings_open = true;
+                                self.user_settings_tab = 0;
+                                ui.close_menu();
+                            }
+                            ui.separator();
                             ui.checkbox(&mut self.send_typing_enabled,
                                 "Показывать другим, когда я печатаю");
                             ui.checkbox(&mut self.notifications_enabled,
@@ -3267,7 +3357,20 @@ impl LiteApp {
 
     fn posts_view(&mut self, ui: &mut egui::Ui, posts: &[Post], thread: bool) -> Option<Action> {
         let mut action = None;
-        egui::ScrollArea::vertical().stick_to_bottom(!self.jump_mode).auto_shrink([false, false]).show(ui, |ui| {
+        let newest_post = posts.iter().rev()
+            .find(|post| post.delete_at == 0 && post.is_channel_root() && !post.is_system())
+            .map(|post| post.id.clone());
+        // Each conversation has a stable scroll position. Reusing one scroll
+        // ID across all channels caused visual jumps on chat switches.
+        let scroll_id = if thread {
+            format!("thread-scroll-{}-{}", self.channel_id, self.thread_id)
+        } else {
+            format!("channel-scroll-{}", self.channel_id)
+        };
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .stick_to_bottom(!self.jump_mode && !self.history_browsing)
+            .auto_shrink([false, false]).show(ui, |ui| {
             let mut previous_date = String::new();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
@@ -3283,13 +3386,30 @@ impl LiteApp {
                         ui.add_space(7.0);
                     }
                 }
+                // System events (join/leave/add/remove/rename) must not look
+                // like user-authored chat messages with avatars and actions.
+                if post.is_system() {
+                    if !self.show_system_messages { continue; }
+                    ui.add_space(3.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(post.system_summary())
+                            .size(11.0).italics()
+                            .color(theme_color(self.dark, MUTED)));
+                    });
+                    ui.add_space(4.0);
+                    continue;
+                }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
                 let row = ui.horizontal(|ui| {
-                    if let Some(avatar) = self.avatars.get(&post.user_id) {
-                        ui.image((avatar.id(), egui::vec2(31.0, 31.0)));
-                    } else {
-                        draw_avatar(ui, &user, &post.user_id);
+                    if self.show_avatars {
+                        if let Some(avatar) = self.avatars.get(&post.user_id) {
+                            ui.image((avatar.id(), egui::vec2(
+                                if self.compact_messages { 25.0 } else { 31.0 },
+                                if self.compact_messages { 25.0 } else { 31.0 })));
+                        } else {
+                            draw_avatar(ui, &user, &post.user_id);
+                        }
                     }
                     ui.vertical(|ui| {
                         let body_width = ui.available_width().max(140.0);
@@ -3304,7 +3424,7 @@ impl LiteApp {
                             if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                 action = Some(Action::Profile(post.user_id.clone()));
                             }
-                            ui.weak(time_label(post.create_at));
+                            ui.weak(format_time(post.create_at, self.clock_24h));
                             if post.edit_at > 0 { ui.weak("(изменено)"); }
                         });
                         if self.editing_id == post.id {
@@ -3320,7 +3440,7 @@ impl LiteApp {
                         }
                         for id in post.file_ids.iter().take(12) {
                             let info = self.file_infos.get(id);
-                            ui.group(|ui| {
+                            let file_card = ui.group(|ui| {
                                 ui.set_max_width(ui.available_width().min(420.0).max(180.0));
                                 let title = info.map(FileInfo::display_name)
                                     .unwrap_or_else(|| "Вложение (получаем имя…)".to_owned());
@@ -3333,12 +3453,15 @@ impl LiteApp {
                                     let kind = if info.mime_type.is_empty() { "Файл" }
                                         else { info.mime_type.as_str() };
                                     ui.small(format!("{kind} · {}", info.display_size()));
-                                } else if self.missing_files.contains(id) {
-                                    ui.small("Название и размер недоступны на сервере");
+                                } else if self.missing_files.get(id)
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+                                    ui.small("Информация о файле временно недоступна");
                                 } else {
                                     ui.small("Загрузка сведений о файле…");
                                 }
-                                if let Some(texture) = self.previews.get(id) {
+                                if !self.show_image_previews && info.is_some_and(FileInfo::previewable) {
+                                    ui.small("Предпросмотр скрыт в настройках отображения");
+                                } else if let Some(texture) = self.previews.get(id) {
                                     let available = ui.available_width().max(32.0).min(310.0);
                                     let original = texture.size_vec2();
                                     let scale = (available / original.x.max(1.0))
@@ -3348,14 +3471,52 @@ impl LiteApp {
                                         .on_hover_text("Открыть изображение крупнее").clicked() {
                                         action = Some(Action::OpenImage(id.clone()));
                                     }
-                                } else if info.is_some_and(FileInfo::previewable)
-                                    && !self.preview_failures.contains(id) {
-                                    ui.small("Загружаем превью…");
+                                } else if info.is_some_and(FileInfo::previewable) {
+                                    if self.preview_requests.contains(id) {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.small("Загружаем превью…");
+                                        });
+                                    } else if self.preview_failures.get(id)
+                                        .is_some_and(|when| when.elapsed() < Duration::from_secs(90)) {
+                                        ui.small("Превью недоступно — повторим позже");
+                                    } else {
+                                        ui.small("Изображение ожидает загрузки…");
+                                    }
                                 }
                                 if ui.small_button("Скачать файл").clicked() {
                                     action = Some(Action::File(id.clone()));
                                 }
+                                if self.preview_failures.contains_key(id)
+                                    && ui.small_button("Повторить превью").clicked() {
+                                    self.preview_failures.remove(id);
+                                }
                             });
+                            // Old-history attachments also need metadata even
+                            // when they fall outside the newest 90 messages.
+                            let in_view = ui.is_rect_visible(file_card.response.rect);
+                            if in_view && !self.file_infos.contains_key(id)
+                                && !self.file_requests.contains(id)
+                                && self.file_requests.len() < 24
+                                && !self.missing_files.get(id)
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+                                self.missing_files.remove(id);
+                                self.file_requests.insert(id.clone());
+                                self.command(Command::LoadFileInfo(id.clone()));
+                            }
+                            // Only visible images occupy the thumbnail queue.
+                            if self.show_image_previews
+                                && in_view
+                                && self.file_infos.get(id).is_some_and(FileInfo::previewable)
+                                && !self.previews.contains_key(id)
+                                && !self.preview_failures.get(id)
+                                    .is_some_and(|at| at.elapsed() < Duration::from_secs(90))
+                                && !self.preview_requests.contains(id)
+                                && self.preview_requests.len() < 15 {
+                                self.preview_failures.remove(id);
+                                self.preview_requests.insert(id.clone());
+                                self.command(Command::LoadThumbnail(id.clone()));
+                            }
                         }
                         if !post.metadata.reactions.is_empty() {
                             let reactions = grouped_reactions(&post.metadata.reactions, &self.my_id);
@@ -3384,7 +3545,7 @@ impl LiteApp {
                                     action = Some(Action::Thread(post.id.clone()));
                                 }
                                 if post.last_reply_at > 0 {
-                                    ui.weak(format!("Последний ответ: {}", time_label(post.last_reply_at)));
+                                    ui.weak(format!("Последний ответ: {}", format_time(post.last_reply_at, self.clock_24h)));
                                 }
                             });
                         }
@@ -3470,14 +3631,32 @@ impl LiteApp {
                         }
                     });
                 });
+                if !thread && self.history_anchor.as_deref() == Some(post.id.as_str()) {
+                    ui.scroll_to_rect(row.response.rect, Some(egui::Align::Min));
+                    self.history_anchor = None;
+                }
+                if !thread && self.history_scroll_latest
+                    && newest_post.as_deref() == Some(post.id.as_str()) {
+                    ui.scroll_to_rect(row.response.rect, Some(egui::Align::Max));
+                    self.history_scroll_latest = false;
+                }
                 if self.jump_target.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
-                ui.add_space(8.0);
-                ui.separator();
+                ui.add_space(if self.compact_messages { 2.0 } else { 8.0 });
+                if !self.compact_messages { ui.separator(); }
             }
         });
+        if !thread {
+            let wheel_y = ui.input(|input| input.raw_scroll_delta.y);
+            let pointer_inside = ui.ctx().pointer_hover_pos()
+                .is_some_and(|pos| scroll.inner_rect.contains(pos));
+            if should_request_older_history(scroll.state.offset.y,
+                wheel_y, pointer_inside, self.history_loading, self.history_exhausted) {
+                self.request_older_history();
+            }
+        }
         action
     }
 
@@ -3852,9 +4031,24 @@ impl LiteApp {
                 }
                 ui.add_space(5.0);
                 ui.separator();
-                if ui.small_button("↑ Показать предыдущие сообщения").clicked() {
-                    self.command(Command::LoadOlder);
-                }
+                ui.horizontal(|ui| {
+                    if self.history_loading {
+                        ui.spinner();
+                        ui.weak("Загружаем историю…");
+                    } else if self.history_exhausted {
+                        ui.weak("Начало доступной истории");
+                    } else if ui.small_button("↑ Старые сообщения")
+                        .on_hover_text("История также подгружается при прокрутке вверх").clicked() {
+                        self.request_older_history();
+                    }
+                    if self.history_browsing && ui.small_button("↓ К последним")
+                        .on_hover_text("Вернуться к актуальной переписке").clicked() {
+                        self.reset_history_state();
+                        self.history_scroll_latest = true;
+                        self.posts.clear();
+                        self.command(Command::SelectChannel(self.channel_id.clone()));
+                    }
+                });
                 let posts = std::mem::take(&mut self.posts);
                 let mut action = None;
                 // Reserve enough vertical room for a wrapped formatting
@@ -3900,7 +4094,7 @@ impl LiteApp {
                             let channel = self.channels.iter().find(|ch| ch.id == p.channel_id)
                                 .map(|ch| ch.display_name.as_str()).unwrap_or("Канал");
                             ui.strong(author);
-                            ui.small(format!("#{} · {}", channel, time_label(p.create_at)));
+                            ui.small(format!("#{} · {}", channel, format_time(p.create_at, self.clock_24h)));
                             let query = if self.saved_view || self.pinned_view {
                                 "" 
                             } else { &self.search_text };
@@ -4178,7 +4372,161 @@ impl LiteApp {
         }
     }
 
+    /// Native counterpart to the main Mattermost preference sections.
+    /// Only functional, supported controls are editable; organization-level
+    /// settings remain governed by the connected Mattermost server.
+    fn user_settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.user_settings_open { return; }
+        let mut opened = true;
+        egui::Window::new("Настройки пользователя — Mattermost Lite")
+            .id(egui::Id::new("user_settings_v032"))
+            .open(&mut opened).resizable(true)
+            .default_width(620.0).min_width(410.0).max_height(660.0)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, label) in ["Профиль", "Уведомления", "Отображение",
+                        "Боковая панель", "Рабочий стол", "Безопасность"]
+                        .iter().enumerate() {
+                        ui.selectable_value(&mut self.user_settings_tab, index, *label);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
+                    match self.user_settings_tab {
+                        0 => {
+                            ui.heading("Учётная запись");
+                            ui.label(format!("Имя: {}", self.me));
+                            ui.horizontal(|ui| {
+                                ui.small("Mattermost User ID:");
+                                ui.monospace(&self.my_id);
+                                if ui.small_button("Скопировать").clicked() {
+                                    ui.ctx().copy_text(self.my_id.clone());
+                                }
+                            });
+                            if ui.button("Открыть свой профиль").clicked() {
+                                self.command(Command::LoadUserProfile(self.my_id.clone()));
+                            }
+                            ui.separator();
+                            ui.heading("Статус присутствия");
+                            ui.label(format!("Текущий статус: {}", self.my_status));
+                            ui.horizontal_wrapped(|ui| {
+                                for (value, name) in [("online", "В сети"),
+                                    ("away", "Отошёл"), ("dnd", "Не беспокоить"),
+                                    ("offline", "Не в сети")] {
+                                    if ui.selectable_label(self.my_status == value, name).clicked() {
+                                        self.command(Command::SetMyStatus(value.into()));
+                                    }
+                                }
+                            });
+                            if ui.button("Задать пользовательский статус…").clicked() {
+                                self.custom_open = true;
+                            }
+                            ui.weak("Изменение пароля и корпоративной учётной записи подчинено правилам сервера.");
+                        }
+                        1 => {
+                            ui.heading("Уведомления");
+                            ui.checkbox(&mut self.notifications_enabled,
+                                "Показывать системные уведомления Windows");
+                            ui.checkbox(&mut self.notifications_show_previews,
+                                "Показывать текст новых сообщений");
+                            ui.weak("Содержание может быть видно на экране блокировки Windows.");
+                            ui.separator();
+                            ui.checkbox(&mut self.send_typing_enabled,
+                                "Передавать участникам индикатор набора текста");
+                            if ui.button("Отправить тестовое уведомление").clicked() {
+                                self.send_windows_notification("Mattermost Lite".into(),
+                                    "Тест уведомлений Windows".into(), None, true);
+                            }
+                            ui.separator();
+                            ui.weak("Уведомления отдельных каналов настраиваются в меню канала. Глобальные push, мобильные и email-настройки управляются сервером Mattermost.");
+                        }
+                        2 => {
+                            ui.heading("Отображение сообщений");
+                            ui.horizontal(|ui| {
+                                ui.label("Оформление:");
+                                ui.selectable_value(&mut self.dark, true, "Тёмное");
+                                ui.selectable_value(&mut self.dark, false, "Светлое");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Масштаб интерфейса");
+                                if ui.add(egui::Slider::new(&mut self.zoom_factor,
+                                    0.8..=1.6).step_by(0.05)).changed() {
+                                    ctx.set_zoom_factor(self.zoom_factor);
+                                }
+                                if ui.small_button("100%").clicked() {
+                                    self.zoom_factor = 1.0;
+                                    ctx.set_zoom_factor(1.0);
+                                }
+                            });
+                            ui.separator();
+                            ui.checkbox(&mut self.compact_messages,
+                                "Компактное отображение сообщений");
+                            ui.checkbox(&mut self.show_avatars,
+                                "Показывать аватары участников");
+                            ui.checkbox(&mut self.show_image_previews,
+                                "Разворачивать изображения в сообщениях");
+                            ui.checkbox(&mut self.show_system_messages,
+                                "Показывать системные события (приглашения, вход, выход)");
+                            ui.checkbox(&mut self.clock_24h,
+                                "24-часовой формат времени");
+                            ui.weak("Системные события показываются приглушённо, без аватаров и кнопок ответа.");
+                        }
+                        3 => {
+                            ui.heading("Боковая панель");
+                            ui.label("Количество последних личных и групповых переписок:");
+                            ui.horizontal_wrapped(|ui| {
+                                for count in [10, 20, 40, 100] {
+                                    ui.selectable_value(&mut self.dm_sidebar_limit,
+                                        count, count.to_string());
+                                }
+                            });
+                            ui.checkbox(&mut self.unread_only,
+                                "Показывать только непрочитанные каналы");
+                            ui.weak("Личные беседы, помещённые в созданные вами категории, сохраняются в списке независимо от лимита.");
+                            ui.separator();
+                            ui.weak("Категории, порядок и настройки отдельных каналов синхронизируются с сервером.");
+                        }
+                        4 => {
+                            ui.heading("Рабочий стол");
+                            if self.tray.is_some() {
+                                ui.checkbox(&mut self.close_to_tray,
+                                    "При закрытии окна сворачивать приложение в трей");
+                                if ui.button("Свернуть в трей").clicked() {
+                                    self.hide_to_tray(ctx);
+                                }
+                            } else {
+                                ui.weak("Системный трей недоступен в текущем окружении.");
+                            }
+                            ui.separator();
+                            ui.label("Горячие клавиши:");
+                            ui.small("Ctrl+Enter — отправить сообщение");
+                            ui.small("Ctrl+K — выбрать канал");
+                            ui.small("Ctrl+J — черновики");
+                            ui.small("Alt+← / Alt+→ — история переходов");
+                            if ui.button("Все сочетания…").clicked() {
+                                self.shortcuts_open = true;
+                            }
+                        }
+                        _ => {
+                            ui.heading("Безопасность и данные");
+                            ui.label("Пароль и одноразовый код MFA не сохраняются.");
+                            ui.label("Сессия и черновики защищены Windows DPAPI.");
+                            ui.label("Настройки интерфейса хранятся локально без токенов и текстов переписок.");
+                            ui.separator();
+                            if ui.button("Отключиться от сервера и завершить сеанс").clicked() {
+                                self.command(Command::Disconnect);
+                                self.user_settings_open = false;
+                            }
+                            ui.weak("Разрешения, политики безопасности, 2FA и управление паролями задаются администратором Mattermost.");
+                        }
+                    }
+                });
+            });
+        self.user_settings_open &= opened;
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.user_settings_dialog(ctx);
         self.draft_browser(ctx);
         if !self.image_view_id.is_empty() {
             let mut open = true;
@@ -5390,6 +5738,16 @@ mod tests {
         assert_eq!(draft, "Привет @alice ");
         assert!(!super::insert_mention(&mut draft, "foo"));
         assert!(!super::insert_mention(&mut draft, "../invalid"));
+    }
+
+    #[test]
+    fn history_scroll_pagination_triggers_only_for_upward_visible_near_top() {
+        assert!(super::should_request_older_history(42.0, 2.0, true, false, false));
+        assert!(!super::should_request_older_history(150.0, 2.0, true, false, false));
+        assert!(!super::should_request_older_history(42.0, -2.0, true, false, false));
+        assert!(!super::should_request_older_history(42.0, 2.0, false, false, false));
+        assert!(!super::should_request_older_history(42.0, 2.0, true, true, false));
+        assert!(!super::should_request_older_history(42.0, 2.0, true, false, true));
     }
 
     #[test]

@@ -193,7 +193,11 @@ impl FileInfo {
         else { format!("{} Б", self.size.max(0)) }
     }
     pub fn previewable(&self) -> bool {
-        self.has_preview_image || self.mime_type.starts_with("image/")
+        if self.has_preview_image { return true; }
+        let extension = self.extension.to_ascii_lowercase();
+        matches!(self.mime_type.as_str(),
+            "image/jpeg" | "image/png" | "image/gif" | "image/webp")
+            || matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp")
     }
 }
 
@@ -217,6 +221,9 @@ pub struct Post {
     pub channel_id: String,
     #[serde(default)]
     pub message: String,
+    /// Mattermost emits channel membership and setting changes as system_* posts.
+    #[serde(default, rename = "type")]
+    pub kind: String,
     #[serde(default)]
     pub root_id: String,
     /// Number of replies reported by Mattermost for this thread's root post.
@@ -243,6 +250,24 @@ pub struct Post {
 impl Post {
     /// A thread reply belongs only to the discussion panel, never the main timeline.
     pub fn is_channel_root(&self) -> bool { self.root_id.is_empty() }
+    pub fn is_system(&self) -> bool { self.kind.starts_with("system_") }
+    pub fn system_summary(&self) -> String {
+        if !self.message.trim().is_empty() {
+            return self.message.chars().take(320).collect();
+        }
+        match self.kind.as_str() {
+            "system_add_to_channel" | "system_join_channel" | "system_join_leave"
+                => "Участник присоединился к каналу".into(),
+            "system_remove_from_channel" | "system_leave_channel" | "system_add_remove"
+                => "Участник покинул канал".into(),
+            "system_header_change" => "Обновлён заголовок канала".into(),
+            "system_purpose_change" => "Обновлено описание канала".into(),
+            "system_displayname_change" => "Переименован канал".into(),
+            "system_channel_deleted" => "Канал архивирован".into(),
+            "system_channel_restored" => "Канал восстановлен".into(),
+            _ => "Системное событие".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -325,6 +350,32 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raster_attachments_can_use_original_when_server_preview_missing() {
+        let file: FileInfo = serde_json::from_str(
+            r#"{"id":"abc","extension":"PNG","mime_type":"application/octet-stream","has_preview_image":false}"#).unwrap();
+        assert!(file.previewable());
+        let unknown: FileInfo = serde_json::from_str(
+            r#"{"id":"other","extension":"pdf","mime_type":"application/pdf"}"#).unwrap();
+        assert!(!unknown.previewable());
+    }
+
+    #[test]
+    fn distinguishes_mattermost_system_events_from_regular_user_posts() {
+        let system: Post = serde_json::from_str(
+            r#"{"id":"s1","user_id":"u1","type":"system_add_to_channel","message":"Alice added Bob"}"#).unwrap();
+        assert!(system.is_system());
+        assert_eq!(system.system_summary(), "Alice added Bob");
+        let system_empty: Post = serde_json::from_str(
+            r#"{"id":"s2","user_id":"u1","type":"system_join_channel"}"#).unwrap();
+        assert!(system_empty.is_system());
+        assert!(system_empty.system_summary().contains("присоединился"));
+        let user: Post = serde_json::from_str(
+            r#"{"id":"p1","user_id":"u1","message":"hi"}"#).unwrap();
+        assert!(!user.is_system());
+        assert!(user.is_channel_root());
+    }
 
     #[test]
     fn scheduled_edit_preserves_unknown_server_fields_and_blocks_special_posts() {
@@ -452,8 +503,8 @@ mod tests {
 
     #[test]
     fn post_order_is_chronological() {
-        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
-        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
+        let p1 = Post { id: "1".into(), user_id: "u".into(), channel_id: "c".into(), message: "old".into(), kind: String::new(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 1, update_at: 1, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
+        let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), kind: String::new(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
         let page = PostsPage { order: vec!["2".into(), "1".into()], posts: HashMap::from([("1".into(), p1), ("2".into(), p2)]) };
         assert_eq!(page.chronological()[0].id, "1");
     }
