@@ -6,3 +6,10 @@
 - Windows toast click while the app is running navigates to that specific post or reply and restores the window; no new Electron/webview.
 - Tests: group-assigned DMs survive recent filter, original image decode bounds, WebSocket post context, notification text.
 - Known limits: Windows OS policy controls banner visibility; click after complete app exit requires COM cold-start registration. Real-server Windows smoke test is required.
+
+## Custom and built-in emoji
+- Fixes missing corporate emoji caused by permanent request saturation, cache caps and reaction-only shortcode lookup.
+- Failed assets can be retried after a cooldown, with bounded caches and RAM usage.
+- Custom animated emoji use the same rendering path in the chooser and in messages.
+- Expands native colored vector fallback for selected common built-in emoji, without embedding external emoji assets.
+- Complete color fidelity for all Unicode emoji sequences remains a known limitation of the native renderer.
