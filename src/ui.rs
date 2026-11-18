@@ -3,7 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -36,6 +36,7 @@ impl EmojiAnimation {
 pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
+    last_preferences: UiPreferences, last_preferences_scan: Instant,
     server: String, login: String, password: String, otp: String, token: String,
     token_mode: bool, mfa_phase: bool, connecting: bool, connected: bool,
     me: String, my_id: String, my_handle: String,
@@ -155,9 +156,12 @@ impl Default for LiteApp {
     fn default() -> Self {
         let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
         let (notification_click_tx, notification_click_rx) = std::sync::mpsc::channel();
+        let preferences = ui_preferences::load();
         let mut app = Self {
             worker: Worker::start(),
-            zoom_factor: 1.0, font_status: String::new(),
+            zoom_factor: preferences.zoom_factor, font_status: String::new(),
+            last_preferences: preferences.clone(),
+            last_preferences_scan: Instant::now() - Duration::from_secs(5),
             server: String::new(), login: String::new(), password: String::new(),
             otp: String::new(), token: String::new(), token_mode: false,
             mfa_phase: false, connecting: false, connected: false, me: String::new(), my_id: String::new(),
@@ -198,7 +202,7 @@ impl Default for LiteApp {
             new_dm: false, dm_query: String::new(), dm_users: vec![],
             dm_selected: HashSet::new(),
             channel_id: String::new(), posts: vec![],
-            recent_posts: HashMap::new(), dm_sidebar_limit: 20,
+            recent_posts: HashMap::new(), dm_sidebar_limit: preferences.dm_limit,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
             jump_target: None, jump_mode: false,
@@ -228,7 +232,7 @@ impl Default for LiteApp {
             scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
-            notice: String::new(), dark: true,
+            notice: String::new(), dark: preferences.dark,
             avatars: HashMap::new(), previews: HashMap::new(),
             image_view_id: String::new(), image_view_zoom: 1.0, image_view_loading: false,
             image_view_texture: None, image_view_failed: false,
@@ -237,20 +241,21 @@ impl Default for LiteApp {
             file_infos: HashMap::new(), file_requests: HashSet::new(),
             missing_files: HashSet::new(),
             markdown_cache: CommonMarkCache::default(),
-            notifications_enabled: true,
-            notifications_show_previews: true,
+            notifications_enabled: preferences.notifications_enabled,
+            notifications_show_previews: preferences.notifications_show_previews,
             notification_click_tx, notification_click_rx,
             notification_listeners: Arc::new(AtomicUsize::new(0)),
             last_notification: Instant::now() - Duration::from_secs(30),
             notification_feedback_tx, notification_feedback_rx,
             tray: None, tray_attempted: false, tray_hidden: false,
-            close_to_tray: true, start_hidden: false, tray_quitting: false,
+            close_to_tray: preferences.close_to_tray, start_hidden: false, tray_quitting: false,
             last_alert_channel: None,
             user_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
             typing_users: HashMap::new(),
             last_typing_sent: Instant::now() - Duration::from_secs(30),
-            last_typing_context: String::new(), send_typing_enabled: true,
+            last_typing_context: String::new(),
+            send_typing_enabled: preferences.send_typing_enabled,
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
             emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
@@ -959,6 +964,30 @@ impl LiteApp {
             });
         } else {
             self.open_channel(target.channel_id);
+        }
+    }
+
+    fn preferences_snapshot(&self) -> UiPreferences {
+        UiPreferences {
+            dark: self.dark,
+            dm_limit: self.dm_sidebar_limit,
+            notifications_enabled: self.notifications_enabled,
+            notifications_show_previews: self.notifications_show_previews,
+            close_to_tray: self.close_to_tray,
+            send_typing_enabled: self.send_typing_enabled,
+            zoom_factor: self.zoom_factor,
+        }.normalized()
+    }
+
+    fn persist_preferences(&mut self, force: bool) {
+        if !force && self.last_preferences_scan.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.last_preferences_scan = Instant::now();
+        let snapshot = self.preferences_snapshot();
+        if snapshot == self.last_preferences { return; }
+        if ui_preferences::save(&snapshot).is_ok() {
+            self.last_preferences = snapshot;
         }
     }
 
@@ -4975,6 +5004,7 @@ impl LiteApp {
 
 impl Drop for LiteApp {
     fn drop(&mut self) {
+        self.persist_preferences(true);
         self.persist_drafts(true);
         self.draft_store.flush();
     }
@@ -5083,6 +5113,7 @@ impl eframe::App for LiteApp {
             self.center(ctx);
             self.overlays(ctx);
         } else { self.login_screen(ctx); }
+        self.persist_preferences(false);
         ctx.request_repaint_after(if self.tray_hidden {
             Duration::from_secs(2)
         } else {
@@ -5105,7 +5136,6 @@ pub fn launch() -> eframe::Result<()> {
             // Optional startup mode for a shortcut or Windows Task Scheduler.
             // Never hide when the system tray cannot be initialized.
             app.start_hidden = std::env::args().any(|arg| arg == "--tray");
-            app.zoom_factor = 1.15;
             cc.egui_ctx.set_zoom_factor(app.zoom_factor);
             Ok(Box::new(app))
         }))
