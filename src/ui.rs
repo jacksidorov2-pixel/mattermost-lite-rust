@@ -1,8 +1,8 @@
 use std::{collections::{HashMap, HashSet}, time::{Duration, Instant}};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark}, worker::{Command, Event, Worker}};
+use crate::{system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::Authentication, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -79,6 +79,11 @@ pub struct LiteApp {
     last_draft_scan: Instant, last_draft_snapshot: HashMap<String, String>,
     draft_browser_open: bool, draft_delete_confirm: bool,
     shortcuts_open: bool,
+    schedule_compose_open: bool, schedule_list_open: bool,
+    schedule_channel: String, schedule_root: String, schedule_message: String,
+    schedule_date: String, schedule_time: String, schedule_error: String,
+    schedule_creating: bool, scheduled_team: String, scheduled_loading: bool,
+    scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
     sending: bool, sending_thread: bool,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
@@ -167,6 +172,13 @@ impl Default for LiteApp {
             last_draft_scan: Instant::now() - Duration::from_secs(5),
             last_draft_snapshot: HashMap::new(), draft_browser_open: false,
             draft_delete_confirm: false, shortcuts_open: false,
+            schedule_compose_open: false, schedule_list_open: false,
+            schedule_channel: String::new(), schedule_root: String::new(),
+            schedule_message: String::new(), schedule_date: String::new(),
+            schedule_time: String::new(), schedule_error: String::new(),
+            schedule_creating: false, scheduled_team: String::new(),
+            scheduled_loading: false, scheduled_posts: Vec::new(),
+            scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: true,
@@ -225,6 +237,22 @@ fn initials(text: &str) -> String {
     text.split_whitespace()
         .filter_map(|word| word.chars().next())
         .take(2).collect::<String>().to_uppercase()
+}
+
+/// Parse a user-entered local wall-clock time. Reject DST gaps and ambiguous hours
+/// instead of silently scheduling on the wrong side of a clock change.
+fn parse_schedule_local(date: &str, clock: &str, now_ms: i64) -> Result<i64, &'static str> {
+    let day = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+        .map_err(|_| "Дата должна быть в формате ГГГГ-ММ-ДД")?;
+    let time = NaiveTime::parse_from_str(clock.trim(), "%H:%M")
+        .map_err(|_| "Время должно быть в формате ЧЧ:ММ")?;
+    let local = Local.from_local_datetime(&day.and_time(time)).single()
+        .ok_or("Неоднозначное или несуществующее местное время: выбери другой час")?;
+    let at = local.timestamp_millis();
+    if at < now_ms + 60_000 || at > now_ms + 365_i64 * 86_400_000 {
+        return Err("Укажи время минимум через минуту и не более чем через год");
+    }
+    Ok(at)
 }
 
 fn time_label(timestamp: i64) -> String {
@@ -1464,6 +1492,35 @@ impl LiteApp {
         self.search_open = true; self.search_loading = true;
         self.switch_thread(String::new());
         self.command(Command::Search(terms));
+    }
+
+    fn open_schedule_composer(&mut self, thread: bool) {
+        let text = if thread { &self.thread_draft } else { &self.draft };
+        if text.trim().is_empty() || self.channel_id.is_empty() { return; }
+        let local = Local::now() + chrono::Duration::hours(1);
+        self.schedule_date = local.format("%Y-%m-%d").to_string();
+        self.schedule_time = local.format("%H:%M").to_string();
+        self.schedule_channel = self.channel_id.clone();
+        self.schedule_root = if thread { self.thread_id.clone() } else { String::new() };
+        self.schedule_message = text.clone();
+        self.schedule_error.clear();
+        self.schedule_creating = false;
+        self.schedule_compose_open = true;
+    }
+
+    fn open_scheduled_list(&mut self) {
+        let team = if self.team_id.is_empty() {
+            self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+        } else { self.team_id.clone() };
+        if team.is_empty() {
+            self.notice = "Сначала выбери команду".into();
+            return;
+        }
+        self.scheduled_team = team.clone();
+        self.scheduled_posts.clear();
+        self.scheduled_loading = true;
+        self.schedule_list_open = true;
+        self.command(Command::LoadScheduledPosts(team));
     }
 
     fn send(&mut self, thread: bool) {
@@ -3733,6 +3790,24 @@ mod tests {
         assert_eq!(super::next_zoom(1.0, 1), 1.1);
         assert_eq!(super::next_zoom(0.8, -1), 0.8);
         assert_eq!(super::next_zoom(1.6, 1), 1.6);
+    }
+
+    #[test]
+    fn schedule_parser_rejects_invalid_local_date_or_clock() {
+        let now = chrono::Local::now().timestamp_millis();
+        assert!(super::parse_schedule_local("not-a-date", "12:00", now).is_err());
+        assert!(super::parse_schedule_local("2026-13-55", "12:00", now).is_err());
+        assert!(super::parse_schedule_local("2026-12-01", "25:99", now).is_err());
+    }
+
+    #[test]
+    fn schedule_parser_accepts_local_time_in_two_days() {
+        let now = chrono::Local::now();
+        let day = now.date_naive() + chrono::Days::new(2);
+        let date = day.format("%Y-%m-%d").to_string();
+        let scheduled = super::parse_schedule_local(&date, "12:00", now.timestamp_millis())
+            .expect("local noon in two days should exist");
+        assert!(scheduled > now.timestamp_millis() + 60_000);
     }
 
     #[test]
