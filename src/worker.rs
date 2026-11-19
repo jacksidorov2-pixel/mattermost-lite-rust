@@ -72,6 +72,8 @@ pub enum Command {
     ReorderSidebarCategory { team_id: String, category_id: String, direction: i8 },
     ReorderSidebarChannel { team_id: String, category_id: String,
         channel_id: String, direction: i8 },
+    DropSidebarChannel { team_id: String, category_id: String,
+        source_id: String, target_id: String, before: bool },
     SetSidebarSorting { team_id: String, category_id: String, sorting: String },
     Search(String),
     EditPost { post_id: String, message: String },
@@ -1413,6 +1415,28 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Err(err) => {
                             let _ = events.send(Event::SidebarLayoutFailed {
                                 team_id, message: format!("Порядок каналов: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::DropSidebarChannel { team_id, category_id,
+                source_id, target_id, before }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.drop_sidebar_channel(&team_id, &category_id,
+                        &source_id, &target_id, before) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarLayoutSaved {
+                                team_id: team_id.clone(),
+                                description: "Перетаскивание канала сохранено".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarLayoutFailed {
+                                team_id, message: format!("Перетаскивание канала: {err}")
                             });
                         }
                     }

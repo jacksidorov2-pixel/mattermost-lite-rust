@@ -2,12 +2,12 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.50 status |
+| Area | Current v0.51 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Quick switcher (Ctrl+K) | New modal with case-insensitive channel and DM search, basic subsequence matches, keyboard Up/Down/Enter/Esc, unread/favorite/recency ranking; searches the loaded current team's channels and DMs locally without server requests |
-| Sidebar: channels, DMs, favorites, unread filter | v0.50: category sort mode selector (manual/alphabetical/recent activity), and per-channel move up/down/to first/to last with server preservation of unrelated fields; custom category management and cross-category channel moves remain supported |
+| Sidebar: channels, DMs, favorites, unread filter | v0.51: native drag/drop within editable categories, v0.50 sort mode selector and per-channel move up/down/to first/to last; preserving unrelated server fields; custom category management and cross-category channel moves remain supported |
 | Chat posts and compose | v0.41: bounded previews of long posts, explicit full Markdown expansion; v0.40: compact contextual actions on hover; v0.39: optional Enter-to-send (legacy Ctrl+Enter default, Shift+Enter newline), Up in empty composer edits last own loaded post in current channel/thread; v0.38 grouped messages and bounded paging |
 | Composer keyboard preferences | v0.39: per-device non-secret Enter-to-send setting in native Display settings; Ctrl+Enter always available; edit last own post on Up with channel/thread scoping and focused inline editor |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
@@ -229,3 +229,13 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Sorting/reordering are disabled while the unread-only or name filter is active to avoid moving a hidden channel. Managed categories cannot be modified.
 - API writes re-fetch the current category list and only update after server acceptance; errors do not change the local order. Added validation/tests for bounds, managed protections, unknown fields, sorting and category preservation.
 - Drag-and-drop gestures, large-account UX testing and live server compatibility remain open; see PARITY_V050.md.
+
+## v0.51 — native drag-and-drop ordering within categories
+- Channel buttons in editable categories sense click-and-drag; hovering over a different row draws a minimal insertion line (before/after based on pointer Y) and release writes the change via the authenticated API.
+- Payload includes current team and category; reordering works only within the SAME category, cannot cross into managed categories or arbitrary other teams, and stays disabled during search/unread filters.
+- Server-current category data is fetched just before one POST-free user-owned bulk PUT; unrelated server properties are preserved and affected sorting becomes manual. No request is made while dragging or after a no-op.
+- Context-menu ordering remains as an accessible fallback. Cross-category drag/drop, multiselection and Windows visual tests remain pending. See PARITY_V051.md.
+
+### v0.51 sidebar sort rendering refinement
+- The native sidebar renders alpha/recent sorting from category mode and currently loaded channel names/last_post_at; for equal recency timestamps it preserves server-stored relative order. Empty server mode follows Mattermost defaults (Channels: alpha, DMs: recent).
+- To avoid changing a list whose visual order differs from its stored manual channel_ids, drag and per-row manual ordering controls require explicit Manual sorting. No extra server polling or persistent memory.
