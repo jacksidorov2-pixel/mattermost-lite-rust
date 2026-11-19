@@ -22,6 +22,7 @@ mod inline_rich;
 mod message_presentation;
 mod composer_keys;
 mod message_actions;
+mod long_posts;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
