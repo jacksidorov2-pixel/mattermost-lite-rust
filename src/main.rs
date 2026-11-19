@@ -20,6 +20,7 @@ mod upload_stream;
 mod clipboard_image;
 mod inline_rich;
 mod message_presentation;
+mod composer_keys;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();

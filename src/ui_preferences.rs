@@ -16,6 +16,8 @@ pub struct UiPreferences {
     pub send_typing_enabled: bool,
     pub zoom_factor: f32,
     pub compact_messages: bool,
+    /// Local-only composer choice; legacy Ctrl+Enter stays default.
+    pub enter_to_send: bool,
     pub show_image_previews: bool,
     pub show_system_messages: bool,
     pub show_avatars: bool,
@@ -33,6 +35,7 @@ impl Default for UiPreferences {
             send_typing_enabled: true,
             zoom_factor: 1.15,
             compact_messages: false,
+            enter_to_send: false,
             show_image_previews: true,
             show_system_messages: true,
             show_avatars: true,
@@ -116,6 +119,7 @@ mod tests {
         assert!(prefs.notifications_show_previews);
         assert_eq!(prefs.zoom_factor, 1.15);
         assert!(!prefs.compact_messages);
+        assert!(!prefs.enter_to_send);
         assert!(prefs.show_image_previews);
         assert!(prefs.show_system_messages);
         assert!(prefs.show_avatars);
@@ -125,13 +129,14 @@ mod tests {
     #[test]
     fn persisted_display_flags_round_trip_and_older_files_have_defaults() {
         let prefs = UiPreferences {
-            compact_messages: true, show_image_previews: false,
+            compact_messages: true, enter_to_send: true, show_image_previews: false,
             show_system_messages: false, show_avatars: false,
             clock_24h: false, ..UiPreferences::default()
         };
         let text = serde_json::to_vec(&prefs).unwrap();
         assert_eq!(UiPreferences::from_bytes(&text), Some(prefs));
         assert!(UiPreferences::from_bytes(b"{}").unwrap().show_image_previews);
+        assert!(!UiPreferences::from_bytes(b"{}").unwrap().enter_to_send);
     }
 
     #[test]
