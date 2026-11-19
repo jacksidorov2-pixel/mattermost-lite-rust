@@ -4959,7 +4959,7 @@ impl LiteApp {
             if thread { self.thread_preview = !self.thread_preview; }
             else { self.compose_preview = !self.compose_preview; }
         }
-        if if thread { self.thread_preview } else { self.compose_preview } {
+        if (if thread { self.thread_preview } else { self.compose_preview }) {
             let preview = if thread { self.thread_draft.clone() } else { self.draft.clone() };
             if !preview.trim().is_empty() {
                 ui.group(|ui| {
