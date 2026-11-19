@@ -539,6 +539,38 @@ impl Api {
         Ok(())
     }
 
+    /// Discover user-visible built-in and integration slash commands.
+    /// Admin access is not required; the server decides what is permitted.
+    pub fn autocomplete_slash_commands(&self, team_id: &str)
+        -> Result<Vec<crate::slash_commands::SlashCommand>> {
+        safe_file_id(team_id)?;
+        let commands: Vec<crate::slash_commands::SlashCommand> =
+            self.get(&format!("/teams/{team_id}/commands/autocomplete"))?;
+        Ok(crate::slash_commands::bounded_commands(commands))
+    }
+
+    /// Invoke the official API instead of publishing "/..." as a plain post.
+    /// The Mattermost server enforces the use_slash_commands permission and
+    /// decides whether a command is built-in, plugin-backed or custom.
+    pub fn execute_slash_command(&self, channel_id: &str, team_id: &str,
+        command: &str, root_id: Option<&str>)
+        -> Result<crate::slash_commands::SlashResponse> {
+        safe_file_id(channel_id)?;
+        if !team_id.is_empty() { safe_file_id(team_id)?; }
+        if let Some(root) = root_id.filter(|value| !value.is_empty()) {
+            safe_file_id(root)?;
+        }
+        if !crate::slash_commands::is_command(command) {
+            bail!("Некорректный формат slash-команды");
+        }
+        self.post_json("/commands/execute", &json!({
+            "channel_id": channel_id,
+            "team_id": team_id,
+            "root_id": root_id.unwrap_or(""),
+            "command": command
+        }))
+    }
+
     pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
         let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
         let _: Post = self.post_json("/posts", &body)?;
