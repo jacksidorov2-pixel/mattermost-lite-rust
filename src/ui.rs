@@ -3,7 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{clipboard_image::{ClipboardCapture, CaptureResult}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{clipboard_image::{ClipboardCapture, CaptureResult, CapturedImage}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -103,7 +103,7 @@ pub struct LiteApp {
     pending_attachments: HashMap<String, Vec<PathBuf>>,
     clipboard_capture: ClipboardCapture,
     clipboard_pending: bool, clipboard_epoch: u64,
-    clipboard_owned: HashMap<PathBuf, tempfile::TempPath>,
+    clipboard_owned: HashMap<PathBuf, CapturedImage>,
     local_previewer: LocalPreviewer,
     local_preview_textures: HashMap<PathBuf, egui::TextureHandle>,
     local_preview_requested: HashSet<PathBuf>,
@@ -2548,7 +2548,7 @@ impl LiteApp {
         self.command(Command::LoadScheduledPosts(team));
     }
 
-    fn stage_clipboard_image(&mut self, context: String, file: tempfile::TempPath) {
+    fn stage_clipboard_image(&mut self, context: String, file: CapturedImage) {
         if !self.connected {
             return;
         }
@@ -2561,7 +2561,7 @@ impl LiteApp {
             self.notice = "Слишком много черновиков с вложениями".into();
             return;
         }
-        let path = file.to_path_buf();
+        let path = file.path.clone();
         let valid = std::fs::metadata(&path).ok()
             .is_some_and(|meta| meta.is_file() && meta.len() > 0
                 && meta.len() <= 8 * 1024 * 1024);
@@ -2597,7 +2597,7 @@ impl LiteApp {
                         self.stage_clipboard_image(context, file);
                         ctx.request_repaint();
                     }
-                    // Old-session captures are dropped here, securely removing PNGs.
+                    // Old-session captures are dropped here, removing temporary PNGs.
                 }
                 CaptureResult::Empty { generation, explicit } => {
                     if generation == self.clipboard_epoch {
