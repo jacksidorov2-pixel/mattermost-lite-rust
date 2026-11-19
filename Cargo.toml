@@ -1,6 +1,6 @@
 [package]
 name = "mattermost-lite-rust"
-version = "0.35.0"
+version = "0.36.0"
 edition = "2021"
 license = "MIT"
 description = "Experimental native low-memory Mattermost client for Windows"
@@ -20,9 +20,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 emojis = "=0.9.1"
 unicode-segmentation = "1.12"
 twemoji-assets = { version = "=1.5.1", default-features = false, features = ["png"] }
+tempfile = "3.15"
 
 [target.'cfg(windows)'.dependencies]
 windows-dpapi = "=0.2.0"
+arboard = { version = "=3.6.1", default-features = false, features = ["image-data"] }
 tray-icon = { version = "=0.21.3", default-features = false }
 windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Storage_EnhancedStorage", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
