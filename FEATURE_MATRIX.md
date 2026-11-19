@@ -2,13 +2,13 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.39 status |
+| Area | Current v0.40 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Quick switcher (Ctrl+K) | New modal with case-insensitive channel and DM search, basic subsequence matches, keyboard Up/Down/Enter/Esc, unread/favorite/recency ranking; searches the loaded current team's channels and DMs locally without server requests |
 | Sidebar: channels, DMs, favorites, unread filter | Server custom categories support create/rename/delete and channel moves via right-click menu; preserve category ordering, metadata, collapse and unrelated channel assignments |
-| Chat posts and compose | v0.39: optional Enter-to-send (legacy Ctrl+Enter default, Shift+Enter newline), Up in empty composer edits last own loaded post in current channel/thread; v0.38 grouped messages and bounded paging |
+| Chat posts and compose | v0.40: compact contextual actions on hover; v0.39: optional Enter-to-send (legacy Ctrl+Enter default, Shift+Enter newline), Up in empty composer edits last own loaded post in current channel/thread; v0.38 grouped messages and bounded paging |
 | Composer keyboard preferences | v0.39: per-device non-secret Enter-to-send setting in native Display settings; Ctrl+Enter always available; edit last own post on Up with channel/thread scoping and focused inline editor |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
@@ -16,7 +16,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Thread replies in right panel | Thread replies filtered from channel timeline, reply search result opens matching thread |
 | Followed threads and follow/unfollow | Server-backed pages of 40, incremental load up to 240, unread-only filter, open/unfollow/mark-unread; list is RAM-bounded |
 | Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
-| Edit / delete own messages | Implemented; server permissions apply |
+| Edit / delete own messages | v0.40: compact hover-only inline controls, permanent Reactions/More menus with edit/delete as accessible menu items; legacy always-visible buttons are a local preference. Server permissions apply |
 | Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
 | Native Markdown rendering | v0.37: color Unicode/custom emoji with bold/italic/strike in simple inline paragraphs; tables, links, lists and code remain rendered whole by CommonMark without fragment splitting |
 | Unread counts | v0.38: numeric badge 1–99+ in both sidebar modes; mention counts red and preferred when present; API-based refresh, Alt+Shift+Down/Up navigation |
