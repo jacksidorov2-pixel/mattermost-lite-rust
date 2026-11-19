@@ -120,6 +120,9 @@ pub struct LiteApp {
     scheduled_team: String, scheduled_loading: bool,
     scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
     sending: bool, sending_thread: bool,
+    slash_catalog_team: String,
+    slash_catalog: Vec<crate::slash_commands::SlashCommand>,
+    slash_ephemeral: Option<(String, String, String)>,
     next_transfer_id: u64, active_upload: Option<UploadView>,
     editing_id: String, editing_text: String, delete_id: String,
     editing_focus_pending: bool, enter_to_send: bool,
@@ -274,6 +277,8 @@ impl Default for LiteApp {
             scheduled_loading: false, scheduled_posts: Vec::new(),
             scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
+            slash_catalog_team: String::new(), slash_catalog: Vec::new(),
+            slash_ephemeral: None,
             next_transfer_id: 0, active_upload: None,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             editing_focus_pending: false, enter_to_send: preferences.enter_to_send,
@@ -1908,6 +1913,51 @@ impl LiteApp {
                     self.sending_thread = false;
                     self.notice = message.chars().take(450).collect();
                 }
+                Event::SlashCommands { team_id, commands } => {
+                    if self.connected && self.slash_catalog_team == team_id {
+                        self.slash_catalog = commands;
+                    }
+                }
+                Event::SlashExecuted { channel_id, root_id, command, response } => {
+                    let from_thread = !root_id.is_empty();
+                    if from_thread { self.sending_thread = false; } else { self.sending = false; }
+                    let draft_key = format!("{channel_id}:{root_id}");
+                    if from_thread {
+                        if self.channel_id == channel_id && self.thread_id == root_id
+                            && self.thread_draft.trim() == command {
+                            self.thread_draft.clear();
+                        }
+                        if self.thread_drafts.get(&draft_key)
+                            .is_some_and(|text| text.trim() == command) {
+                            self.thread_drafts.remove(&draft_key);
+                        }
+                    } else {
+                        if self.channel_id == channel_id && self.draft.trim() == command {
+                            self.draft.clear();
+                        }
+                        if self.drafts.get(&channel_id)
+                            .is_some_and(|text| text.trim() == command) {
+                            self.drafts.remove(&channel_id);
+                        }
+                    }
+                    self.persist_drafts(true);
+                    // Ephemeral server responses are not ordinary channel
+                    // posts; show them locally without persisting their text.
+                    if self.channel_id == channel_id {
+                        self.slash_ephemeral = crate::slash_commands::safe_response_text(&response)
+                            .map(|text| (channel_id, root_id, text));
+                    }
+                    self.notice = "Slash-команда выполнена".into();
+                }
+                Event::SlashFailed { channel_id, root_id, message } => {
+                    if root_id.is_empty() { self.sending = false; }
+                    else { self.sending_thread = false; }
+                    if self.channel_id == channel_id
+                        && self.thread_id == root_id {
+                        self.notice = message.chars().take(400).collect();
+                    }
+                    // Preserve draft on failure; user can edit or retry it.
+                }
                 Event::Sent { transfer_id, channel_id, root_id, message, paths } => {
                     if self.active_upload.as_ref().is_some_and(|u| u.id == transfer_id) {
                         self.active_upload = None;
@@ -1956,6 +2006,9 @@ impl LiteApp {
                     self.editing_focus_pending = false;
                     self.hovered_post_id.clear();
                     self.expanded_posts.clear();
+                    self.slash_catalog_team.clear();
+                    self.slash_catalog.clear();
+                    self.slash_ephemeral = None;
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2249,6 +2302,7 @@ impl LiteApp {
             self.hovered_post_id.clear();
             self.expanded_posts.clear();
         }
+        self.slash_ephemeral = None;
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
             else { self.thread_drafts.get(&self.thread_draft_key())
@@ -2498,6 +2552,7 @@ impl LiteApp {
         self.editing_focus_pending = false;
         self.hovered_post_id.clear();
         self.expanded_posts.clear();
+        self.slash_ephemeral = None;
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -2734,6 +2789,15 @@ impl LiteApp {
         }
     }
 
+    fn active_slash_team(&self) -> String {
+        self.channels.iter().find(|ch| ch.id == self.channel_id)
+            .map(|ch| ch.team_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| (!self.team_id.is_empty()).then(|| self.team_id.clone()))
+            .or_else(|| self.teams.first().map(|team| team.id.clone()))
+            .unwrap_or_default()
+    }
+
     fn send(&mut self, thread: bool) {
         let text = if thread { &self.thread_draft } else { &self.draft };
         let key = self.attachment_key(thread);
@@ -2741,6 +2805,23 @@ impl LiteApp {
         // One in-flight send at a time; the worker serializes HTTP requests.
         if (text.trim().is_empty() && paths.is_empty())
             || self.sending || self.sending_thread || self.channel_id.is_empty() { return; }
+        // /command is not a normal chat post. Invoke the user-level Mattermost
+        // endpoint with the original argument string, even in DM/group DMs.
+        if crate::slash_commands::is_command(text.trim()) {
+            if !paths.is_empty() {
+                self.notice = "Slash-команды не поддерживают вложения. Убери файлы или отправь их отдельным сообщением.".into();
+                return;
+            }
+            let command = text.trim().to_owned();
+            self.command(Command::ExecuteSlash {
+                channel_id: self.channel_id.clone(),
+                team_id: self.active_slash_team(),
+                root_id: if thread { self.thread_id.clone() } else { String::new() },
+                command
+            });
+            if thread { self.sending_thread = true; } else { self.sending = true; }
+            return;
+        }
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         let transfer_id = self.next_transfer_id;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -4036,6 +4117,21 @@ impl LiteApp {
                 self.local_preview_requested.insert(path.clone());
             }
         }
+        let root_id = if thread { self.thread_id.clone() } else { String::new() };
+        if let Some((channel_id, root, response)) = self.slash_ephemeral.clone() {
+            if channel_id == self.channel_id && root == root_id {
+                let mut close = false;
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Ответ команды · только для вас");
+                        if ui.small_button("×").on_hover_text("Скрыть ответ команды")
+                            .clicked() { close = true; }
+                    });
+                    self.show_post_markdown(ui, &response);
+                });
+                if close { self.slash_ephemeral = None; }
+            }
+        }
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         // Only capture the original text on the frame of a plain Enter.
@@ -4058,6 +4154,7 @@ impl LiteApp {
         let mut schedule = false;
         let mut attach = false;
         let mut open_emoji = false;
+        let mut open_slash_picker = false;
         let mut paste_image = false;
         let mut explicit_paste = false;
         let mut active = false;
@@ -4131,6 +4228,11 @@ impl LiteApp {
                     if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
                         .on_hover_text("Вставить эмодзи в сообщение").clicked() {
                         open_emoji = true;
+                    }
+                    if ui.add_enabled(!pending && draft.trim().is_empty(),
+                        egui::Button::new("Команды /"))
+                        .on_hover_text("Доступные команды и интеграции Mattermost").clicked() {
+                        open_slash_picker = true;
                     }
                     if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty(),
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
@@ -4229,6 +4331,54 @@ impl LiteApp {
             }
             if !formatted {
                 append_markdown_snippet(draft, snippet);
+            }
+        }
+        if open_slash_picker {
+            let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+            if draft.trim().is_empty() {
+                *draft = "/".into();
+                ui.memory_mut(|m| m.request_focus(editor_id));
+                self.persist_drafts(true);
+            }
+        }
+        // Autocomplete is fetched once per team on demand, not per keystroke.
+        // A missing/forbidden catalog never blocks manually typed commands.
+        let slash_query = crate::slash_commands::typed_trigger(
+            if thread { &self.thread_draft } else { &self.draft }).map(str::to_owned);
+        if let Some(query) = slash_query {
+            let team_id = self.active_slash_team();
+            if !team_id.is_empty() && self.slash_catalog_team != team_id {
+                self.slash_catalog_team = team_id.clone();
+                self.slash_catalog.clear();
+                self.command(Command::LoadSlashCommands(team_id));
+            }
+            let mut picked: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Команды:");
+                let mut visible = 0;
+                for cmd in &self.slash_catalog {
+                    if !cmd.trigger.starts_with(&query) { continue; }
+                    if visible >= 8 { break; }
+                    visible += 1;
+                    let description = if cmd.auto_complete_desc.is_empty() {
+                        &cmd.display_name
+                    } else { &cmd.auto_complete_desc };
+                    if ui.small_button(format!("/{}", cmd.trigger))
+                        .on_hover_text(format!("{description} {}", cmd.auto_complete_hint))
+                        .clicked() {
+                        picked = Some(cmd.trigger.clone());
+                    }
+                }
+                if visible == 0 {
+                    ui.small("Можно ввести slash-команду вручную.");
+                }
+            });
+            if let Some(trigger) = picked {
+                let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+                if crate::slash_commands::complete_first_token(draft, &trigger) {
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    self.persist_drafts(true);
+                }
             }
         }
         let editor_bytes = if thread { self.thread_draft.len() } else { self.draft.len() };

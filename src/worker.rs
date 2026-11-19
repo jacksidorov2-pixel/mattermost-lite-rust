@@ -49,6 +49,9 @@ pub enum Command {
     MarkThreadUnread { team_id: String, root_id: String, post_id: String },
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
+    LoadSlashCommands(String),
+    ExecuteSlash { channel_id: String, team_id: String,
+        root_id: String, command: String },
     Send { transfer_id: u64, cancelled: Arc<AtomicBool>, channel_id: String,
         message: String, root_id: Option<String>, paths: Vec<PathBuf> },
     CreateScheduledPost { channel_id: String, message: String, root_id: Option<String>, at: i64 },
@@ -150,6 +153,10 @@ pub enum Event {
     FollowedThreads { team_id: String, page: usize, total: i64, threads: Vec<FollowedThread> },
     FollowedThreadsError { team_id: String, message: String },
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
+    SlashCommands { team_id: String, commands: Vec<crate::slash_commands::SlashCommand> },
+    SlashExecuted { channel_id: String, root_id: String, command: String,
+        response: crate::slash_commands::SlashResponse },
+    SlashFailed { channel_id: String, root_id: String, message: String },
     Sent { transfer_id: u64, channel_id: String, root_id: Option<String>, message: String, paths: Vec<PathBuf> },
     UploadProgress { transfer_id: u64, bytes: u64, total: u64 },
     UploadPublishing { transfer_id: u64 },
@@ -1080,6 +1087,51 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         // Best effort: older servers can disable typing.
                         let _ = api.publish_typing(&channel_id, &root_id);
                     }
+                }
+            }
+            Ok(Command::LoadSlashCommands(team_id)) => {
+                if let Some(api) = api.as_ref() {
+                    // Failure leaves native compose usable for manually typed
+                    // commands. No retry storm on servers without the endpoint.
+                    let commands = api.autocomplete_slash_commands(&team_id)
+                        .unwrap_or_default();
+                    let _ = events.send(Event::SlashCommands { team_id, commands });
+                }
+            }
+            Ok(Command::ExecuteSlash { channel_id, team_id, root_id, command }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.execute_slash_command(&channel_id, &team_id,
+                        &command, Some(&root_id)) {
+                        Ok(response) => {
+                            let _ = events.send(Event::SlashExecuted {
+                                channel_id: channel_id.clone(), root_id: root_id.clone(),
+                                command, response
+                            });
+                            // Most server-side commands publish posts or change
+                            // status; refresh the visible conversation without
+                            // assuming that an ephemeral response is a post.
+                            if channel_id == channel {
+                                last_posts.clear();
+                                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                                if root_id == thread_root && !thread_root.is_empty() {
+                                    last_thread.clear();
+                                    let _ = emit_thread(api, &thread_root,
+                                        &events, &mut last_thread);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SlashFailed {
+                                channel_id, root_id,
+                                message: format!("Slash-команда не выполнена: {err}")
+                            });
+                        }
+                    }
+                } else {
+                    let _ = events.send(Event::SlashFailed {
+                        channel_id, root_id,
+                        message: "Сессия Mattermost недоступна".into()
+                    });
                 }
             }
             Ok(Command::Send { transfer_id, cancelled, channel_id,
