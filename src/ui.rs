@@ -2587,7 +2587,10 @@ impl LiteApp {
 
     fn search(&mut self) {
         let current_channel = if self.search_only_channel {
-            self.channel_id.as_str()
+            // Mattermost in: accepts the channel slug (name), not its
+            // opaque API channel ID. Avoid returning silently empty search.
+            self.channels.iter().find(|ch| ch.id == self.channel_id)
+                .map(|ch| ch.name.as_str()).unwrap_or("")
         } else { self.search_in_channel.trim() };
         let author = if self.search_only_me {
             self.my_handle.as_str()
