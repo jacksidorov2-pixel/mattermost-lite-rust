@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.43 status |
+| Area | Current v0.44 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -30,6 +30,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | File upload/download | Up to five attachments staged per channel/thread composer, sent as one message; v0.25 adds offline small-image previews for PNG/JPEG/WebP/GIF and sending indicator; authenticated downloads remain | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
+| Message reminders | v0.44: server-backed one-time reminder via current user/post API; quick presets and custom DST-safe local time, server-delivered DM, no background Lite timers or admin rights |
 | Channel member list, invites and user profiles | Profile displays copyable Mattermost user ID, roles/creator metadata where API permits; channel members and permission-controlled management | 
 | Channel properties and desktop notifications | Native edit dialog with server authorization; user notification mode stored by channel |
 | Search highlighting | Basic plain-text search-match highlights in bounded snippets; full Markdown-highlight fidelity is not yet implemented | 

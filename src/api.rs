@@ -571,6 +571,23 @@ impl Api {
         }))
     }
 
+    /// Request a Mattermost-managed DM reminder for an existing post.
+    /// The server enforces read_channel permission, plan and one-per-post policy.
+    /// This never schedules work locally and does not access post content.
+    pub fn set_post_reminder(&self, post_id: &str, target_time: i64)
+        -> Result<()> {
+        safe_file_id(post_id)?;
+        safe_file_id(&self.me.id)?;
+        crate::post_reminders::validate_target(
+            chrono::Utc::now().timestamp_millis(), target_time)
+            .map_err(anyhow::Error::msg)?;
+        let _: serde_json::Value = self.post_json(
+            &format!("/users/{}/posts/{post_id}/reminder", self.me.id),
+            &json!({ "target_time": target_time })
+        )?;
+        Ok(())
+    }
+
     pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
         let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
         let _: Post = self.post_json("/posts", &body)?;
