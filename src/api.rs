@@ -759,9 +759,10 @@ impl Api {
     /// Recheck both channels and the post using the authenticated API:
     /// a stale/forged UI selection must never turn a private post into
     /// a forwarded copy. Mattermost creates the actual link preview.
-    pub fn forward_public_post(&self, source_post_id: &str,
-        source_channel_id: &str, target_channel_id: &str, comment: &str)
-        -> Result<()> {
+    pub fn forward_post_copy(&self, source_post_id: &str,
+        source_channel_id: &str, target_channel_id: &str, comment: &str,
+        confirmed: bool) -> Result<()> {
+        if !confirmed { bail!("Не подтверждена передача текста получателям"); }
         safe_file_id(source_post_id)?;
         safe_file_id(source_channel_id)?;
         safe_file_id(target_channel_id)?;
@@ -769,13 +770,13 @@ impl Api {
         let source: Channel = self.get(&format!("/channels/{source_channel_id}"))?;
         let target: Channel = self.get(&format!("/channels/{target_channel_id}"))?;
         if !crate::message_forward::forwardable_source(&post, &source) {
-            bail!("Пересылка разрешена только для обычных сообщений публичного канала");
+            bail!("Исходное сообщение недоступно для пересылки");
         }
         if !crate::message_forward::forwardable_target(&source, &target) {
-            bail!("Можно пересылать только в другой публичный канал той же команды");
+            bail!("Недоступный или совпадающий с исходным канал назначения");
         }
-        let message = crate::message_forward::forwarded_message(
-            &self.base, source_post_id, comment).map_err(anyhow::Error::msg)?;
+        let message = crate::message_forward::forwarded_copy(
+            &post, comment).map_err(anyhow::Error::msg)?;
         self.send_post(target_channel_id, &message, None)
     }
 

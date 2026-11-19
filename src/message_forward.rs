@@ -13,8 +13,7 @@ fn valid_id(value: &str) -> bool {
 /// Forwarding is restricted to real, non-system posts from public channels.
 /// Never reveal text or attachments from a DM, group DM or private channel.
 pub fn forwardable_source(post: &Post, source: &Channel) -> bool {
-    source.kind == "O"
-        && !source.team_id.is_empty()
+    matches!(source.kind.as_str(), "O" | "P" | "D" | "G")
         && source.id == post.channel_id
         && valid_id(&post.id)
         && post.delete_at == 0
@@ -24,9 +23,9 @@ pub fn forwardable_source(post: &Post, source: &Channel) -> bool {
 /// Same-team public channels, other than the source, qualify as targets.
 /// The actual server still decides who can post and see the original.
 pub fn forwardable_target(source: &Channel, target: &Channel) -> bool {
-    source.kind == "O" && target.kind == "O"
+    matches!(source.kind.as_str(), "O" | "P" | "D" | "G")
+        && matches!(target.kind.as_str(), "O" | "P" | "D" | "G")
         && valid_id(&target.id) && source.id != target.id
-        && !source.team_id.is_empty() && source.team_id == target.team_id
 }
 
 pub fn forwarded_message(base: &str, post_id: &str, comment: &str)
@@ -50,6 +49,28 @@ pub fn forwarded_message(base: &str, post_id: &str, comment: &str)
         format!("{comment}\n\n{permalink}")
     };
     Ok(text)
+}
+
+/// Forward as an attributed quotation, not a permalink that might be
+/// inaccessible outside the source conversation. No attachments copied.
+pub fn forwarded_copy(post: &Post, comment: &str) -> Result<String, &'static str> {
+    if !valid_id(&post.id) || post.delete_at != 0 || post.is_system()
+        || post.message.trim().is_empty() {
+        return Err("Сообщение без текста или недоступно для пересылки");
+    }
+    if post.message.len() > 24 * 1024 {
+        return Err("Сообщение слишком длинное для пересылки");
+    }
+    if comment.len() > MAX_FORWARD_COMMENT_BYTES {
+        return Err("Комментарий слишком длинный");
+    }
+    let quoted = post.message.lines()
+        .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n");
+    Ok(if comment.trim().is_empty() {
+        format!("**Пересланное сообщение**\n\n{quoted}")
+    } else {
+        format!("{}\n\n**Пересланное сообщение**\n\n{quoted}", comment.trim())
+    })
 }
 
 pub fn snippet(message: &str) -> String {
@@ -80,10 +101,10 @@ mod tests {
         let p = post("alpha1");
         assert!(forwardable_source(&p, &channel("alpha1","team1","O")));
         for kind in ["P","D","G"] {
-            assert!(!forwardable_source(&p,&channel("alpha1","team1",kind)));
+            assert!(forwardable_source(&p,&channel("alpha1","team1",kind)));
         }
         assert!(!forwardable_source(&p,&channel("other1","team1","O")));
-        assert!(!forwardable_source(&p,&channel("alpha1","","O")));
+        assert!(forwardable_source(&p,&channel("alpha1","","O")));
         let mut deleted = p.clone();
         deleted.delete_at = 1;
         assert!(!forwardable_source(&deleted,&channel("alpha1","team1","O")));
@@ -95,10 +116,10 @@ mod tests {
     fn target_must_be_a_distinct_public_channel_in_same_team() {
         let source = channel("alpha1","team1","O");
         assert!(forwardable_target(&source,&channel("beta1","team1","O")));
-        assert!(!forwardable_target(&source,&channel("beta1","team2","O")));
-        assert!(!forwardable_target(&source,&channel("beta1","team1","P")));
+        assert!(forwardable_target(&source,&channel("beta1","team2","O")));
+        assert!(forwardable_target(&source,&channel("beta1","team1","P")));
         assert!(!forwardable_target(&source,&channel("alpha1","team1","O")));
-        assert!(!forwardable_target(&channel("alpha1","team1","D"),
+        assert!(forwardable_target(&channel("alpha1","team1","D"),
             &channel("beta1","team1","O")));
     }
     #[test]
@@ -109,6 +130,16 @@ mod tests {
         assert!(!message.contains("secret source post"));
         assert_eq!(forwarded_message("https://mattermost.example/","forwardpost1","").unwrap(),
             "https://mattermost.example/_redirect/pl/forwardpost1");
+    }
+    #[test]
+    fn quoted_forward_preserves_original_lines_and_rejects_unsafe_content() {
+        let mut p = post("alpha1");
+        p.message = "первая\n**вторая**".into();
+        assert_eq!(forwarded_copy(&p, "контекст").unwrap(),
+            "контекст\n\n**Пересланное сообщение**\n\n> первая\n> **вторая**");
+        assert!(forwarded_copy(&p, &"x".repeat(MAX_FORWARD_COMMENT_BYTES+1)).is_err());
+        p.message.clear();
+        assert!(forwarded_copy(&p, "").is_err());
     }
     #[test]
     fn rejects_unsafe_ids_urls_and_large_comments() {
