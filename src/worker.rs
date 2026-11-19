@@ -70,6 +70,7 @@ pub enum Command {
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
+    SetPostReminder { post_id: String, at: i64 },
     DeletePost(String),
     React { post_id: String, emoji: String },
     LoadStatuses(Vec<String>),
@@ -137,6 +138,8 @@ pub enum Event {
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
     Viewed(String),
     OperationDone(String),
+    ReminderSaved(String),
+    ReminderError { post_id: String, message: String },
     FileName { file_id: String, name: String },
     UserStatuses(Vec<UserStatus>),
     AvatarBytes { user_id: String, bytes: Vec<u8> },
@@ -1388,6 +1391,22 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Ok(posts) => { let _ = events.send(Event::SearchResults { posts, users: api.user_labels() }); }
                         Err(err) => { let _ = events.send(Event::Error(format!("Поиск: {err}"))); }
                     }
+                }
+            }
+            Ok(Command::SetPostReminder { post_id, at }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.set_post_reminder(&post_id, at) {
+                        Ok(()) => { let _ = events.send(Event::ReminderSaved(post_id)); }
+                        Err(err) => {
+                            let _ = events.send(Event::ReminderError {
+                                post_id, message: format!("Напоминание не установлено: {err}")
+                            });
+                        }
+                    }
+                } else {
+                    let _ = events.send(Event::ReminderError {
+                        post_id, message: "Сессия Mattermost недоступна".into()
+                    });
                 }
             }
             Ok(Command::EditPost { post_id, message }) => {

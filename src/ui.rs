@@ -122,6 +122,8 @@ pub struct LiteApp {
     schedule_creating: bool, schedule_edit_post: Option<ScheduledPost>,
     scheduled_team: String, scheduled_loading: bool,
     scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
+    reminder_post_id: String, reminder_date: String, reminder_time: String,
+    reminder_busy: bool, reminder_error: String,
     sending: bool, sending_thread: bool,
     slash_catalog_team: String,
     slash_catalog: Vec<crate::slash_commands::SlashCommand>,
@@ -282,6 +284,9 @@ impl Default for LiteApp {
             scheduled_team: String::new(),
             scheduled_loading: false, scheduled_posts: Vec::new(),
             scheduled_delete_confirm: None,
+            reminder_post_id: String::new(), reminder_date: String::new(),
+            reminder_time: String::new(), reminder_busy: false,
+            reminder_error: String::new(),
             sending: false, sending_thread: false,
             slash_catalog_team: String::new(), slash_catalog: Vec::new(),
             slash_ephemeral: None,
@@ -373,7 +378,7 @@ enum Action {
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), OpenImage(String), ReactEmoji(String, String), EmojiPicker(String),
     Quote(String, bool),
-    Saved(String, bool), Pin(String, bool), MarkUnread(String), Profile(String),
+    Saved(String, bool), Pin(String, bool), MarkUnread(String), Remind(String), Profile(String),
     Jump(String, String),
     JumpThread { channel_id: String, root_id: String, post_id: String },
 }
@@ -2001,6 +2006,20 @@ impl LiteApp {
                     self.persist_drafts(true);
                     self.notice.clear();
                 }
+                Event::ReminderSaved(post_id) => {
+                    if self.reminder_post_id == post_id {
+                        self.reminder_post_id.clear();
+                        self.reminder_busy = false;
+                        self.reminder_error.clear();
+                        self.notice = "Напоминание установлено. В нужное время Mattermost отправит личное сообщение.".into();
+                    }
+                }
+                Event::ReminderError { post_id, message } => {
+                    if self.reminder_post_id == post_id {
+                        self.reminder_busy = false;
+                        self.reminder_error = message.chars().take(350).collect();
+                    }
+                }
                 Event::OperationDone(message) => {
                     self.editing_id.clear(); self.delete_id.clear();
                     self.editing_focus_pending = false; self.notice = message;
@@ -2015,6 +2034,8 @@ impl LiteApp {
                     self.slash_catalog_team.clear();
                     self.slash_catalog.clear();
                     self.slash_ephemeral = None;
+                    self.reminder_post_id.clear(); self.reminder_busy = false;
+                    self.reminder_error.clear();
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2309,6 +2330,8 @@ impl LiteApp {
             self.expanded_posts.clear();
         }
         self.slash_ephemeral = None;
+        self.reminder_post_id.clear(); self.reminder_busy = false;
+        self.reminder_error.clear();
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
             else { self.thread_drafts.get(&self.thread_draft_key())
@@ -2559,6 +2582,8 @@ impl LiteApp {
         self.hovered_post_id.clear();
         self.expanded_posts.clear();
         self.slash_ephemeral = None;
+        self.reminder_post_id.clear(); self.reminder_busy = false;
+        self.reminder_error.clear();
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -2903,6 +2928,14 @@ impl LiteApp {
                 if !self.editing_text.trim().is_empty() {
                     self.command(Command::EditPost { post_id: id, message: self.editing_text.trim().into() });
                 }
+            }
+            Action::Remind(post_id) => {
+                let next = Local::now() + chrono::Duration::hours(1);
+                self.reminder_post_id = post_id;
+                self.reminder_date = next.format("%Y-%m-%d").to_string();
+                self.reminder_time = next.format("%H:%M").to_string();
+                self.reminder_busy = false;
+                self.reminder_error.clear();
             }
             Action::CancelEdit => {
                 self.editing_id.clear(); self.editing_text.clear();
@@ -4051,6 +4084,10 @@ impl LiteApp {
                                 }
                                 if ui.button("Пометить как непрочитанное").clicked() {
                                     action = Some(Action::MarkUnread(post.id.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Напомнить позже…").clicked() {
+                                    action = Some(Action::Remind(post.id.clone()));
                                     ui.close_menu();
                                 }
                                 if ui.button("Цитировать в ответе").clicked() {
@@ -5431,6 +5468,78 @@ impl LiteApp {
                 self.image_view_texture = None;
                 self.image_view_loading = false;
                 self.image_view_failed = false;
+            }
+        }
+        if !self.reminder_post_id.is_empty() {
+            let mut open = true;
+            egui::Window::new("Напомнить об этом сообщении")
+                .open(&mut open).default_width(435.0)
+                .resizable(false).collapsible(false)
+                .show(ctx, |ui| {
+                    ui.strong("Когда напомнить?");
+                    ui.weak("Mattermost отправит личное сообщение с исходным постом. "
+                        .to_owned() + "Не требуется держать Lite запущенным.");
+                    if self.reminder_busy {
+                        ui.horizontal(|ui| { ui.spinner(); ui.weak("Устанавливаем на сервере…"); });
+                    }
+                    ui.add_enabled_ui(!self.reminder_busy, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, minutes) in [
+                                ("30 минут", 30_i64), ("1 час", 60),
+                                ("2 часа", 120), ("Завтра", 1440)
+                            ] {
+                                if ui.small_button(label).clicked() {
+                                    match crate::post_reminders::preset_target(
+                                        Utc::now().timestamp_millis(), minutes) {
+                                        Ok(at) => {
+                                            self.reminder_busy = true;
+                                            self.reminder_error.clear();
+                                            self.command(Command::SetPostReminder {
+                                                post_id: self.reminder_post_id.clone(), at
+                                            });
+                                        }
+                                        Err(error) => {
+                                            self.reminder_error = error.into();
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui.separator();
+                        ui.small("Или выбери местную дату и время:");
+                        ui.horizontal(|ui| {
+                            ui.label("Дата");
+                            ui.add(egui::TextEdit::singleline(&mut self.reminder_date)
+                                .desired_width(130.0).hint_text("ГГГГ-ММ-ДД"));
+                            ui.label("Время");
+                            ui.add(egui::TextEdit::singleline(&mut self.reminder_time)
+                                .desired_width(80.0).hint_text("ЧЧ:ММ"));
+                        });
+                        if ui.button("Напомнить в выбранное время").clicked() {
+                            match parse_schedule_local(&self.reminder_date,
+                                &self.reminder_time, Utc::now().timestamp_millis()) {
+                                Ok(at) => {
+                                    self.reminder_busy = true;
+                                    self.reminder_error.clear();
+                                    self.command(Command::SetPostReminder {
+                                        post_id: self.reminder_post_id.clone(), at
+                                    });
+                                }
+                                Err(error) => {
+                                    self.reminder_error = error.to_owned();
+                                }
+                            }
+                        }
+                    });
+                    if !self.reminder_error.is_empty() {
+                        ui.colored_label(Color32::YELLOW, &self.reminder_error);
+                    }
+                    ui.small("Одно напоминание на сообщение. Доступность зависит от "
+                        .to_owned() + "версии, тарифного плана и прав на сервере Mattermost.");
+                });
+            if !open && !self.reminder_busy {
+                self.reminder_post_id.clear();
+                self.reminder_error.clear();
             }
         }
         if self.schedule_compose_open {
