@@ -6,7 +6,7 @@ pub const MAX_REMINDER_DAYS: i64 = 365;
 const DAY_MS: i64 = 86_400_000;
 
 pub fn validate_target(now_ms: i64, target_ms: i64) -> Result<(), &'static str> {
-    if target_ms <= now_ms + 60_000 {
+    if target_ms <= now_ms.saturating_add(60_000) {
         return Err("Напоминание должно быть позже текущего времени хотя бы на минуту");
     }
     if target_ms > now_ms.saturating_add(MAX_REMINDER_DAYS * DAY_MS) {
@@ -45,6 +45,7 @@ mod tests {
         }
         assert!(preset_target(i64::MAX - 20, 120).is_err());
         assert!(validate_target(now, now - 10).is_err());
+        assert!(validate_target(i64::MAX - 20, i64::MAX).is_err());
         assert!(validate_target(now, now + MAX_REMINDER_DAYS * DAY_MS + 1).is_err());
     }
 }
