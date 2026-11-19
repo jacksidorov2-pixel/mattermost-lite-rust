@@ -69,6 +69,15 @@ struct SidebarDragChannel {
     channel_id: String,
 }
 
+/// Return a new insertion index only when the drop would change the order.
+/// The target index is from the original list, before removal of the source.
+fn sidebar_drop_index(from: usize, target: usize, before: bool) -> Option<usize> {
+    if from == target { return None; }
+    let target_after_removal = target - usize::from(from < target);
+    let insert_at = target_after_removal + usize::from(!before);
+    (insert_at != from).then_some(insert_at)
+}
+
 pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
@@ -3882,7 +3891,13 @@ impl LiteApp {
                                                     theme_color(self.dark, ACTIVE)));
                                                 if let Some(released) =
                                                     response.dnd_release_payload::<SidebarDragChannel>() {
-                                                    if released == held {
+                                                    if released == held
+                                                        && category.channel_ids.iter()
+                                                            .position(|id| id == &held.channel_id)
+                                                            .and_then(|source_index|
+                                                                sidebar_drop_index(source_index,
+                                                                    channel_index, before))
+                                                            .is_some() {
                                                         drop_channel = Some((category.id.clone(),
                                                             held.channel_id.clone(), ch.id.clone(), before));
                                                     }
@@ -7391,6 +7406,16 @@ mod tests {
         let [start, end] = range.sorted();
         assert_eq!((start.index, end.index), (0, 6));
     }
+    #[test]
+    fn sidebar_drag_drop_skips_noop_and_handles_before_after() {
+        assert_eq!(super::sidebar_drop_index(0, 1, true), None);
+        assert_eq!(super::sidebar_drop_index(1, 0, false), None);
+        assert_eq!(super::sidebar_drop_index(0, 1, false), Some(1));
+        assert_eq!(super::sidebar_drop_index(2, 0, true), Some(0));
+        assert_eq!(super::sidebar_drop_index(0, 3, true), Some(2));
+        assert_eq!(super::sidebar_drop_index(0, 0, false), None);
+    }
+
     #[test]
     fn markdown_selection_with_empty_range_keeps_draft() {
         use eframe::egui::text::{CCursor, CCursorRange};
