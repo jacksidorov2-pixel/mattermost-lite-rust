@@ -71,6 +71,8 @@ pub enum Command {
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
     SetPostReminder { post_id: String, at: i64 },
+    ForwardPost { source_post_id: String, source_channel_id: String,
+        target_channel_id: String, comment: String },
     DeletePost(String),
     React { post_id: String, emoji: String },
     LoadStatuses(Vec<String>),
@@ -140,6 +142,8 @@ pub enum Event {
     OperationDone(String),
     ReminderSaved(String),
     ReminderError { post_id: String, message: String },
+    ForwardDone { source_post_id: String, target_channel_id: String },
+    ForwardFailed { source_post_id: String, message: String },
     FileName { file_id: String, name: String },
     UserStatuses(Vec<UserStatus>),
     AvatarBytes { user_id: String, bytes: Vec<u8> },
@@ -1406,6 +1410,32 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 } else {
                     let _ = events.send(Event::ReminderError {
                         post_id, message: "Сессия Mattermost недоступна".into()
+                    });
+                }
+            }
+            Ok(Command::ForwardPost { source_post_id, source_channel_id,
+                target_channel_id, comment }) => {
+                if let Some(api) = api.as_mut() {
+                    match api.forward_public_post(&source_post_id, &source_channel_id,
+                        &target_channel_id, &comment) {
+                        Ok(()) => {
+                            let _ = events.send(Event::ForwardDone {
+                                source_post_id, target_channel_id: target_channel_id.clone()
+                            });
+                            if channel == target_channel_id {
+                                last_posts.clear();
+                                let _ = emit_posts(api, &channel, &events, &mut last_posts);
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::ForwardFailed {
+                                source_post_id, message: format!("Пересылка: {err}")
+                            });
+                        }
+                    }
+                } else {
+                    let _ = events.send(Event::ForwardFailed {
+                        source_post_id, message: "Сессия Mattermost недоступна".into()
                     });
                 }
             }
