@@ -953,6 +953,25 @@ impl Api {
         self.get(&format!("/users/{user_id}"))
     }
 
+    /// Resolve only the participants of an explicitly opened post viewer.
+    /// This never enumerates users outside the provided bounded IDs.
+    pub fn post_people_profiles(&self, ids: &[String]) -> Result<Vec<User>> {
+        if ids.is_empty() { return Ok(Vec::new()); }
+        if ids.len() > crate::post_people::MAX_PEOPLE_LOOKUP {
+            bail!("Превышен предел списка участников сообщения");
+        }
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for id in ids {
+            safe_file_id(id)?;
+            if seen.insert(id.as_str()) { unique.push(id.as_str()); }
+        }
+        let mut result: Vec<User> = self.post_json("/users/ids", &unique)?;
+        result.retain(|user| seen.contains(user.id.as_str()));
+        result.truncate(crate::post_people::MAX_PEOPLE_LOOKUP);
+        Ok(result)
+    }
+
     /// Batch only IDs of currently listed direct-message participants, not
     /// the entire organization; keep server usage and client RAM bounded.
     pub fn user_statuses(&self, user_ids: &[String]) -> Result<Vec<UserStatus>> {

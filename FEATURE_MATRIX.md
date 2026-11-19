@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.46 status |
+| Area | Current v0.48 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -17,7 +17,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Followed threads and follow/unfollow | Server-backed pages of 40, incremental load up to 240, unread-only filter, open/unfollow/mark-unread; list is RAM-bounded |
 | Search across channels | v0.43: native author, channel, on/after/before ISO date and has:files facets, validation and filter-only queries; server REST search, snippet highlights and channel labels. Dedicated file cards and cross-team picker remain absent |
 | Edit / delete own messages | v0.40: compact hover-only inline controls, permanent Reactions/More menus with edit/delete as accessible menu items; legacy always-visible buttons are a local preference. Server permissions apply |
-| Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
+| Emoji reactions and counters | Complete Unicode/custom emoji selector; v0.48 adds reaction participants viewer through More menu with bounded profile lookups; color rendering limitations remain |
 | Native Markdown rendering | v0.41: long posts render a safe plain-text teaser until expanded, full Markdown with clickable links on reveal; v0.37: color Unicode/custom emoji with bold/italic/strike in simple inline paragraphs; tables, links, lists and code remain rendered whole by CommonMark without fragment splitting |
 | Unread counts | v0.38: numeric badge 1–99+ in both sidebar modes; mention counts red and preferred when present; API-based refresh, Alt+Shift+Down/Up navigation |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
@@ -32,7 +32,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
 | Message reminders | v0.44: server-backed one-time reminder via current user/post API; quick presets and custom DST-safe local time, server-delivered DM, no background Lite timers or admin rights |
 | Forward messages | v0.45: forward public posts to another same-team public channel using an authenticated sender-side permalink post with optional comment; original files/text are not duplicated; private/DM/GM excluded at UI and API levels |
-| Priority and acknowledgements | v0.46: render server important/urgent labels and requested_ack counts; confirm/unconfirm own ack via user API after server success; no new priority composer yet |
+| Priority and acknowledgements | v0.47: compose important/urgent root posts with optional acknowledgement; v0.48: inspect who acknowledged using bounded metadata snapshot and on-demand user IDs resolution |
 | Channel member list, invites and user profiles | Profile displays copyable Mattermost user ID, roles/creator metadata where API permits; channel members and permission-controlled management | 
 | Channel properties and desktop notifications | Native edit dialog with server authorization; user notification mode stored by channel |
 | Search highlighting | Basic plain-text search-match highlights in bounded snippets; full Markdown-highlight fidelity is not yet implemented | 
@@ -210,3 +210,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Regular messages omit priority metadata. Ordinary send, attachments, errors and account auth continue through the same REST worker.
 - Thread replies and slash/scheduled messages do not inherit priority; choices reset on channel switch or successful matching send, not after API failure.
 - Real-server license/policy compatibility and Windows UI behavior still need verification. See PARITY_V047.md.
+
+## v0.48 — participants for acknowledgements and reactions
+- Click a post's acknowledgment count to view users and their server-supplied acknowledgment times; inspect reaction authors from its More menu.
+- Native bounded viewer uses metadata already loaded in each post; the authenticated batch `/users/ids` resolves at most 64 unique visible participant IDs on demand, and never scans the organization.
+- Limit displayed metadata entries to 80, preserve total count from metadata, allow profile opening and copying user ID; stale asynchronous results are ignored by request ID.
+- Real-server permissions, paging beyond the metadata snapshot and Windows UX require validation. See PARITY_V048.md.

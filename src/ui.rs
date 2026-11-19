@@ -3,6 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use crate::post_priority::{ComposePriority, PriorityLevel};
+use crate::post_people::{self, PeopleKind, PeopleSnapshot};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use crate::{clipboard_image::{ClipboardCapture, CaptureResult, CapturedImage}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::shortcode_candidates, inline_rich::Part, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
@@ -42,6 +43,14 @@ struct UploadView {
     publishing: bool,
     cancelling: bool,
     cancel: Arc<AtomicBool>,
+}
+
+struct PostPeopleViewer {
+    request_id: u64,
+    snapshot: PeopleSnapshot,
+    names: HashMap<String, String>,
+    loading: bool,
+    error: String,
 }
 
 pub struct LiteApp {
@@ -132,6 +141,7 @@ pub struct LiteApp {
     sending: bool, sending_thread: bool,
     compose_priority: ComposePriority, priority_channel: String,
     ack_pending: HashSet<String>,
+    people_request_id: u64, post_people_viewer: Option<PostPeopleViewer>,
     slash_catalog_team: String,
     slash_catalog: Vec<crate::slash_commands::SlashCommand>,
     slash_ephemeral: Option<(String, String, String)>,
@@ -301,6 +311,7 @@ impl Default for LiteApp {
             sending: false, sending_thread: false,
             compose_priority: ComposePriority::default(), priority_channel: String::new(),
             ack_pending: HashSet::new(),
+            people_request_id: 0, post_people_viewer: None,
             slash_catalog_team: String::new(), slash_catalog: Vec::new(),
             slash_ephemeral: None,
             next_transfer_id: 0, active_upload: None,
@@ -393,6 +404,7 @@ enum Action {
     Quote(String, bool),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Remind(String),
     Ack(String, bool),
+    ShowPostPeople(PeopleSnapshot),
     Forward { post_id: String, source_channel: String, preview: String },
     Profile(String),
     Jump(String, String),
@@ -2026,6 +2038,23 @@ impl LiteApp {
                     self.persist_drafts(true);
                     self.notice.clear();
                 }
+                Event::PostPeopleLoaded { request_id, users } => {
+                    if let Some(viewer) = self.post_people_viewer.as_mut()
+                        .filter(|viewer| viewer.request_id == request_id) {
+                        viewer.loading = false;
+                        for user in users {
+                            viewer.names.insert(user.id.clone(),
+                                format!("{} (@{})", user.label(), user.username));
+                        }
+                    }
+                }
+                Event::PostPeopleFailed { request_id, message } => {
+                    if let Some(viewer) = self.post_people_viewer.as_mut()
+                        .filter(|viewer| viewer.request_id == request_id) {
+                        viewer.loading = false;
+                        viewer.error = message.chars().take(320).collect();
+                    }
+                }
                 Event::AckUpdated { post_id, acknowledged } => {
                     self.ack_pending.remove(&post_id);
                     let me = self.my_id.clone();
@@ -2099,6 +2128,7 @@ impl LiteApp {
                     self.forward_source_id.clear(); self.forward_comment.clear();
                     self.forward_busy = false; self.forward_error.clear();
                     self.ack_pending.clear();
+                    self.post_people_viewer = None;
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2655,6 +2685,7 @@ impl LiteApp {
         self.forward_comment.clear();
         self.forward_busy = false;
         self.forward_error.clear();
+        self.post_people_viewer = None;
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -3029,6 +3060,25 @@ impl LiteApp {
                     self.forward_busy = false;
                 } else {
                     self.notice = "Пересылка доступна только между публичными каналами одной команды, в которых вы состоите".into();
+                }
+            }
+            Action::ShowPostPeople(snapshot) => {
+                self.people_request_id = self.people_request_id.wrapping_add(1).max(1);
+                let ids = snapshot.visible_user_ids();
+                let names = ids.iter().filter_map(|id|
+                    self.users.get(id).map(|label| (id.clone(), label.clone())))
+                    .collect();
+                self.post_people_viewer = Some(PostPeopleViewer {
+                    request_id: self.people_request_id,
+                    snapshot,
+                    names,
+                    loading: !ids.is_empty(),
+                    error: String::new(),
+                });
+                if !ids.is_empty() {
+                    self.command(Command::LoadPostPeople {
+                        request_id: self.people_request_id, ids
+                    });
                 }
             }
             Action::Ack(post_id, acknowledged) => {
@@ -4156,7 +4206,12 @@ impl LiteApp {
                                         }).clicked() {
                                         action = Some(Action::Ack(post.id.clone(), !mine));
                                     }
-                                    ui.weak(format!("Подтвердили: {}", priority.acknowledgements.len()));
+                                    if ui.link(format!("Подтвердили: {}", priority.acknowledgements.len()))
+                                        .on_hover_text("Посмотреть, кто подтвердил ознакомление")
+                                        .clicked() {
+                                        action = Some(Action::ShowPostPeople(
+                                            post_people::from_post(post, PeopleKind::Acknowledgements)));
+                                    }
                                     if self.ack_pending.contains(&post.id) { ui.spinner(); }
                                 });
                             }
@@ -4230,6 +4285,12 @@ impl LiteApp {
                                 }
                                 if ui.button("Напомнить позже…").clicked() {
                                     action = Some(Action::Remind(post.id.clone()));
+                                    ui.close_menu();
+                                }
+                                if !post.metadata.reactions.is_empty()
+                                    && ui.button("Кто поставил реакции…").clicked() {
+                                    action = Some(Action::ShowPostPeople(
+                                        post_people::from_post(post, PeopleKind::Reactions)));
                                     ui.close_menu();
                                 }
                                 if self.channels.iter().any(|ch|
@@ -5612,7 +5673,74 @@ impl LiteApp {
         }
     }
 
+    fn post_people_dialog(&mut self, ctx: &egui::Context) {
+        let Some(viewer) = self.post_people_viewer.as_ref() else { return };
+        let mut open = true;
+        let mut show_profile: Option<String> = None;
+        egui::Window::new(viewer.snapshot.kind.title())
+            .id(egui::Id::new("post_people_dialog_v048"))
+            .open(&mut open).collapsible(false).resizable(true)
+            .default_width(440.0).max_height(520.0)
+            .show(ctx, |ui| {
+                ui.weak(format!("Участники из метаданных сообщения: {}",
+                    viewer.snapshot.total));
+                if viewer.snapshot.total > viewer.snapshot.rows.len() {
+                    ui.small(format!("Показаны первые {} записей, чтобы не перегружать приложение.",
+                        viewer.snapshot.rows.len()));
+                }
+                if viewer.snapshot.has_unresolved_rows() {
+                    ui.small("Для части участников отображаются ID вместо имён (лимит 64 профиля).");
+                }
+                if viewer.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Загружаем имена участников…");
+                    });
+                }
+                if !viewer.error.is_empty() {
+                    ui.colored_label(Color32::from_rgb(211, 99, 75), &viewer.error);
+                    ui.small("Доступные локально имена и ID остаются видимыми.");
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    if viewer.snapshot.rows.is_empty() {
+                        ui.weak("Пока никто не отреагировал или не подтвердил.");
+                    }
+                    let requested = viewer.snapshot.visible_user_ids();
+                    for row in &viewer.snapshot.rows {
+                        ui.horizontal_wrapped(|ui| {
+                            let can_resolve = requested.contains(&row.user_id);
+                            let display = viewer.names.get(&row.user_id)
+                                .cloned().unwrap_or_else(|| if can_resolve && viewer.loading {
+                                    "Загрузка имени…".into()
+                                } else { format!("Участник ({})", row.user_id) });
+                            if ui.link(display)
+                                .on_hover_text("Открыть профиль пользователя")
+                                .clicked() {
+                                show_profile = Some(row.user_id.clone());
+                            }
+                            if !row.emoji_name.is_empty() {
+                                ui.monospace(format!(":{}:", row.emoji_name));
+                            }
+                            if row.at > 0 {
+                                ui.weak(format_time(row.at, self.clock_24h));
+                            }
+                            if ui.small_button("ID").on_hover_text("Скопировать Mattermost User ID")
+                                .clicked() {
+                                ui.ctx().copy_text(row.user_id.clone());
+                            }
+                        });
+                    }
+                });
+            });
+        if !open { self.post_people_viewer = None; }
+        if let Some(id) = show_profile {
+            self.command(Command::LoadUserProfile(id));
+        }
+    }
+
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.post_people_dialog(ctx);
         self.user_settings_dialog(ctx);
         self.draft_browser(ctx);
         if !self.image_view_id.is_empty() {
