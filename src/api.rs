@@ -755,13 +755,13 @@ impl Api {
         Ok(())
     }
 
-    /// Forward public-channel posts as their original server permalink.
-    /// Recheck both channels and the post using the authenticated API:
-    /// a stale/forged UI selection must never turn a private post into
-    /// a forwarded copy. Mattermost creates the actual link preview.
-    pub fn forward_public_post(&self, source_post_id: &str,
-        source_channel_id: &str, target_channel_id: &str, comment: &str)
-        -> Result<()> {
+    /// Forward the BODY of a server-readable ordinary post to an explicitly
+    /// chosen channel. Works across joined public/private channels and DMs.
+    /// Server endpoints recheck access, membership and write permissions.
+    /// A private source always requires a separate UI confirmation.
+    pub fn forward_post_copy(&self, source_post_id: &str,
+        source_channel_id: &str, target_channel_id: &str, comment: &str,
+        private_share_confirmed: bool) -> Result<()> {
         safe_file_id(source_post_id)?;
         safe_file_id(source_channel_id)?;
         safe_file_id(target_channel_id)?;
@@ -769,13 +769,23 @@ impl Api {
         let source: Channel = self.get(&format!("/channels/{source_channel_id}"))?;
         let target: Channel = self.get(&format!("/channels/{target_channel_id}"))?;
         if !crate::message_forward::forwardable_source(&post, &source) {
-            bail!("Пересылка разрешена только для обычных сообщений публичного канала");
+            bail!("Исходное сообщение недоступно или не содержит текста для пересылки");
         }
         if !crate::message_forward::forwardable_target(&source, &target) {
-            bail!("Можно пересылать только в другой публичный канал той же команды");
+            bail!("Выберите другой доступный канал или диалог");
         }
-        let message = crate::message_forward::forwarded_message(
-            &self.base, source_post_id, comment).map_err(anyhow::Error::msg)?;
+        if crate::message_forward::needs_privacy_confirmation(&source)
+            && !private_share_confirmed {
+            bail!("Для пересылки из приватного канала или ЛС требуется явное подтверждение");
+        }
+        // Only users who are already members of the destination are allowed
+        // through this workflow; an API rejection does not expose source text.
+        let _member = self.channel_my_member(target_channel_id)?;
+        let author = self.user_profile(&post.user_id)
+            .map(|user| user.label())
+            .unwrap_or_else(|_| "участник".into());
+        let message = crate::message_forward::copied_forward_message(
+            &post, &author, comment).map_err(anyhow::Error::msg)?;
         self.send_post(target_channel_id, &message, None)
     }
 
