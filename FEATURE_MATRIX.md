@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.41 status |
+| Area | Current v0.42 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -24,6 +24,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 
 | @mention autocomplete | Native user suggestions (limited to basic usernames) |
+| Slash commands and integrations | v0.42: native execution via Mattermost user API, on-demand basic trigger autocomplete and ephemeral Markdown text. Integration dialogs, post-action controls and plugin-specific UI remain incomplete |
 | Clipboard screenshot paste | v0.36: Ctrl+V and explicit button in channel/thread composer; off-thread PNG encode, bounded size, automatic temporary-file cleanup on unstage/send/logout/normal exit |
 | Upload progress/cancellation | v0.35: streaming multipart byte-count progress in a global footer, cooperative cancellation before post creation, preservation of draft and staged file paths; disable cancellation during final publish request |
 | File upload/download | Up to five attachments staged per channel/thread composer, sent as one message; v0.25 adds offline small-image previews for PNG/JPEG/WebP/GIF and sending indicator; authenticated downloads remain | 
@@ -38,7 +39,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Encrypted local account storage, keychain, auto-login | Windows DPAPI session auto-restoration (v0.22), DPAPI-protected drafts; v0.30 non-secret local preferences are stored separately |
 | SSO/Keycloak/SAML | Explicitly out of scope by user request |
 | Calls, screen sharing, Boards, Playbooks | Not yet supported, would require dedicated native integrations |
-| Enterprise and plugin-specific features | Not supported |
+| Enterprise and plugin-specific features | v0.42: executable slash commands from installed integrations; complex plugin UIs, interactive dialogs and advanced server-specific components not yet supported |
 
 **Security**: Never deploy or enter organizational credentials into an unreviewed build. The client may differ from corporate security controls enforced by the official app. Validate the server's authentication and compliance settings before use.
 
