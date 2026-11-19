@@ -97,6 +97,9 @@ pub struct LiteApp {
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
     search_filters_open: bool, search_only_me: bool, search_only_channel: bool,
     search_has_files: bool, active_search_query: String,
+    search_from_user: String, search_in_channel: String,
+    search_after_date: String, search_before_date: String, search_on_date: String,
+    search_filter_error: String,
     unread_only: bool, sections: [bool;3],
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     thread_drafts: HashMap<String, String>,
@@ -253,6 +256,9 @@ impl Default for LiteApp {
             search_open: false, search_loading: false, search_posts: vec![],
             search_filters_open: false, search_only_me: false, search_only_channel: false,
             search_has_files: false, active_search_query: String::new(),
+            search_from_user: String::new(), search_in_channel: String::new(),
+            search_after_date: String::new(), search_before_date: String::new(),
+            search_on_date: String::new(), search_filter_error: String::new(),
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             thread_drafts: HashMap::new(), pending_attachments: HashMap::new(),
@@ -2580,13 +2586,35 @@ impl LiteApp {
     }
 
     fn search(&mut self) {
-        let channel = if self.search_only_channel {
-            self.channels.iter().find(|c| c.id == self.channel_id)
-                .map(|ch| ch.name.as_str())
-        } else { None };
-        let me = if self.search_only_me { Some(self.my_handle.as_str()) } else { None };
-        let terms = build_search_query(&self.search_text, me, channel, self.search_has_files);
-        if terms.is_empty() { return; }
+        let current_channel = if self.search_only_channel {
+            // Mattermost in: accepts the channel slug (name), not its
+            // opaque API channel ID. Avoid returning silently empty search.
+            self.channels.iter().find(|ch| ch.id == self.channel_id)
+                .map(|ch| ch.name.as_str()).unwrap_or("")
+        } else { self.search_in_channel.trim() };
+        let author = if self.search_only_me {
+            self.my_handle.as_str()
+        } else { self.search_from_user.trim() };
+        let facets = crate::advanced_search::SearchFacets {
+            author: (!author.is_empty()).then_some(author),
+            channel: (!current_channel.is_empty()).then_some(current_channel),
+            after: &self.search_after_date,
+            before: &self.search_before_date,
+            on: &self.search_on_date,
+            files: self.search_has_files,
+        };
+        let terms = match crate::advanced_search::build_search_query(
+            &self.search_text, facets) {
+            Ok(terms) => {
+                self.search_filter_error.clear();
+                terms
+            }
+            Err(message) => {
+                self.search_filter_error = message;
+                self.search_filters_open = true;
+                return;
+            }
+        };
         self.active_search_query = terms.clone();
         self.search_open = true; self.search_loading = true;
         self.switch_thread(String::new());
@@ -3258,8 +3286,42 @@ impl LiteApp {
                             self.search_only_me = false;
                             self.search_only_channel = false;
                             self.search_has_files = false;
+                            self.search_from_user.clear();
+                            self.search_in_channel.clear();
+                            self.search_after_date.clear();
+                            self.search_before_date.clear();
+                            self.search_on_date.clear();
+                            self.search_filter_error.clear();
                         }
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Автор:");
+                        ui.add_enabled(!self.search_only_me,
+                            egui::TextEdit::singleline(&mut self.search_from_user)
+                                .desired_width(135.0).hint_text("username"))
+                            .on_hover_text("Имя пользователя Mattermost для фильтра from:");
+                        ui.label("Канал:");
+                        ui.add_enabled(!self.search_only_channel,
+                            egui::TextEdit::singleline(&mut self.search_in_channel)
+                                .desired_width(155.0).hint_text("slug или ID"))
+                            .on_hover_text("Фильтр in: (системное имя или ID канала)");
+                        ui.label("На дату:");
+                        ui.add(egui::TextEdit::singleline(&mut self.search_on_date)
+                            .desired_width(105.0).hint_text("ГГГГ-ММ-ДД"));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("После:");
+                        ui.add(egui::TextEdit::singleline(&mut self.search_after_date)
+                            .desired_width(105.0).hint_text("ГГГГ-ММ-ДД"));
+                        ui.label("До:");
+                        ui.add(egui::TextEdit::singleline(&mut self.search_before_date)
+                            .desired_width(105.0).hint_text("ГГГГ-ММ-ДД"));
+                        ui.weak("На дату либо период; оператор можно также написать вручную.");
+                    });
+                    if !self.search_filter_error.is_empty() {
+                        ui.colored_label(Color32::from_rgb(223, 100, 88),
+                            &self.search_filter_error);
+                    }
                 });
         }
     }
