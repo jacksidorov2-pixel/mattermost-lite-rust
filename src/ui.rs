@@ -130,7 +130,8 @@ pub struct LiteApp {
     account_error: String, account_notice: String,
     account_desktop: String, account_email: String, account_push: String,
     account_nickname: String, account_position: String,
-    compact_messages: bool, show_image_previews: bool,
+    compact_messages: bool, compact_post_actions: bool,
+    hovered_post_id: String, show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
@@ -283,6 +284,8 @@ impl Default for LiteApp {
             account_push: "mention".into(),
             account_nickname: String::new(), account_position: String::new(),
             compact_messages: preferences.compact_messages,
+            compact_post_actions: preferences.compact_post_actions,
+            hovered_post_id: String::new(),
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
             show_avatars: preferences.show_avatars,
@@ -1097,6 +1100,7 @@ impl LiteApp {
             send_typing_enabled: self.send_typing_enabled,
             zoom_factor: self.zoom_factor,
             compact_messages: self.compact_messages,
+            compact_post_actions: self.compact_post_actions,
             enter_to_send: self.enter_to_send,
             show_image_previews: self.show_image_previews,
             show_system_messages: self.show_system_messages,
@@ -1946,6 +1950,7 @@ impl LiteApp {
                     self.editing_id.clear();
                     self.editing_text.clear();
                     self.editing_focus_pending = false;
+                    self.hovered_post_id.clear();
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2236,6 +2241,7 @@ impl LiteApp {
             self.editing_id.clear();
             self.editing_text.clear();
             self.editing_focus_pending = false;
+            self.hovered_post_id.clear();
         }
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
@@ -2484,6 +2490,7 @@ impl LiteApp {
         self.editing_id.clear();
         self.editing_text.clear();
         self.editing_focus_pending = false;
+        self.hovered_post_id.clear();
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -3603,6 +3610,7 @@ impl LiteApp {
         } else {
             format!("channel-scroll-{}", self.channel_id)
         };
+        let mut pointed_post: Option<&str> = None;
         let scroll = egui::ScrollArea::vertical()
             .id_salt(scroll_id)
             .stick_to_bottom(!self.jump_mode && !self.history_browsing)
@@ -3610,6 +3618,7 @@ impl LiteApp {
             let mut previous_date = String::new();
             let mut previous_author = String::new();
             let mut previous_timestamp = 0_i64;
+            let pointer = ui.ctx().pointer_hover_pos();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
                 if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
@@ -3641,6 +3650,12 @@ impl LiteApp {
                 }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
+                let extra_actions = crate::message_actions::show_inline_actions(
+                    self.compact_post_actions,
+                    self.hovered_post_id == post.id,
+                    self.editing_id == post.id,
+                    self.delete_id == post.id,
+                );
                 let grouped = crate::message_presentation::same_author_group(
                     &previous_author, previous_timestamp,
                     &post.user_id, post.create_at, true);
@@ -3817,7 +3832,7 @@ impl LiteApp {
                             if post.is_pinned {
                                 ui.label(RichText::new("Закреплено").color(theme_color(self.dark, MUTED)).size(11.0));
                             }
-                            if !thread && ui.small_button("Ответить").clicked() {
+                            if !thread && extra_actions && ui.small_button("Ответить").clicked() {
                                 action = Some(Action::Thread(if post.root_id.is_empty() {
                                     post.id.clone()
                                 } else { post.root_id.clone() }));
@@ -3876,8 +3891,32 @@ impl LiteApp {
                                     ui.ctx().copy_text(post.message.clone());
                                     ui.close_menu();
                                 }
+                                // Keep all actions accessible without hover,
+                                // including for keyboard navigation and touch.
+                                if is_mine {
+                                    ui.separator();
+                                    if ui.button("Изменить сообщение").clicked() {
+                                        action = Some(Action::Edit(post.id.clone(), post.message.clone()));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Удалить сообщение").clicked() {
+                                        action = Some(Action::Delete(post.id.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
+                                if !thread {
+                                    ui.separator();
+                                    if ui.button("Ответить в обсуждении").clicked() {
+                                        action = Some(Action::Thread(post.id.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
+                                if ui.button("Каталог эмодзи…").clicked() {
+                                    action = Some(Action::EmojiPicker(post.id.clone()));
+                                    ui.close_menu();
+                                }
                             });
-                            if is_mine {
+                            if is_mine && extra_actions {
                                 if ui.small_button("Изменить").clicked() {
                                     action = Some(Action::Edit(post.id.clone(), post.message.clone()));
                                 }
@@ -3908,12 +3947,28 @@ impl LiteApp {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
+                if pointer.is_some_and(|pos| row.response.rect.contains(pos)) {
+                    pointed_post = Some(post.id.as_str());
+                }
                 // Messages from the same author form a compact visual group.
                 ui.add_space(if grouped { 2.0 }
                     else if self.compact_messages { 3.0 } else { 8.0 });
                 if !grouped && !self.compact_messages { ui.separator(); }
             }
         });
+        // Hover selection is ephemeral and scoped to the currently rendered
+        // scroll panel. No post bodies, identities, or network requests are
+        // retained to implement compact actions.
+        let pointer_in_scroll = ui.ctx().pointer_hover_pos()
+            .is_some_and(|pos| scroll.inner_rect.contains(pos));
+        let next_hover = crate::message_actions::next_hovered(
+            pointer_in_scroll, pointed_post).unwrap_or_default();
+        if pointer_in_scroll || posts.iter().any(|p| p.id == self.hovered_post_id) {
+            if self.hovered_post_id != next_hover {
+                self.hovered_post_id = next_hover.to_owned();
+                ui.ctx().request_repaint();
+            }
+        }
         if !thread {
             let wheel_y = ui.input(|input| input.raw_scroll_delta.y);
             let pointer_inside = ui.ctx().pointer_hover_pos()
@@ -4912,6 +4967,12 @@ impl LiteApp {
                             ui.separator();
                             ui.checkbox(&mut self.compact_messages,
                                 "Компактное отображение сообщений");
+                            ui.checkbox(&mut self.compact_post_actions,
+                                "Скрывать дополнительные действия до наведения на сообщение");
+                            ui.weak("Реакции и меню «…» остаются доступными всегда. "
+                                .to_owned()
+                                + "Ответ, изменение и удаление есть в меню «…», "
+                                + "даже если сообщение не выделено мышью.");
                             ui.separator();
                             ui.heading("Редактор сообщений");
                             ui.checkbox(&mut self.enter_to_send,
