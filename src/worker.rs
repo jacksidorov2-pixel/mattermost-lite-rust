@@ -41,6 +41,7 @@ pub enum Command {
     DeleteBookmark { channel_id: String, bookmark_id: String },
     ReorderBookmark { channel_id: String, bookmark_id: String, order: i64 },
     SearchMentions { term: String, channel_id: String },
+    LoadPostPeople { request_id: u64, ids: Vec<String> },
     ToggleFavorite { channel_id: String, enabled: bool },
     ToggleSaved { post_id: String, enabled: bool },
     LoadSaved,
@@ -138,6 +139,8 @@ pub enum Event {
     JumpedThread { channel_id: String, root_id: String, target_id: String,
         roots: Vec<Post>, replies: Vec<Post>, users: HashMap<String, String> },
     MentionsFound { term: String, channel_id: String, users: Vec<User> },
+    PostPeopleLoaded { request_id: u64, users: Vec<User> },
+    PostPeopleFailed { request_id: u64, message: String },
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
@@ -826,6 +829,20 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                 format!("Сохранение профиля: {err}")));
                         }
                     }
+                }
+            }
+            Ok(Command::LoadPostPeople { request_id, ids }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.post_people_profiles(&ids) {
+                        Ok(users) => { let _ = events.send(Event::PostPeopleLoaded { request_id, users }); }
+                        Err(err) => { let _ = events.send(Event::PostPeopleFailed {
+                            request_id, message: format!("Список участников: {err}")
+                        }); }
+                    }
+                } else {
+                    let _ = events.send(Event::PostPeopleFailed {
+                        request_id, message: "Сессия Mattermost недоступна".into()
+                    });
                 }
             }
             Ok(Command::LoadUserProfile(id)) => {
