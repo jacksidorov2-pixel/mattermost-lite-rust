@@ -235,3 +235,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Payload includes current team and category; reordering works only within the SAME category, cannot cross into managed categories or arbitrary other teams, and stays disabled during search/unread filters.
 - Server-current category data is fetched just before one POST-free user-owned bulk PUT; unrelated server properties are preserved and affected sorting becomes manual. No request is made while dragging or after a no-op.
 - Context-menu ordering remains as an accessible fallback. Cross-category drag/drop, multiselection and Windows visual tests remain pending. See PARITY_V051.md.
+
+### v0.51 sidebar sort rendering refinement
+- The native sidebar renders alpha/recent sorting from category mode and currently loaded channel names/last_post_at; for equal recency timestamps it preserves server-stored relative order. Empty server mode follows Mattermost defaults (Channels: alpha, DMs: recent).
+- To avoid changing a list whose visual order differs from its stored manual channel_ids, drag and per-row manual ordering controls require explicit Manual sorting. No extra server polling or persistent memory.

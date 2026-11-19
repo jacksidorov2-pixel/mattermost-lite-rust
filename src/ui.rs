@@ -78,6 +78,41 @@ fn sidebar_drop_index(from: usize, target: usize, before: bool) -> Option<usize>
     (insert_at != from).then_some(insert_at)
 }
 
+
+/// Mattermost stores the sort mode on the category, while channel_ids are
+/// the persisted manual order. Alpha/recent need native client-side rendering.
+fn sidebar_sort_mode(category: &SidebarCategory) -> &str {
+    if category.sorting.is_empty() {
+        match category.kind.as_str() {
+            "channels" => "alpha",
+            "direct_messages" => "recent",
+            _ => "manual",
+        }
+    } else { &category.sorting }
+}
+
+fn sidebar_display_ids(category: &SidebarCategory, channels: &[Channel],
+    users: &HashMap<String, String>, my_id: &str) -> Vec<String> {
+    let mut ids = category.channel_ids.clone();
+    if !matches!(sidebar_sort_mode(category), "alpha" | "recent") { return ids; }
+    let by_id: HashMap<&str, &Channel> = channels.iter()
+        .map(|channel| (channel.id.as_str(), channel)).collect();
+    if sidebar_sort_mode(category) == "alpha" {
+        ids.sort_by(|a, b| {
+            let name = |id: &String| by_id.get(id.as_str())
+                .map(|ch| ch.label(users, my_id).to_lowercase())
+                .unwrap_or_else(|| id.to_lowercase());
+            name(a).cmp(&name(b)).then_with(|| a.cmp(b))
+        });
+    } else {
+        // Stable sorting preserves the stored order for equal timestamps.
+        ids.sort_by_key(|id| std::cmp::Reverse(by_id.get(id.as_str())
+            .map(|ch| ch.last_post_at).unwrap_or(0)));
+    }
+    ids
+}
+
+
 pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
@@ -3781,10 +3816,7 @@ impl LiteApp {
                                 if matches!(category.kind.as_str(),
                                     "custom" | "channels" | "favorites" | "direct_messages") {
                                     ui.menu_button("⋯", |ui| {
-                                        let current_sort = if category.sorting.is_empty() {
-                                            if category.kind == "direct_messages" { "recent" }
-                                            else { "manual" }
-                                        } else { category.sorting.as_str() };
+                                        let current_sort = sidebar_sort_mode(category);
                                         ui.menu_button("Сортировка", |ui| {
                                             for (value, caption) in [
                                                 ("manual", "Вручную"),
@@ -3828,7 +3860,9 @@ impl LiteApp {
                                 }
                             });
                             if collapsed { continue; }
-                            for (channel_index, channel_id) in category.channel_ids.iter().enumerate() {
+                            let ordered_ids = sidebar_display_ids(
+                                category, &self.channels, &self.users, &self.my_id);
+                            for (channel_index, channel_id) in ordered_ids.iter().enumerate() {
                                 let Some(ch) = self.channels.iter().find(|c| &c.id == channel_id) else { continue; };
                                 if matches!(ch.kind.as_str(), "D" | "G")
                                     && !allowed_dms.contains(&ch.id) { continue; }
@@ -3860,7 +3894,8 @@ impl LiteApp {
                                         - if badge.is_some() { 45.0 } else { 23.0 }).max(64.0);
                                     let can_reorder = matches!(category.kind.as_str(),
                                         "custom" | "channels" | "favorites")
-                                        && category.channel_ids.len() > 1
+                                        && sidebar_sort_mode(category) == "manual"
+                                        && ordered_ids.len() > 1
                                         && !self.unread_only && filter.is_empty();
                                     let btn = if can_reorder {
                                         btn.sense(egui::Sense::click_and_drag())
@@ -3905,8 +3940,15 @@ impl LiteApp {
                                             }
                                         }
                                     }
-                                    if can_reorder || matches!(ch.kind.as_str(), "O" | "P") {
+                                    if matches!(category.kind.as_str(), "custom" | "channels" | "favorites")
+                                        || matches!(ch.kind.as_str(), "O" | "P") {
                                         response.context_menu(|ui| {
+                                            if !can_reorder && sidebar_sort_mode(category) != "manual"
+                                                && matches!(category.kind.as_str(),
+                                                    "custom" | "channels" | "favorites") {
+                                                ui.weak("Чтобы менять порядок, выберите сортировку «Вручную»");
+                                                ui.separator();
+                                            }
                                             if can_reorder {
                                                 ui.strong("Порядок в категории");
                                                 if ui.add_enabled(channel_index > 0,
@@ -3914,7 +3956,7 @@ impl LiteApp {
                                                     reorder_channel = Some((category.id.clone(), ch.id.clone(), -1));
                                                     ui.close_menu();
                                                 }
-                                                if ui.add_enabled(channel_index + 1 < category.channel_ids.len(),
+                                                if ui.add_enabled(channel_index + 1 < ordered_ids.len(),
                                                     egui::Button::new("Переместить ниже")).clicked() {
                                                     reorder_channel = Some((category.id.clone(), ch.id.clone(), 1));
                                                     ui.close_menu();
@@ -3924,7 +3966,7 @@ impl LiteApp {
                                                     reorder_channel = Some((category.id.clone(), ch.id.clone(), -2));
                                                     ui.close_menu();
                                                 }
-                                                if ui.add_enabled(channel_index + 1 < category.channel_ids.len(),
+                                                if ui.add_enabled(channel_index + 1 < ordered_ids.len(),
                                                     egui::Button::new("В конец категории")).clicked() {
                                                     reorder_channel = Some((category.id.clone(), ch.id.clone(), 2));
                                                     ui.close_menu();
@@ -7406,6 +7448,33 @@ mod tests {
         let [start, end] = range.sorted();
         assert_eq!((start.index, end.index), (0, 6));
     }
+    #[test]
+    fn sidebar_alpha_recent_and_manual_render_correct_order() {
+        let channels: Vec<Channel> = serde_json::from_value(serde_json::json!([
+            {"id":"a","display_name":"Zulu","type":"O","last_post_at":50},
+            {"id":"b","display_name":"Alpha","type":"O","last_post_at":200},
+            {"id":"c","display_name":"Bravo","type":"O","last_post_at":200}
+        ])).unwrap();
+        let mut cat: crate::model::SidebarCategory = serde_json::from_value(
+            serde_json::json!({"id":"cat","type":"custom",
+                "channel_ids":["a","c","b"],"sorting":"manual"})).unwrap();
+        let users = HashMap::new();
+        assert_eq!(super::sidebar_sort_mode(&cat), "manual");
+        assert_eq!(super::sidebar_display_ids(&cat,&channels,&users,"me"),
+            ["a","c","b"]);
+        cat.sorting = "alpha".into();
+        assert_eq!(super::sidebar_display_ids(&cat,&channels,&users,"me"),
+            ["b","c","a"]);
+        cat.sorting = "recent".into();
+        assert_eq!(super::sidebar_display_ids(&cat,&channels,&users,"me"),
+            ["c","b","a"]);
+        cat.sorting.clear();
+        cat.kind = "channels".into();
+        assert_eq!(super::sidebar_sort_mode(&cat), "alpha");
+        cat.kind = "direct_messages".into();
+        assert_eq!(super::sidebar_sort_mode(&cat), "recent");
+    }
+
     #[test]
     fn sidebar_drag_drop_skips_noop_and_handles_before_after() {
         assert_eq!(super::sidebar_drop_index(0, 1, true), None);
