@@ -78,6 +78,12 @@ fn parse_line(line: &str, resolved: &HashMap<String, String>)
                     "**" => style.bold, "~~" => style.strike,
                     _ => style.italic,
                 };
+                // An opening delimiter with no closing partner is ambiguous:
+                // delegate the entire post to CommonMark instead of silently
+                // discarding a marker in a mixed text/emoji message.
+                if !currently_open && !rest[marker.len()..].contains(marker) {
+                    return None;
+                }
                 if currently_open || rest[marker.len()..].contains(marker) {
                     push_text(&mut parts, &mut plain, style);
                     match marker {
