@@ -1943,8 +1943,7 @@ impl LiteApp {
                     self.persist_drafts(true);
                     // Ephemeral server responses are not ordinary channel
                     // posts; show them locally without persisting their text.
-                    if self.channel_id == channel_id
-                        && self.thread_id == root_id {
+                    if self.channel_id == channel_id {
                         self.slash_ephemeral = crate::slash_commands::safe_response_text(&response)
                             .map(|text| (channel_id, root_id, text));
                     }
@@ -4118,6 +4117,21 @@ impl LiteApp {
                 self.local_preview_requested.insert(path.clone());
             }
         }
+        let root_id = if thread { self.thread_id.clone() } else { String::new() };
+        if let Some((channel_id, root, response)) = self.slash_ephemeral.clone() {
+            if channel_id == self.channel_id && root == root_id {
+                let mut close = false;
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Ответ команды · только для вас");
+                        if ui.small_button("×").on_hover_text("Скрыть ответ команды")
+                            .clicked() { close = true; }
+                    });
+                    self.show_post_markdown(ui, &response);
+                });
+                if close { self.slash_ephemeral = None; }
+            }
+        }
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
         let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         // Only capture the original text on the frame of a plain Enter.
@@ -4140,6 +4154,7 @@ impl LiteApp {
         let mut schedule = false;
         let mut attach = false;
         let mut open_emoji = false;
+        let mut open_slash_picker = false;
         let mut paste_image = false;
         let mut explicit_paste = false;
         let mut active = false;
@@ -4213,6 +4228,11 @@ impl LiteApp {
                     if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
                         .on_hover_text("Вставить эмодзи в сообщение").clicked() {
                         open_emoji = true;
+                    }
+                    if ui.add_enabled(!pending && draft.trim().is_empty(),
+                        egui::Button::new("Команды /"))
+                        .on_hover_text("Доступные команды и интеграции Mattermost").clicked() {
+                        open_slash_picker = true;
                     }
                     if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty(),
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
@@ -4311,6 +4331,54 @@ impl LiteApp {
             }
             if !formatted {
                 append_markdown_snippet(draft, snippet);
+            }
+        }
+        if open_slash_picker {
+            let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+            if draft.trim().is_empty() {
+                *draft = "/".into();
+                ui.memory_mut(|m| m.request_focus(editor_id));
+                self.persist_drafts(true);
+            }
+        }
+        // Autocomplete is fetched once per team on demand, not per keystroke.
+        // A missing/forbidden catalog never blocks manually typed commands.
+        let slash_query = crate::slash_commands::typed_trigger(
+            if thread { &self.thread_draft } else { &self.draft }).map(str::to_owned);
+        if let Some(query) = slash_query {
+            let team_id = self.active_slash_team();
+            if !team_id.is_empty() && self.slash_catalog_team != team_id {
+                self.slash_catalog_team = team_id.clone();
+                self.slash_catalog.clear();
+                self.command(Command::LoadSlashCommands(team_id));
+            }
+            let mut picked: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Команды:");
+                let mut visible = 0;
+                for cmd in &self.slash_catalog {
+                    if !cmd.trigger.starts_with(&query) { continue; }
+                    if visible >= 8 { break; }
+                    visible += 1;
+                    let description = if cmd.auto_complete_desc.is_empty() {
+                        &cmd.display_name
+                    } else { &cmd.auto_complete_desc };
+                    if ui.small_button(format!("/{}", cmd.trigger))
+                        .on_hover_text(format!("{description} {}", cmd.auto_complete_hint))
+                        .clicked() {
+                        picked = Some(cmd.trigger.clone());
+                    }
+                }
+                if visible == 0 {
+                    ui.small("Можно ввести slash-команду вручную.");
+                }
+            });
+            if let Some(trigger) = picked {
+                let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+                if crate::slash_commands::complete_first_token(draft, &trigger) {
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                    self.persist_drafts(true);
+                }
             }
         }
         let editor_bytes = if thread { self.thread_draft.len() } else { self.draft.len() };
