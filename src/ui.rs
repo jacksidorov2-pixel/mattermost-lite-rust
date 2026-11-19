@@ -7554,7 +7554,8 @@ mod tests {
             "[ссылка](https://)").unwrap();
         assert_eq!(text, "Привет [мир](https://)");
         let mut text = "🚀первый\nвторой".to_owned();
-        super::insert_markdown_at_selection(&mut text, 0, text.chars().count(),
+        let len = text.chars().count();
+        super::insert_markdown_at_selection(&mut text, 0, len,
             "\n> цитата").unwrap();
         assert_eq!(text, "> 🚀первый\n> второй");
         let mut text = "А Б".to_owned();

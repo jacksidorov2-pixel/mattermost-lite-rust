@@ -64,8 +64,11 @@ pub fn forwarded_copy(post: &Post, comment: &str) -> Result<String, &'static str
     if comment.len() > MAX_FORWARD_COMMENT_BYTES {
         return Err("Комментарий слишком длинный");
     }
+    // Forwarded text is a quotation, not a new notification. Break mention
+    // triggers so @channel/@here and user handles are not pinged a second time.
     let quoted = post.message.lines()
-        .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n");
+        .map(|line| format!("> {}", line.replace('@', "@\u{200B}")))
+        .collect::<Vec<_>>().join("\n");
     Ok(if comment.trim().is_empty() {
         format!("**Пересланное сообщение**\n\n{quoted}")
     } else {
@@ -137,6 +140,10 @@ mod tests {
         p.message = "первая\n**вторая**".into();
         assert_eq!(forwarded_copy(&p, "контекст").unwrap(),
             "контекст\n\n**Пересланное сообщение**\n\n> первая\n> **вторая**");
+        p.message = "Пингуем @channel и @user".into();
+        let copy = forwarded_copy(&p, "").unwrap();
+        assert!(!copy.contains("@channel"));
+        assert!(copy.contains("@\u{200B}channel"));
         assert!(forwarded_copy(&p, &"x".repeat(MAX_FORWARD_COMMENT_BYTES+1)).is_err());
         p.message.clear();
         assert!(forwarded_copy(&p, "").is_err());
