@@ -199,6 +199,7 @@ pub struct LiteApp {
     forward_source_team: String, forward_excerpt: String,
     forward_target_id: String, forward_filter: String,
     forward_comment: String, forward_busy: bool, forward_error: String,
+    forward_private_confirmed: bool,
     sending: bool, sending_thread: bool,
     broadcast_pending: Option<BroadcastConfirmation>,
     broadcast_approved: Option<BroadcastConfirmation>,
@@ -371,6 +372,7 @@ impl Default for LiteApp {
             forward_source_team: String::new(), forward_excerpt: String::new(),
             forward_target_id: String::new(), forward_filter: String::new(),
             forward_comment: String::new(), forward_busy: false, forward_error: String::new(),
+            forward_private_confirmed: false,
             sending: false, sending_thread: false,
             broadcast_pending: None, broadcast_approved: None,
             compose_priority: ComposePriority::default(), priority_channel: String::new(),
@@ -2178,6 +2180,7 @@ impl LiteApp {
                         self.forward_source_id.clear();
                         self.forward_comment.clear();
                         self.forward_error.clear();
+                        self.forward_private_confirmed = false;
                         let label = self.channels.iter().find(|c| c.id == target_channel_id)
                             .map(|ch| ch.label(&self.users, &self.my_id))
                             .unwrap_or_else(|| "выбранный публичный канал".into());
@@ -2222,6 +2225,7 @@ impl LiteApp {
                     self.reminder_error.clear();
                     self.forward_source_id.clear(); self.forward_comment.clear();
                     self.forward_busy = false; self.forward_error.clear();
+                    self.forward_private_confirmed = false;
                     self.ack_pending.clear();
                     self.post_people_viewer = None;
                     self.broadcast_pending = None;
@@ -2782,6 +2786,7 @@ impl LiteApp {
         self.forward_comment.clear();
         self.forward_busy = false;
         self.forward_error.clear();
+        self.forward_private_confirmed = false;
         self.post_people_viewer = None;
         self.broadcast_pending = None;
         self.broadcast_approved = None;
@@ -3160,25 +3165,23 @@ impl LiteApp {
                 }
             }
             Action::Forward { post_id, source_channel, preview } => {
-                let choice = self.channels.iter()
-                    .find(|ch| ch.id == source_channel && ch.kind == "O")
-                    .and_then(|source| {
-                        self.channels.iter()
-                            .find(|dest| crate::message_forward::forwardable_target(source, dest))
-                            .map(|dest| (source.team_id.clone(), dest.id.clone()))
-                    });
-                if let Some((team, target)) = choice {
+                if let Some(source) = self.channels.iter()
+                    .find(|ch| ch.id == source_channel
+                        && matches!(ch.kind.as_str(), "O" | "P" | "D" | "G")) {
                     self.forward_source_id = post_id;
                     self.forward_source_channel = source_channel;
-                    self.forward_source_team = team;
+                    self.forward_source_team = source.team_id.clone();
                     self.forward_excerpt = preview;
-                    self.forward_target_id = target;
+                    // Never select a recipient implicitly, especially when
+                    // copying text from a private channel or direct message.
+                    self.forward_target_id.clear();
                     self.forward_filter.clear();
                     self.forward_comment.clear();
                     self.forward_error.clear();
                     self.forward_busy = false;
+                    self.forward_private_confirmed = false;
                 } else {
-                    self.notice = "Пересылка доступна только между публичными каналами одной команды, в которых вы состоите".into();
+                    self.notice = "Исходное сообщение недоступно для пересылки".into();
                 }
             }
             Action::ShowPostPeople(snapshot) => {
