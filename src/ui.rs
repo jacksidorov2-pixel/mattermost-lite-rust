@@ -3610,6 +3610,7 @@ impl LiteApp {
         } else {
             format!("channel-scroll-{}", self.channel_id)
         };
+        let mut pointed_post: Option<&str> = None;
         let scroll = egui::ScrollArea::vertical()
             .id_salt(scroll_id)
             .stick_to_bottom(!self.jump_mode && !self.history_browsing)
@@ -3618,7 +3619,6 @@ impl LiteApp {
             let mut previous_author = String::new();
             let mut previous_timestamp = 0_i64;
             let pointer = ui.ctx().pointer_hover_pos();
-            let mut pointed_post = None;
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
                 if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
