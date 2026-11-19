@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.34 status |
+| Area | Current v0.35 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -23,6 +23,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 
 | @mention autocomplete | Native user suggestions (limited to basic usernames) |
+| Upload progress/cancellation | v0.35: streaming multipart byte-count progress in a global footer, cooperative cancellation before post creation, preservation of draft and staged file paths; disable cancellation during final publish request |
 | File upload/download | Up to five attachments staged per channel/thread composer, sent as one message; v0.25 adds offline small-image previews for PNG/JPEG/WebP/GIF and sending indicator; authenticated downloads remain | 
 | Image previews | Server previews rendered inline when available; bounded cache and downloads |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
@@ -102,7 +103,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - On failed upload/post, keep local draft and staged paths for manual retry. On success, clear only an unchanged matching draft/attachment snapshot; switching channels mid-send does not wipe unrelated text.
 - Staged file **paths are session-only**. They are intentionally excluded from encrypted persistent draft storage to avoid restoring stale file references or storing local paths.
 - Drag-and-drop targets the active channel draft; the attach picker in a thread targets that thread.
-- Visual pre-send image thumbnails, clipboard-image paste, upload progress and cancelling uploads remain pending.
+- Visual pre-send image thumbnails, clipboard-image paste, clipboard-image paste remains pending.
 
 ## v0.22 — Windows desktop reliability
 - Custom Windows AppUserModelID and Start Menu shortcut registered using native COM, notification delivery uses own ID rather than PowerShell. Windows Focus/Do Not Disturb and notification policy may still suppress banners.
