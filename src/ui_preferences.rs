@@ -18,6 +18,8 @@ pub struct UiPreferences {
     pub compact_messages: bool,
     /// Hide verbose per-post buttons until hover; menus remain visible.
     pub compact_post_actions: bool,
+    /// Fold unusually long message bodies until explicitly expanded.
+    pub collapse_long_messages: bool,
     /// Local-only composer choice; legacy Ctrl+Enter stays default.
     pub enter_to_send: bool,
     pub show_image_previews: bool,
@@ -38,6 +40,7 @@ impl Default for UiPreferences {
             zoom_factor: 1.15,
             compact_messages: false,
             compact_post_actions: true,
+            collapse_long_messages: true,
             enter_to_send: false,
             show_image_previews: true,
             show_system_messages: true,
@@ -123,6 +126,7 @@ mod tests {
         assert_eq!(prefs.zoom_factor, 1.15);
         assert!(!prefs.compact_messages);
         assert!(prefs.compact_post_actions);
+        assert!(prefs.collapse_long_messages);
         assert!(!prefs.enter_to_send);
         assert!(prefs.show_image_previews);
         assert!(prefs.show_system_messages);
@@ -134,6 +138,7 @@ mod tests {
     fn persisted_display_flags_round_trip_and_older_files_have_defaults() {
         let prefs = UiPreferences {
             compact_messages: true, compact_post_actions: false,
+            collapse_long_messages: false,
             enter_to_send: true, show_image_previews: false,
             show_system_messages: false, show_avatars: false,
             clock_24h: false, ..UiPreferences::default()
@@ -142,6 +147,7 @@ mod tests {
         assert_eq!(UiPreferences::from_bytes(&text), Some(prefs));
         assert!(UiPreferences::from_bytes(b"{}").unwrap().show_image_previews);
         assert!(UiPreferences::from_bytes(b"{}").unwrap().compact_post_actions);
+        assert!(UiPreferences::from_bytes(b"{}").unwrap().collapse_long_messages);
         assert!(!UiPreferences::from_bytes(b"{}").unwrap().enter_to_send);
     }
 
