@@ -27,6 +27,7 @@ mod slash_commands;
 mod advanced_search;
 mod post_reminders;
 mod message_forward;
+mod ack_state;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();

@@ -71,6 +71,7 @@ pub enum Command {
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
     SetPostReminder { post_id: String, at: i64 },
+    SetPostAck { post_id: String, acknowledged: bool },
     ForwardPost { source_post_id: String, source_channel_id: String,
         target_channel_id: String, comment: String },
     DeletePost(String),
@@ -142,6 +143,8 @@ pub enum Event {
     OperationDone(String),
     ReminderSaved(String),
     ReminderError { post_id: String, message: String },
+    AckUpdated { post_id: String, acknowledged: bool },
+    AckFailed { post_id: String, message: String },
     ForwardDone { source_post_id: String, target_channel_id: String },
     ForwardFailed { source_post_id: String, message: String },
     FileName { file_id: String, name: String },
@@ -1395,6 +1398,26 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Ok(posts) => { let _ = events.send(Event::SearchResults { posts, users: api.user_labels() }); }
                         Err(err) => { let _ = events.send(Event::Error(format!("Поиск: {err}"))); }
                     }
+                }
+            }
+            Ok(Command::SetPostAck { post_id, acknowledged }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.set_post_acknowledgement(&post_id, acknowledged) {
+                        Ok(()) => {
+                            let _ = events.send(Event::AckUpdated {
+                                post_id, acknowledged
+                            });
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::AckFailed {
+                                post_id, message: format!("Подтверждение сообщения: {err}")
+                            });
+                        }
+                    }
+                } else {
+                    let _ = events.send(Event::AckFailed {
+                        post_id, message: "Сессия Mattermost недоступна".into()
+                    });
                 }
             }
             Ok(Command::SetPostReminder { post_id, at }) => {
