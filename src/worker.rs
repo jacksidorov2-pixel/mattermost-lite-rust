@@ -49,7 +49,8 @@ pub enum Command {
     MarkThreadUnread { team_id: String, root_id: String, post_id: String },
     SetThreadFollowing { team_id: String, root_id: String, follow: bool },
     CloseThread,
-    Send { channel_id: String, message: String, root_id: Option<String>, paths: Vec<PathBuf> },
+    Send { transfer_id: u64, cancelled: Arc<AtomicBool>, channel_id: String,
+        message: String, root_id: Option<String>, paths: Vec<PathBuf> },
     CreateScheduledPost { channel_id: String, message: String, root_id: Option<String>, at: i64 },
     UpdateScheduledPost { post: ScheduledPost, message: String, at: i64 },
     LoadScheduledPosts(String),
@@ -149,7 +150,11 @@ pub enum Event {
     FollowedThreads { team_id: String, page: usize, total: i64, threads: Vec<FollowedThread> },
     FollowedThreadsError { team_id: String, message: String },
     ThreadFollowingUpdated { team_id: String, root_id: String, following: bool },
-    Sent { channel_id: String, root_id: Option<String>, message: String, paths: Vec<PathBuf> },
+    Sent { transfer_id: u64, channel_id: String, root_id: Option<String>, message: String, paths: Vec<PathBuf> },
+    UploadProgress { transfer_id: u64, bytes: u64, total: u64 },
+    UploadPublishing { transfer_id: u64 },
+    UploadCancelled { transfer_id: u64 },
+    SendFailed { transfer_id: u64, message: String },
     ScheduledCreated { channel_id: String, root_id: String, message: String },
     ScheduledUpdated(String),
     ScheduledPosts { team_id: String, posts: Vec<ScheduledPost> },
@@ -1077,12 +1082,33 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::Send { channel_id, message, root_id, paths }) => {
+            Ok(Command::Send { transfer_id, cancelled, channel_id,
+                message, root_id, paths }) => {
                 if let Some(api) = api.as_mut() {
-                    match api.send_post_with_files(&channel_id, &message, root_id.as_deref(), &paths) {
+                    let publishing = Arc::new(AtomicBool::new(false));
+                    let published_flag = Arc::clone(&publishing);
+                    let notify_publish = || {
+                        published_flag.store(true, Ordering::Release);
+                        let _ = events.send(Event::UploadPublishing { transfer_id });
+                    };
+                    let progress_events = events.clone();
+                    let progress: crate::upload_stream::ProgressSink = Arc::new(
+                        move |bytes, total| {
+                            let _ = progress_events.send(Event::UploadProgress {
+                                transfer_id, bytes, total,
+                            });
+                        });
+                    let result = if paths.is_empty() {
+                        api.send_post(&channel_id, &message, root_id.as_deref())
+                    } else {
+                        api.send_post_with_files_reported(&channel_id, &message,
+                            root_id.as_deref(), &paths, Arc::clone(&cancelled),
+                            progress, &notify_publish)
+                    };
+                    match result {
                         Ok(()) => {
                             let _ = events.send(Event::Sent {
-                                channel_id: channel_id.clone(), root_id: root_id.clone(),
+                                transfer_id, channel_id: channel_id.clone(), root_id: root_id.clone(),
                                 message, paths
                             });
                             if channel_id == channel {
@@ -1096,8 +1122,23 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                                 }
                             }
                         }
-                        Err(err) => { let _ = events.send(Event::Error(format!("Отправка: {err}"))); }
+                        Err(_err) if cancelled.load(Ordering::Acquire)
+                            && !publishing.load(Ordering::Acquire) => {
+                            let _ = events.send(Event::UploadCancelled { transfer_id });
+                        }
+                        Err(err) => {
+                            let suffix = if publishing.load(Ordering::Acquire) {
+                                " Проверь, появилось ли сообщение на сервере, прежде чем повторять."
+                            } else { "" };
+                            let _ = events.send(Event::SendFailed {
+                                transfer_id, message: format!("Отправка: {err}{suffix}"),
+                            });
+                        }
                     }
+                } else {
+                    let _ = events.send(Event::SendFailed {
+                        transfer_id, message: "Сессия Mattermost недоступна".into()
+                    });
                 }
             }
             Ok(Command::CreateScheduledPost { channel_id, message, root_id, at }) => {
