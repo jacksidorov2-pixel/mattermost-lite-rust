@@ -4,6 +4,7 @@ use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use crate::post_priority::{ComposePriority, PriorityLevel};
 use crate::post_people::{self, PeopleKind, PeopleSnapshot};
+use crate::composer_format::{self, FormatKind};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use crate::{clipboard_image::{ClipboardCapture, CaptureResult, CapturedImage}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::shortcode_candidates, inline_rich::Part, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
@@ -650,6 +651,29 @@ fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursor
         range.secondary.index += count;
     }
     true
+}
+
+/// Apply Unicode-safe Markdown formatting at the native TextEdit cursor.
+fn format_editor_selection(ctx: &egui::Context, id: egui::Id,
+    text: &mut String, kind: FormatKind) {
+    let mut state = egui::TextEdit::load_state(ctx, id);
+    let (start, end) = state.as_ref()
+        .and_then(|state| state.cursor.char_range())
+        .map(|range| (range.primary.index, range.secondary.index))
+        .unwrap_or_else(|| {
+            let pos = text.chars().count();
+            (pos, pos)
+        });
+    let (first, second) = composer_format::apply(text, start, end, kind);
+    if let Some(ref mut state) = state {
+        let range = egui::text::CCursorRange {
+            primary: egui::text::CCursor::new(second),
+            secondary: egui::text::CCursor::new(first),
+        };
+        state.cursor.set_char_range(Some(range));
+        state.store(ctx, id);
+    }
+    ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
 /// Compose-only picker targets cannot collide with Mattermost post IDs
@@ -4272,6 +4296,23 @@ impl LiteApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
                                 action = Some(Action::Save(post.id.clone()));
                             }
+                            let mut edit_format = None;
+                            ui.horizontal(|ui| {
+                                for (label, kind) in [
+                                    ("B", FormatKind::Bold), ("I", FormatKind::Italic),
+                                    ("S", FormatKind::Strike), ("{}", FormatKind::Code),
+                                    ("≡", FormatKind::List), ("❞", FormatKind::Quote),
+                                    ("↗", FormatKind::Link),
+                                ] {
+                                    if ui.small_button(label).clicked() {
+                                        edit_format = Some(kind);
+                                    }
+                                }
+                            });
+                            if let Some(kind) = edit_format {
+                                let id = egui::Id::new(format!("post_edit:{}", post.id));
+                                format_editor_selection(ui.ctx(), id, &mut self.editing_text, kind);
+                            }
                             ui.horizontal(|ui| {
                                 if ui.small_button("Сохранить").clicked() { action = Some(Action::Save(post.id.clone())); }
                                 if ui.small_button("Отмена").clicked() { action = Some(Action::CancelEdit); }
@@ -4695,7 +4736,7 @@ impl LiteApp {
         let mut explicit_paste = false;
         let mut active = false;
         let mut edited = false;
-        let mut insert: Option<&'static str> = None;
+        let mut insert: Option<FormatKind> = None;
         egui::Frame::default().fill(
             if self.dark { Color32::from_rgb(34, 57, 69) }
             else { Color32::from_rgb(249, 252, 254) })
@@ -4731,28 +4772,28 @@ impl LiteApp {
                         matches!(event, egui::Event::Key {
                             key: egui::Key::V, pressed: true, modifiers, ..
                         } if modifiers.ctrl && !modifiers.alt && !modifiers.shift)));
-                    for (key, snippet) in [
-                        (egui::Key::B, "**жирный текст**"),
-                        (egui::Key::I, "*курсив*"),
+                    for (key, kind) in [
+                        (egui::Key::B, FormatKind::Bold),
+                        (egui::Key::I, FormatKind::Italic),
                     ] {
                         let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
                         if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
-                            insert = Some(snippet);
+                            insert = Some(kind);
                         }
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
-                    for (label, tooltip, snippet) in [
-                        ("B", "Вставить жирный Markdown", "**жирный текст**"),
-                        ("I", "Вставить курсив", "*курсив*"),
-                        ("S", "Вставить зачёркнутый текст", "~~текст~~"),
-                        ("{}", "Вставить код", "`код`"),
-                        ("List", "Вставить список", "\n- пункт списка"),
-                        ("Quote", "Вставить цитату", "\n> цитата"),
-                        ("Link", "Вставить ссылку", "[ссылка](https://)"),
+                    for (label, tooltip, kind) in [
+                        ("B", "Жирный / убрать", FormatKind::Bold),
+                        ("I", "Курсив / убрать", FormatKind::Italic),
+                        ("S", "Зачёркивание / убрать", FormatKind::Strike),
+                        ("{}", "Код", FormatKind::Code),
+                        ("≡", "Список", FormatKind::List),
+                        ("❞", "Цитата", FormatKind::Quote),
+                        ("↗", "Ссылка", FormatKind::Link),
                     ] {
                         if ui.small_button(label).on_hover_text(tooltip).clicked() {
-                            insert = Some(snippet);
+                            insert = Some(kind);
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
@@ -4890,23 +4931,10 @@ impl LiteApp {
                 if files.is_empty() { self.pending_attachments.remove(&context); }
             }
         }
-        if let Some(snippet) = insert {
+        if let Some(kind) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-            let mut formatted = false;
-            if let Some(delimiter) = markdown_delimiter(snippet) {
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
-                    if let Some(mut selection) = state.cursor.char_range() {
-                        formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
-                        if formatted {
-                            state.cursor.set_char_range(Some(selection));
-                            state.store(ui.ctx(), editor_id);
-                        }
-                    }
-                }
-            }
-            if !formatted {
-                append_markdown_snippet(draft, snippet);
-            }
+            format_editor_selection(ui.ctx(), editor_id, draft, kind);
+            self.persist_drafts(true);
         }
         if open_slash_picker {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
