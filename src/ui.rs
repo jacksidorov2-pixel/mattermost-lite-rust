@@ -3,7 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{clipboard_image::{ClipboardCapture, CaptureResult, CapturedImage}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{clipboard_image::{ClipboardCapture, CaptureResult, CapturedImage}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::shortcode_candidates, inline_rich::Part, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -3509,48 +3509,9 @@ impl LiteApp {
             });
     }
 
-    /// Render simple plain post text with the same high-quality color image
-    /// set used by reactions and picker. Complex Markdown stays on the
-    /// CommonMark path so links, tables, code and formatting remain intact.
-    fn show_plain_colored_message(&mut self, ui: &mut egui::Ui, message: &str) -> bool {
-        use unicode_segmentation::UnicodeSegmentation;
-        if message.contains("http://") || message.contains("https://")
-            || message.chars().any(|c|
-                matches!(c, '`' | '<' | '>' | '[' | ']' | '*' | '_' | '~' | '#'
-                    | '|' | '\\')) {
-            return false;
-        }
-        if !message.graphemes(true).any(color_emoji::available) { return false; }
-        // Never silently truncate a long message to the first 150 lines.
-        if message.lines().count() > 150 { return false; }
-        for line in message.lines() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let mut plain = String::new();
-                for glyph in line.graphemes(true) {
-                    if color_emoji::available(glyph) {
-                        if !plain.is_empty() {
-                            ui.label(std::mem::take(&mut plain));
-                        }
-                        if let Some(id) = self.color_emojis.texture(ui.ctx(), glyph) {
-                            ui.image((id, egui::vec2(19.0, 19.0)))
-                                .on_hover_text(glyph);
-                        } else {
-                            ui.label(glyph);
-                        }
-                    } else {
-                        plain.push_str(glyph);
-                    }
-                }
-                if !plain.is_empty() { ui.label(plain); }
-            });
-        }
-        true
-    }
-
-    /// Render standard Markdown normally. For lines with resolved custom emoji,
-    /// compose the surrounding Markdown fragments and small native image widgets.
-    /// Fenced code is left untouched rather than treated as emoji markup.
+    /// Preserve CommonMark as the source of truth for complex syntax.
+    /// Only safe, simple inline text with emoji gets a native color atlas;
+    /// keeping bold/italic/code in the same line avoids split Markdown blocks.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
         let message = render_standard_emoji_shortcodes_with_fallback(source,
             |symbol| color_emoji::available(symbol)
@@ -3559,53 +3520,46 @@ impl LiteApp {
             |symbol| color_emoji::available(symbol)
                 || font_support::emoji_supported(ui.ctx(), symbol));
         let message = crate::linkify::autolink_plain_urls(&message);
-        if !message.contains(" :") && !message.contains(':')
-            && self.show_plain_colored_message(ui, &message) {
-            return;
-        }
-        if message.contains("`") || message.contains("~~~") {
-            // Avoid interpreting code spans or fenced code as custom emojis.
-            // Single-line inline-code outside a shortcode does not affect normal rendering.
-            let resolved = message.lines().any(|line| {
-                inline_segments(line, &self.inline_emoji).iter()
-                    .any(|s| matches!(s, Segment::Emoji { .. }))
-            });
-            if !resolved || message.contains("```") || message.contains("~~~") {
+        let Some(lines) = crate::inline_rich::parse_message(&message, &self.inline_emoji)
+            else {
                 CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
                 return;
-            }
-        }
-        if !message.lines().any(|line| {
-            inline_segments(line, &self.inline_emoji).iter()
-                .any(|s| matches!(s, Segment::Emoji { .. }))
-        }) {
-            CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
-            return;
-        }
-        for line in message.lines() {
-            let segments = inline_segments(line, &self.inline_emoji);
-            if segments.iter().any(|s| matches!(s, Segment::Emoji { .. })) {
-                ui.horizontal_wrapped(|ui| {
-                    for segment in segments {
-                        match segment {
-                            Segment::Text(text) if !text.is_empty() => {
-                                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &text);
+            };
+        for parts in lines {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for part in parts {
+                    match part {
+                        Part::Text { content, style } => {
+                            let mut text = RichText::new(content);
+                            if style.bold { text = text.strong(); }
+                            if style.italic { text = text.italics(); }
+                            if style.strike { text = text.strikethrough(); }
+                            if style.code {
+                                text = text.monospace()
+                                    .background_color(theme_color(self.dark, SURFACE));
                             }
-                            Segment::Emoji { name, id } => {
-                                if let Some(texture) = self.emoji_texture(&id, ui.ctx()) {
-                                    ui.image((texture.id(), egui::vec2(20.0, 20.0)))
-                                        .on_hover_text(format!(":{name}:"));
-                                } else {
-                                    ui.label(format!(":{name}:"));
-                                }
+                            ui.label(text);
+                        }
+                        Part::Unicode(symbol) => {
+                            if let Some(id) = self.color_emojis.texture(ui.ctx(), &symbol) {
+                                ui.image((id, egui::vec2(20.0, 20.0)))
+                                    .on_hover_text(symbol);
+                            } else {
+                                ui.label(symbol);
                             }
-                            _ => {}
+                        }
+                        Part::Custom { name, id } => {
+                            if let Some(texture) = self.emoji_texture(&id, ui.ctx()) {
+                                ui.image((texture.id(), egui::vec2(20.0, 20.0)))
+                                    .on_hover_text(format!(":{name}:"));
+                            } else {
+                                ui.label(format!(":{name}:"));
+                            }
                         }
                     }
-                });
-            } else {
-                CommonMarkViewer::new().show(ui, &mut self.markdown_cache, line);
-            }
+                }
+            });
         }
     }
 
