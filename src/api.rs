@@ -588,6 +588,30 @@ impl Api {
         Ok(())
     }
 
+    /// Forward public-channel posts as their original server permalink.
+    /// Recheck both channels and the post using the authenticated API:
+    /// a stale/forged UI selection must never turn a private post into
+    /// a forwarded copy. Mattermost creates the actual link preview.
+    pub fn forward_public_post(&self, source_post_id: &str,
+        source_channel_id: &str, target_channel_id: &str, comment: &str)
+        -> Result<()> {
+        safe_file_id(source_post_id)?;
+        safe_file_id(source_channel_id)?;
+        safe_file_id(target_channel_id)?;
+        let post: Post = self.get(&format!("/posts/{source_post_id}"))?;
+        let source: Channel = self.get(&format!("/channels/{source_channel_id}"))?;
+        let target: Channel = self.get(&format!("/channels/{target_channel_id}"))?;
+        if !crate::message_forward::forwardable_source(&post, &source) {
+            bail!("Пересылка разрешена только для обычных сообщений публичного канала");
+        }
+        if !crate::message_forward::forwardable_target(&source, &target) {
+            bail!("Можно пересылать только в другой публичный канал той же команды");
+        }
+        let message = crate::message_forward::forwarded_message(
+            &self.base, source_post_id, comment).map_err(anyhow::Error::msg)?;
+        self.send_post(target_channel_id, &message, None)
+    }
+
     pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
         let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
         let _: Post = self.post_json("/posts", &body)?;
