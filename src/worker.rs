@@ -70,6 +70,9 @@ pub enum Command {
     DeleteSidebarCategory { team_id: String, category_id: String },
     MoveSidebarChannel { team_id: String, channel_id: String, category_id: String },
     ReorderSidebarCategory { team_id: String, category_id: String, direction: i8 },
+    ReorderSidebarChannel { team_id: String, category_id: String,
+        channel_id: String, direction: i8 },
+    SetSidebarSorting { team_id: String, category_id: String, sorting: String },
     Search(String),
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
@@ -102,6 +105,8 @@ pub enum Event {
     SidebarCategoryActionFailed { team_id: String, message: String },
     SidebarChannelMoved { team_id: String },
     SidebarChannelMoveFailed { team_id: String, message: String },
+    SidebarLayoutSaved { team_id: String, description: String },
+    SidebarLayoutFailed { team_id: String, message: String },
     Favorites(Vec<String>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
@@ -1389,6 +1394,44 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Err(err) => {
                             let _ = events.send(Event::SidebarChannelMoveFailed {
                                 team_id, message: format!("Перемещение канала: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::ReorderSidebarChannel { team_id, category_id, channel_id, direction }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.reorder_sidebar_channel(&team_id, &category_id, &channel_id, direction) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarLayoutSaved {
+                                team_id: team_id.clone(), description: "Порядок каналов сохранён".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarLayoutFailed {
+                                team_id, message: format!("Порядок каналов: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::SetSidebarSorting { team_id, category_id, sorting }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.set_sidebar_sorting(&team_id, &category_id, &sorting) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarLayoutSaved {
+                                team_id: team_id.clone(), description: "Сортировка категории сохранена".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(err) => {
+                            let _ = events.send(Event::SidebarLayoutFailed {
+                                team_id, message: format!("Сортировка категории: {err}")
                             });
                         }
                     }

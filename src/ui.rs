@@ -1693,6 +1693,12 @@ impl LiteApp {
                         self.notice = message;
                     }
                 }
+                Event::SidebarLayoutSaved { team_id, description } => {
+                    if team_id == self.team_id { self.notice = description; }
+                }
+                Event::SidebarLayoutFailed { team_id, message } => {
+                    if team_id == self.team_id { self.notice = message; }
+                }
                 Event::SidebarChannelMoved { team_id } => {
                     if team_id == self.team_id {
                         self.notice = "Канал перемещён в категорию".into();
@@ -3733,6 +3739,8 @@ impl LiteApp {
                 let mut rename_category: Option<(String, String)> = None;
                 let mut delete_category: Option<(String, String)> = None;
                 let mut reorder_category: Option<(String, i8)> = None;
+                let mut reorder_channel: Option<(String, String, i8)> = None;
+                let mut category_sorting: Option<(String, String)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
                         for (category_index, category) in self.sidebar_categories.iter().enumerate() {
@@ -3753,8 +3761,30 @@ impl LiteApp {
                                         .strong().size(11.0)).clicked() {
                                     toggle_category = Some((category.id.clone(), !collapsed));
                                 }
-                                if category.kind == "custom" {
+                                if matches!(category.kind.as_str(),
+                                    "custom" | "channels" | "favorites" | "direct_messages") {
                                     ui.menu_button("⋯", |ui| {
+                                        let current_sort = if category.sorting.is_empty() {
+                                            if category.kind == "direct_messages" { "recent" }
+                                            else { "manual" }
+                                        } else { category.sorting.as_str() };
+                                        ui.menu_button("Сортировка", |ui| {
+                                            for (value, caption) in [
+                                                ("manual", "Вручную"),
+                                                ("alpha", "По алфавиту"),
+                                                ("recent", "По активности")
+                                            ] {
+                                                if value == "manual" && category.kind == "direct_messages" {
+                                                    continue;
+                                                }
+                                                if ui.selectable_label(current_sort == value, caption).clicked() {
+                                                    category_sorting = Some((category.id.clone(), value.into()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        if category.kind == "custom" {
+                                        ui.separator();
                                         if ui.add_enabled(category_index > 0,
                                             egui::Button::new("Переместить выше")).clicked() {
                                             reorder_category = Some((category.id.clone(), -1));
@@ -3776,11 +3806,12 @@ impl LiteApp {
                                                 category.display_name.clone()));
                                             ui.close_menu();
                                         }
+                                        }
                                     });
                                 }
                             });
                             if collapsed { continue; }
-                            for channel_id in &category.channel_ids {
+                            for (channel_index, channel_id) in category.channel_ids.iter().enumerate() {
                                 let Some(ch) = self.channels.iter().find(|c| &c.id == channel_id) else { continue; };
                                 if matches!(ch.kind.as_str(), "D" | "G")
                                     && !allowed_dms.contains(&ch.id) { continue; }
@@ -3814,14 +3845,44 @@ impl LiteApp {
                                     if response.clicked() {
                                         open_channel = Some(ch.id.clone());
                                     }
-                                    if matches!(ch.kind.as_str(), "O" | "P") {
+                                    let can_reorder = matches!(category.kind.as_str(),
+                                        "custom" | "channels" | "favorites")
+                                        && category.channel_ids.len() > 1
+                                        && !self.unread_only && filter.is_empty();
+                                    if can_reorder || matches!(ch.kind.as_str(), "O" | "P") {
                                         response.context_menu(|ui| {
-                                            ui.strong("Переместить в категорию");
-                                            for (target_id, target_name) in &move_targets {
-                                                if target_id == &category.id { continue; }
-                                                if ui.button(target_name).clicked() {
-                                                    move_action = Some((ch.id.clone(), target_id.clone()));
+                                            if can_reorder {
+                                                ui.strong("Порядок в категории");
+                                                if ui.add_enabled(channel_index > 0,
+                                                    egui::Button::new("Переместить выше")).clicked() {
+                                                    reorder_channel = Some((category.id.clone(), ch.id.clone(), -1));
                                                     ui.close_menu();
+                                                }
+                                                if ui.add_enabled(channel_index + 1 < category.channel_ids.len(),
+                                                    egui::Button::new("Переместить ниже")).clicked() {
+                                                    reorder_channel = Some((category.id.clone(), ch.id.clone(), 1));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.add_enabled(channel_index > 0,
+                                                    egui::Button::new("В начало категории")).clicked() {
+                                                    reorder_channel = Some((category.id.clone(), ch.id.clone(), -2));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.add_enabled(channel_index + 1 < category.channel_ids.len(),
+                                                    egui::Button::new("В конец категории")).clicked() {
+                                                    reorder_channel = Some((category.id.clone(), ch.id.clone(), 2));
+                                                    ui.close_menu();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if matches!(ch.kind.as_str(), "O" | "P") {
+                                                ui.strong("Переместить в категорию");
+                                                for (target_id, target_name) in &move_targets {
+                                                    if target_id == &category.id { continue; }
+                                                    if ui.button(target_name).clicked() {
+                                                        move_action = Some((ch.id.clone(), target_id.clone()));
+                                                        ui.close_menu();
+                                                    }
                                                 }
                                             }
                                         });
@@ -3886,6 +3947,16 @@ impl LiteApp {
                 if let Some((id, direction)) = reorder_category {
                     self.command(Command::ReorderSidebarCategory {
                         team_id: self.team_id.clone(), category_id: id, direction
+                    });
+                }
+                if let Some((category_id, channel_id, direction)) = reorder_channel {
+                    self.command(Command::ReorderSidebarChannel {
+                        team_id: self.team_id.clone(), category_id, channel_id, direction
+                    });
+                }
+                if let Some((category_id, sorting)) = category_sorting {
+                    self.command(Command::SetSidebarSorting {
+                        team_id: self.team_id.clone(), category_id, sorting
                     });
                 }
                 if let Some((id, title)) = rename_category {

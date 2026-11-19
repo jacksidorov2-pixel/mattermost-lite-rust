@@ -102,6 +102,8 @@ pub struct SidebarCategory {
     #[serde(default)]
     pub channel_ids: Vec<String>,
     #[serde(default)]
+    pub sorting: String,
+    #[serde(default)]
     pub collapsed: bool,
 }
 
@@ -463,11 +465,11 @@ mod tests {
     fn categories_keep_server_order() {
         let one = SidebarCategory {
             id: "a".into(), display_name: "A".into(),
-            kind: "custom".into(), channel_ids: vec![], collapsed: false
+            kind: "custom".into(), channel_ids: vec![], sorting: String::new(), collapsed: false
         };
         let two = SidebarCategory {
             id: "b".into(), display_name: "B".into(),
-            kind: "custom".into(), channel_ids: vec![], collapsed: true
+            kind: "custom".into(), channel_ids: vec![], sorting: String::new(), collapsed: true
         };
         let result = OrderedSidebarCategories {
             categories: vec![one, two], order: vec!["b".into(), "a".into()]
