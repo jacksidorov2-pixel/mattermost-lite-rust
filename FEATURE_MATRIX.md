@@ -2,13 +2,13 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.37 status |
+| Area | Current v0.38 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Quick switcher (Ctrl+K) | New modal with case-insensitive channel and DM search, basic subsequence matches, keyboard Up/Down/Enter/Esc, unread/favorite/recency ranking; searches the loaded current team's channels and DMs locally without server requests |
 | Sidebar: channels, DMs, favorites, unread filter | Server custom categories support create/rename/delete and channel moves via right-click menu; preserve category ordering, metadata, collapse and unrelated channel assignments |
-| Chat posts and compose | Implemented; Markdown insertion toolbar, Ctrl+Enter send, quote/copy messages, session-local per-channel drafts, bounded history paging |
+| Chat posts and compose | v0.38: grouped consecutive author messages within 5min, no repeated header/avatar; separate actions/reactions, Markdown toolbar, Ctrl+Enter, per-channel drafts, bounded paging |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
 | Channel bookmarks | Server-backed list, link create/edit/delete, ordering, file download and board link in external browser; Mattermost 9.5+; no native Boards integration |
 | Scheduled messages | Schedule posts/replies, list up to 80 per team, edit simple one-time text post and time via official PUT endpoint, cancel with confirmation. Server 10.3+ and availability dependent on server settings/license. |
@@ -18,7 +18,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Edit / delete own messages | Implemented; server permissions apply |
 | Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
 | Native Markdown rendering | v0.37: color Unicode/custom emoji with bold/italic/strike in simple inline paragraphs; tables, links, lists and code remain rendered whole by CommonMark without fragment splitting |
-| Unread counts | API-based where supported; periodically refreshed; native next/previous unread channel navigation (Alt+Shift+Down/Up) |
+| Unread counts | v0.38: numeric badge 1–99+ in both sidebar modes; mention counts red and preferred when present; API-based refresh, Alt+Shift+Down/Up navigation |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 

@@ -906,6 +906,18 @@ fn theme_color(dark: bool, color: Color32) -> Color32 {
     else { color }
 }
 
+/// Compact readable counters; red for mentions and neutral for unread posts.
+fn paint_sidebar_counter(ui: &mut egui::Ui,
+    badge: &crate::message_presentation::UnreadBadge) {
+    let background = if badge.mentions { Color32::from_rgb(174, 65, 69) }
+        else { Color32::from_rgb(87, 112, 128) };
+    let label = if badge.mentions { "упоминаний" } else { "непрочитанных сообщений" };
+    ui.label(RichText::new(&badge.text)
+        .color(Color32::WHITE).background_color(background)
+        .strong().size(11.0))
+        .on_hover_text(format!("{} {}", badge.full_count, label));
+}
+
 fn reply_count_label(count: i64) -> String {
     let n = count.max(0);
     let mod10 = n % 10;
@@ -3390,7 +3402,9 @@ impl LiteApp {
                                         .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
                                         .fill(if selected { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, NAV) }).frame(selected);
-                                    let width = (ui.available_width() - 23.0).max(64.0);
+                                    let badge = crate::message_presentation::unread_badge(unread, mention);
+                                    let width = (ui.available_width()
+                                        - if badge.is_some() { 45.0 } else { 23.0 }).max(64.0);
                                     let response = ui.add_sized([width, 23.0], btn);
                                     if response.clicked() {
                                         open_channel = Some(ch.id.clone());
@@ -3407,12 +3421,7 @@ impl LiteApp {
                                             }
                                         });
                                     }
-                                    if mention > 0 {
-                                        ui.label(RichText::new(mention.to_string())
-                                            .color(theme_color(self.dark, WHITE)).background_color(Color32::from_rgb(179, 65, 63)));
-                                    } else if unread > 0 {
-                                        ui.label(RichText::new("●").color(theme_color(self.dark, WHITE)).size(9.0));
-                                    }
+                                    if let Some(badge) = &badge { paint_sidebar_counter(ui, badge); }
                                 });
                             }
                         }
@@ -3456,16 +3465,13 @@ impl LiteApp {
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
                                     .fill(if selected { theme_color(self.dark, ACTIVE) } else { theme_color(self.dark, NAV) })
                                     .frame(selected);
-                                let width = (ui.available_width() - 23.0).max(64.0);
+                                let badge = crate::message_presentation::unread_badge(unread, mention);
+                                    let width = (ui.available_width()
+                                        - if badge.is_some() { 45.0 } else { 23.0 }).max(64.0);
                                 if ui.add_sized([width, 23.0], button).clicked() {
                                     open_channel = Some(ch.id.clone());
                                 }
-                                if mention > 0 {
-                                    ui.label(RichText::new(mention.to_string())
-                                        .color(theme_color(self.dark, WHITE)).background_color(Color32::from_rgb(179, 65, 63)));
-                                } else if unread > 0 {
-                                    ui.label(RichText::new("●").color(theme_color(self.dark, WHITE)).size(9.0));
-                                }
+                                if let Some(badge) = &badge { paint_sidebar_counter(ui, badge); }
                             });
                         }
                     }
@@ -3580,12 +3586,15 @@ impl LiteApp {
             .stick_to_bottom(!self.jump_mode && !self.history_browsing)
             .auto_shrink([false, false]).show(ui, |ui| {
             let mut previous_date = String::new();
+            let mut previous_author = String::new();
+            let mut previous_timestamp = 0_i64;
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
                 if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
                     let date = date.with_timezone(&Local).format("%d.%m.%Y").to_string();
                     if previous_date != date {
                         previous_date = date.clone();
+                        previous_author.clear();
                         ui.add_space(7.0);
                         ui.vertical_centered(|ui| {
                             ui.label(RichText::new(date).size(11.5)
@@ -3597,6 +3606,7 @@ impl LiteApp {
                 // System events (join/leave/add/remove/rename) must not look
                 // like user-authored chat messages with avatars and actions.
                 if post.is_system() {
+                    previous_author.clear();
                     if !self.show_system_messages { continue; }
                     ui.add_space(3.0);
                     ui.vertical_centered(|ui| {
@@ -3609,12 +3619,20 @@ impl LiteApp {
                 }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
+                let grouped = crate::message_presentation::same_author_group(
+                    &previous_author, previous_timestamp,
+                    &post.user_id, post.create_at, true);
+                previous_author.clone_from(&post.user_id);
+                previous_timestamp = post.create_at;
                 let row = ui.horizontal(|ui| {
                     if self.show_avatars {
-                        if let Some(avatar) = self.avatars.get(&post.user_id) {
-                            ui.image((avatar.id(), egui::vec2(
-                                if self.compact_messages { 25.0 } else { 31.0 },
-                                if self.compact_messages { 25.0 } else { 31.0 })));
+                        let avatar_size = if self.compact_messages
+                            && self.avatars.contains_key(&post.user_id) { 25.0 } else { 31.0 };
+                        if grouped {
+                            // Reserve the same column to keep text aligned.
+                            ui.allocate_space(egui::vec2(avatar_size, 0.0));
+                        } else if let Some(avatar) = self.avatars.get(&post.user_id) {
+                            ui.image((avatar.id(), egui::vec2(avatar_size, avatar_size)));
                         } else {
                             draw_avatar(ui, &user, &post.user_id);
                         }
@@ -3622,19 +3640,21 @@ impl LiteApp {
                     ui.vertical(|ui| {
                         let body_width = ui.available_width().max(140.0);
                         ui.set_max_width(body_width);
-                        ui.horizontal_wrapped(|ui| {
-                            if let Some(status) = self.user_statuses.get(&post.user_id) {
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::vec2(9.0, 12.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 3.6,
-                                    presence_color(status));
-                            }
-                            if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
-                                action = Some(Action::Profile(post.user_id.clone()));
-                            }
-                            ui.weak(format_time(post.create_at, self.clock_24h));
-                            if post.edit_at > 0 { ui.weak("(изменено)"); }
-                        });
+                        if !grouped {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(status) = self.user_statuses.get(&post.user_id) {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(9.0, 12.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 3.6,
+                                        presence_color(status));
+                                }
+                                if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
+                                    action = Some(Action::Profile(post.user_id.clone()));
+                                }
+                                ui.weak(format_time(post.create_at, self.clock_24h));
+                                if post.edit_at > 0 { ui.weak("(изменено)"); }
+                            });
+                        }
                         if self.editing_id == post.id {
                             ui.add(egui::TextEdit::multiline(&mut self.editing_text).desired_rows(3));
                             ui.horizontal(|ui| {
@@ -3645,6 +3665,10 @@ impl LiteApp {
                             // Render Markdown with clickable links, lists, bold/italic and code blocks.
                             // Remote image fetching is disabled at compile time.
                             self.show_post_markdown(ui, &post.message);
+                        }
+                        if grouped && post.edit_at > 0 {
+                            ui.label(RichText::new("(изменено)").size(10.5)
+                                .color(theme_color(self.dark, MUTED)));
                         }
                         for id in post.file_ids.iter().take(12) {
                             let info = self.file_infos.get(id);
@@ -3852,8 +3876,10 @@ impl LiteApp {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
-                ui.add_space(if self.compact_messages { 2.0 } else { 8.0 });
-                if !self.compact_messages { ui.separator(); }
+                // Messages from the same author form a compact visual group.
+                ui.add_space(if grouped { 2.0 }
+                    else if self.compact_messages { 3.0 } else { 8.0 });
+                if !grouped && !self.compact_messages { ui.separator(); }
             }
         });
         if !thread {
