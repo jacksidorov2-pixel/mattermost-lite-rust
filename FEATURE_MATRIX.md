@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.36 status |
+| Area | Current v0.37 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -17,7 +17,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
 | Edit / delete own messages | Implemented; server permissions apply |
 | Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
-| Native Markdown rendering | CommonMark viewer with tables, links, code, lists and formatting; proprietary post types incomplete |
+| Native Markdown rendering | v0.37: color Unicode/custom emoji with bold/italic/strike in simple inline paragraphs; tables, links, lists and code remain rendered whole by CommonMark without fragment splitting |
 | Unread counts | API-based where supported; periodically refreshed; native next/previous unread channel navigation (Alt+Shift+Down/Up) |
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
 | Search people / 1:1 & group DMs | Implemented; server API | 
@@ -48,7 +48,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 ## v0.13 inline emoji and GIF
 - Custom emoji shortcodes in plain and simple Markdown text are resolved asynchronously and displayed as native thumbnail textures.
 - Gallery and reactions use animated GIF previews with bounded decoding (24 frames, 48px thumbnails, at most 10 animated caches).
-- Standard Unicode emoji continue rendering with Windows font coverage. Complex Markdown spans containing inline custom emoji, emoji search across all server pages and long GIF playback are not yet pixel-identical to desktop Mattermost.
+- Standard Unicode emoji continue rendering with Windows font coverage. Complex Markdown blocks still use full CommonMark and system glyphs; emoji search across all server pages and long GIF playback are not pixel-identical to desktop Mattermost.
 
 ## v0.14 font and icon parity
 - Windows Segoe UI/Symbol/Emoji runtime font fallback using locally installed OS fonts; no fonts bundled.
