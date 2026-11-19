@@ -17,6 +17,7 @@ mod color_emoji;
 mod linkify;
 mod quick_switch;
 mod upload_stream;
+mod clipboard_image;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
