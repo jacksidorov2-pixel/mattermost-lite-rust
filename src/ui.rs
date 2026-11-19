@@ -3948,13 +3948,15 @@ impl LiteApp {
         // Only capture the original text on the frame of a plain Enter.
         // egui's multiline editor may insert a newline before returning;
         // in Enter-to-send mode the original draft must be sent instead.
+        let current_mentions_open = self.mention_active
+            && self.mention_context == context;
         let plain_enter_send = self.enter_to_send
             && ui.memory(|m| m.has_focus(editor_id))
             && ui.input(|input| input.raw.events.iter().any(|event|
                 matches!(event, egui::Event::Key {
                     key: egui::Key::Enter, pressed: true, repeat: false, modifiers, ..
                 } if crate::composer_keys::plain_enter_sends(
-                    true, true, self.mention_active, pending,
+                    true, true, current_mentions_open, pending,
                     true, false,
                     modifiers.ctrl, modifiers.shift, modifiers.alt, modifiers.command))));
         let original_before_enter = plain_enter_send.then(|| draft.clone());
