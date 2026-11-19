@@ -28,6 +28,7 @@ mod advanced_search;
 mod post_reminders;
 mod message_forward;
 mod ack_state;
+mod post_priority;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();

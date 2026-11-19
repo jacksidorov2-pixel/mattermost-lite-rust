@@ -1,4 +1,5 @@
 use std::{collections::{HashMap, HashSet}, path::PathBuf, sync::{mpsc::{self, Receiver, Sender, RecvTimeoutError}, Arc, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use crate::post_priority::ComposePriority;
 use crate::{emoji_media::{gif_preview, GifPreviewFrame}, api::{Api, Authentication}, model::{Channel, ChannelMember, Post, Team, User, SidebarCategory, FollowedThread, UserStatus, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, realtime::{self, Signal}};
 
 pub enum Command {
@@ -53,7 +54,8 @@ pub enum Command {
     ExecuteSlash { channel_id: String, team_id: String,
         root_id: String, command: String },
     Send { transfer_id: u64, cancelled: Arc<AtomicBool>, channel_id: String,
-        message: String, root_id: Option<String>, paths: Vec<PathBuf> },
+        message: String, root_id: Option<String>, paths: Vec<PathBuf>,
+        priority: ComposePriority },
     CreateScheduledPost { channel_id: String, message: String, root_id: Option<String>, at: i64 },
     UpdateScheduledPost { post: ScheduledPost, message: String, at: i64 },
     LoadScheduledPosts(String),
@@ -167,7 +169,8 @@ pub enum Event {
     SlashExecuted { channel_id: String, root_id: String, command: String,
         response: crate::slash_commands::SlashResponse },
     SlashFailed { channel_id: String, root_id: String, message: String },
-    Sent { transfer_id: u64, channel_id: String, root_id: Option<String>, message: String, paths: Vec<PathBuf> },
+    Sent { transfer_id: u64, channel_id: String, root_id: Option<String>,
+        message: String, paths: Vec<PathBuf>, priority: ComposePriority },
     UploadProgress { transfer_id: u64, bytes: u64, total: u64 },
     UploadPublishing { transfer_id: u64 },
     UploadCancelled { transfer_id: u64 },
@@ -1145,7 +1148,7 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
             }
             Ok(Command::Send { transfer_id, cancelled, channel_id,
-                message, root_id, paths }) => {
+                message, root_id, paths, priority }) => {
                 if let Some(api) = api.as_mut() {
                     let publishing = Arc::new(AtomicBool::new(false));
                     let published_flag = Arc::clone(&publishing);
@@ -1161,17 +1164,18 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                             });
                         });
                     let result = if paths.is_empty() {
-                        api.send_post(&channel_id, &message, root_id.as_deref())
+                        api.send_post_with_priority(&channel_id, &message,
+                            root_id.as_deref(), priority)
                     } else {
-                        api.send_post_with_files_reported(&channel_id, &message,
-                            root_id.as_deref(), &paths, Arc::clone(&cancelled),
+                        api.send_post_with_files_priority_reported(&channel_id, &message,
+                            root_id.as_deref(), &paths, priority, Arc::clone(&cancelled),
                             progress, &notify_publish)
                     };
                     match result {
                         Ok(()) => {
                             let _ = events.send(Event::Sent {
                                 transfer_id, channel_id: channel_id.clone(), root_id: root_id.clone(),
-                                message, paths
+                                message, paths, priority
                             });
                             if channel_id == channel {
                                 last_posts.clear();

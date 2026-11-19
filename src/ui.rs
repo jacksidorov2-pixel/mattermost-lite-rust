@@ -2,6 +2,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
     path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
+use crate::post_priority::{ComposePriority, PriorityLevel};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use crate::{clipboard_image::{ClipboardCapture, CaptureResult, CapturedImage}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::shortcode_candidates, inline_rich::Part, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
@@ -129,6 +130,7 @@ pub struct LiteApp {
     forward_target_id: String, forward_filter: String,
     forward_comment: String, forward_busy: bool, forward_error: String,
     sending: bool, sending_thread: bool,
+    compose_priority: ComposePriority, priority_channel: String,
     ack_pending: HashSet<String>,
     slash_catalog_team: String,
     slash_catalog: Vec<crate::slash_commands::SlashCommand>,
@@ -297,6 +299,7 @@ impl Default for LiteApp {
             forward_target_id: String::new(), forward_filter: String::new(),
             forward_comment: String::new(), forward_busy: false, forward_error: String::new(),
             sending: false, sending_thread: false,
+            compose_priority: ComposePriority::default(), priority_channel: String::new(),
             ack_pending: HashSet::new(),
             slash_catalog_team: String::new(), slash_catalog: Vec::new(),
             slash_ephemeral: None,
@@ -1982,7 +1985,7 @@ impl LiteApp {
                     }
                     // Preserve draft on failure; user can edit or retry it.
                 }
-                Event::Sent { transfer_id, channel_id, root_id, message, paths } => {
+                Event::Sent { transfer_id, channel_id, root_id, message, paths, priority } => {
                     if self.active_upload.as_ref().is_some_and(|u| u.id == transfer_id) {
                         self.active_upload = None;
                     }
@@ -2007,6 +2010,10 @@ impl LiteApp {
                         } else {
                             if self.channel_id == channel_id && self.draft.trim() == message {
                                 self.draft.clear();
+                                if self.priority_channel == channel_id
+                                    && self.compose_priority == priority {
+                                    self.compose_priority = ComposePriority::default();
+                                }
                             }
                             if self.drafts.get(&channel_id)
                                 .is_some_and(|text| text.trim() == message) {
@@ -2916,6 +2923,11 @@ impl LiteApp {
     }
 
     fn send(&mut self, thread: bool) {
+        // Priority choices are scoped to the visible channel and cannot leak
+        // into a different channel or a reply composer.
+        let priority = if !thread && self.priority_channel == self.channel_id {
+            self.compose_priority
+        } else { ComposePriority::default() };
         let text = if thread { &self.thread_draft } else { &self.draft };
         let key = self.attachment_key(thread);
         let paths = self.pending_attachments.get(&key).cloned().unwrap_or_default();
@@ -2925,6 +2937,10 @@ impl LiteApp {
         // /command is not a normal chat post. Invoke the user-level Mattermost
         // endpoint with the original argument string, even in DM/group DMs.
         if crate::slash_commands::is_command(text.trim()) {
+            if priority.level != PriorityLevel::Normal {
+                self.notice = "Slash-команда не является сообщением. Сначала выберите обычный приоритет.".into();
+                return;
+            }
             if !paths.is_empty() {
                 self.notice = "Slash-команды не поддерживают вложения. Убери файлы или отправь их отдельным сообщением.".into();
                 return;
@@ -2955,7 +2971,7 @@ impl LiteApp {
             transfer_id, cancelled,
             channel_id: self.channel_id.clone(), message: text.trim().to_owned(),
             root_id: if thread { Some(self.thread_id.clone()) } else { None },
-            paths
+            paths, priority
         });
         if thread { self.sending_thread = true; } else { self.sending = true; }
     }
@@ -4335,6 +4351,10 @@ impl LiteApp {
     }
 
     fn composer(&mut self, ui: &mut egui::Ui, thread: bool) {
+        if !thread && self.priority_channel != self.channel_id {
+            self.priority_channel = self.channel_id.clone();
+            self.compose_priority = ComposePriority::default();
+        }
         let pending = if thread { self.sending_thread } else { self.sending };
         let context = self.attachment_key(thread);
         let attachments = self.pending_attachments.get(&context)
@@ -4469,11 +4489,50 @@ impl LiteApp {
                         .on_hover_text("Доступные команды и интеграции Mattermost").clicked() {
                         open_slash_picker = true;
                     }
-                    if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty(),
+                    if ui.add_enabled(!pending && !has_files && !draft.trim().is_empty()
+                        && (thread || self.compose_priority.level == PriorityLevel::Normal),
                         egui::Button::new("Позже…")).on_hover_text("Запланировать отправку на сервере").clicked() {
                         schedule = true;
                     }
                 });
+                // Priority is a property of the root post, not of thread replies.
+                // Leave scheduling separate: that endpoint does not accept this
+                // metadata, so the Later button is disabled for priority posts.
+                if !thread {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("Приоритет:");
+                        ui.add_enabled_ui(!pending, |ui| {
+                            let original = self.compose_priority.level;
+                            egui::ComboBox::from_id_salt("compose_priority")
+                                .selected_text(self.compose_priority.level.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.compose_priority.level,
+                                        PriorityLevel::Normal, "Обычное");
+                                    ui.selectable_value(&mut self.compose_priority.level,
+                                        PriorityLevel::Important, "Важное");
+                                    ui.selectable_value(&mut self.compose_priority.level,
+                                        PriorityLevel::Urgent, "Срочное");
+                                });
+                            if original != self.compose_priority.level {
+                                self.compose_priority.persistent_notifications = false;
+                                self.compose_priority.requested_ack =
+                                    self.compose_priority.level == PriorityLevel::Urgent;
+                            }
+                            if self.compose_priority.level != PriorityLevel::Normal {
+                                ui.checkbox(&mut self.compose_priority.requested_ack,
+                                    "Запросить подтверждение");
+                            }
+                            if self.compose_priority.level == PriorityLevel::Urgent
+                                && self.compose_priority.requested_ack {
+                                ui.checkbox(&mut self.compose_priority.persistent_notifications,
+                                    "Повторные уведомления")
+                                    .on_hover_text("Сервер будет повторять уведомления до подтверждения");
+                            } else {
+                                self.compose_priority.persistent_notifications = false;
+                            }
+                        });
+                    });
+                }
                 // Keep the primary action outside the wrapping formatting row.
                 // A narrow split-pane never pushes Send beyond the right edge.
                 ui.horizontal(|ui| {
