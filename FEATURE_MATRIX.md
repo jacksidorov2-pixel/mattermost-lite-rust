@@ -103,7 +103,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - On failed upload/post, keep local draft and staged paths for manual retry. On success, clear only an unchanged matching draft/attachment snapshot; switching channels mid-send does not wipe unrelated text.
 - Staged file **paths are session-only**. They are intentionally excluded from encrypted persistent draft storage to avoid restoring stale file references or storing local paths.
 - Drag-and-drop targets the active channel draft; the attach picker in a thread targets that thread.
-- Visual pre-send image thumbnails, clipboard-image paste, clipboard-image paste remains pending.
+- Visual pre-send image thumbnails work for staged images. Image paste from the clipboard remains pending.
 
 ## v0.22 — Windows desktop reliability
 - Custom Windows AppUserModelID and Start Menu shortcut registered using native COM, notification delivery uses own ID rather than PowerShell. Windows Focus/Do Not Disturb and notification policy may still suppress banners.
@@ -132,7 +132,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - PNG, JPEG, WebP and GIF staged files display bounded local thumbnails before upload.
 - A dedicated Rust background thread sniffs actual image format, rejects malformed or very large files, caps source image at 8 MiB and dimensions at 12 million pixels.
 - Preview textures are limited to 12 small images (160×112 max); removed/sent files evict associated decoded textures.
-- The composer shows a spinner while attachments are being uploaded. File upload percentage/cancel controls are still pending.
+- v0.35 adds a global byte-progress indicator and cancellation until the final server post step. Server acknowledgement and clipboard-image paste remain pending.
 - Local file paths remain session-only; no disk thumbnail cache or local file contents are transmitted before clicking Send.
 
 ## v0.26 — custom sidebar categories
