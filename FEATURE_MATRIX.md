@@ -253,3 +253,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 ### v0.53 — Markdown editor correction
 - Formatting commands use Unicode-safe character offsets and selection state; formatting inserts at caret instead of appending at end. Links use selected text as label; list/quote can transform the selected lines.
 - Toolbar operations restore focus to the editor; no background processing, network calls or extra cached text.
+
+## v0.54 — Markdown preview and editing tools
+- New post and thread composers offer opt-in bounded Markdown preview (160px) using the same renderer as posted messages.
+- Edit-existing-post provides formatting B/I/strike/code/list/quote/link, selection-aware commands and preview. Enter saves edits if Enter-to-send is enabled; Shift+Enter adds a newline, Ctrl+Enter always saves.
+- No background requests or additional persistent caches.
