@@ -120,6 +120,9 @@ pub struct LiteApp {
     scheduled_team: String, scheduled_loading: bool,
     scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
     sending: bool, sending_thread: bool,
+    slash_catalog_team: String,
+    slash_catalog: Vec<crate::slash_commands::SlashCommand>,
+    slash_ephemeral: Option<(String, String, String)>,
     next_transfer_id: u64, active_upload: Option<UploadView>,
     editing_id: String, editing_text: String, delete_id: String,
     editing_focus_pending: bool, enter_to_send: bool,
@@ -274,6 +277,8 @@ impl Default for LiteApp {
             scheduled_loading: false, scheduled_posts: Vec::new(),
             scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
+            slash_catalog_team: String::new(), slash_catalog: Vec::new(),
+            slash_ephemeral: None,
             next_transfer_id: 0, active_upload: None,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             editing_focus_pending: false, enter_to_send: preferences.enter_to_send,
@@ -1908,6 +1913,52 @@ impl LiteApp {
                     self.sending_thread = false;
                     self.notice = message.chars().take(450).collect();
                 }
+                Event::SlashCommands { team_id, commands } => {
+                    if self.connected && self.slash_catalog_team == team_id {
+                        self.slash_catalog = commands;
+                    }
+                }
+                Event::SlashExecuted { channel_id, root_id, command, response } => {
+                    let from_thread = !root_id.is_empty();
+                    if from_thread { self.sending_thread = false; } else { self.sending = false; }
+                    let draft_key = format!("{channel_id}:{root_id}");
+                    if from_thread {
+                        if self.channel_id == channel_id && self.thread_id == root_id
+                            && self.thread_draft.trim() == command {
+                            self.thread_draft.clear();
+                        }
+                        if self.thread_drafts.get(&draft_key)
+                            .is_some_and(|text| text.trim() == command) {
+                            self.thread_drafts.remove(&draft_key);
+                        }
+                    } else {
+                        if self.channel_id == channel_id && self.draft.trim() == command {
+                            self.draft.clear();
+                        }
+                        if self.drafts.get(&channel_id)
+                            .is_some_and(|text| text.trim() == command) {
+                            self.drafts.remove(&channel_id);
+                        }
+                    }
+                    self.persist_drafts(true);
+                    // Ephemeral server responses are not ordinary channel
+                    // posts; show them locally without persisting their text.
+                    if self.channel_id == channel_id
+                        && self.thread_id == root_id {
+                        self.slash_ephemeral = crate::slash_commands::safe_response_text(&response)
+                            .map(|text| (channel_id, root_id, text));
+                    }
+                    self.notice = "Slash-команда выполнена".into();
+                }
+                Event::SlashFailed { channel_id, root_id, message } => {
+                    if root_id.is_empty() { self.sending = false; }
+                    else { self.sending_thread = false; }
+                    if self.channel_id == channel_id
+                        && self.thread_id == root_id {
+                        self.notice = message.chars().take(400).collect();
+                    }
+                    // Preserve draft on failure; user can edit or retry it.
+                }
                 Event::Sent { transfer_id, channel_id, root_id, message, paths } => {
                     if self.active_upload.as_ref().is_some_and(|u| u.id == transfer_id) {
                         self.active_upload = None;
@@ -1956,6 +2007,9 @@ impl LiteApp {
                     self.editing_focus_pending = false;
                     self.hovered_post_id.clear();
                     self.expanded_posts.clear();
+                    self.slash_catalog_team.clear();
+                    self.slash_catalog.clear();
+                    self.slash_ephemeral = None;
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2249,6 +2303,7 @@ impl LiteApp {
             self.hovered_post_id.clear();
             self.expanded_posts.clear();
         }
+        self.slash_ephemeral = None;
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
             else { self.thread_drafts.get(&self.thread_draft_key())
@@ -2498,6 +2553,7 @@ impl LiteApp {
         self.editing_focus_pending = false;
         self.hovered_post_id.clear();
         self.expanded_posts.clear();
+        self.slash_ephemeral = None;
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -2734,6 +2790,15 @@ impl LiteApp {
         }
     }
 
+    fn active_slash_team(&self) -> String {
+        self.channels.iter().find(|ch| ch.id == self.channel_id)
+            .map(|ch| ch.team_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| (!self.team_id.is_empty()).then(|| self.team_id.clone()))
+            .or_else(|| self.teams.first().map(|team| team.id.clone()))
+            .unwrap_or_default()
+    }
+
     fn send(&mut self, thread: bool) {
         let text = if thread { &self.thread_draft } else { &self.draft };
         let key = self.attachment_key(thread);
@@ -2741,6 +2806,23 @@ impl LiteApp {
         // One in-flight send at a time; the worker serializes HTTP requests.
         if (text.trim().is_empty() && paths.is_empty())
             || self.sending || self.sending_thread || self.channel_id.is_empty() { return; }
+        // /command is not a normal chat post. Invoke the user-level Mattermost
+        // endpoint with the original argument string, even in DM/group DMs.
+        if crate::slash_commands::is_command(text.trim()) {
+            if !paths.is_empty() {
+                self.notice = "Slash-команды не поддерживают вложения. Убери файлы или отправь их отдельным сообщением.".into();
+                return;
+            }
+            let command = text.trim().to_owned();
+            self.command(Command::ExecuteSlash {
+                channel_id: self.channel_id.clone(),
+                team_id: self.active_slash_team(),
+                root_id: if thread { self.thread_id.clone() } else { String::new() },
+                command
+            });
+            if thread { self.sending_thread = true; } else { self.sending = true; }
+            return;
+        }
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         let transfer_id = self.next_transfer_id;
         let cancelled = Arc::new(AtomicBool::new(false));
