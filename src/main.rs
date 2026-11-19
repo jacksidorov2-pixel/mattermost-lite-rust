@@ -24,6 +24,7 @@ mod composer_keys;
 mod message_actions;
 mod long_posts;
 mod slash_commands;
+mod advanced_search;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();

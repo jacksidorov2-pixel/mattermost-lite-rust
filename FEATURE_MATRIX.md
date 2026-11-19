@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.42 status |
+| Area | Current v0.43 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -15,7 +15,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Scheduled messages | Schedule posts/replies, list up to 80 per team, edit simple one-time text post and time via official PUT endpoint, cancel with confirmation. Server 10.3+ and availability dependent on server settings/license. |
 | Thread replies in right panel | Thread replies filtered from channel timeline, reply search result opens matching thread |
 | Followed threads and follow/unfollow | Server-backed pages of 40, incremental load up to 240, unread-only filter, open/unfollow/mark-unread; list is RAM-bounded |
-| Search across channels | Server REST search, filters from:me / in:current-channel / has:files, plain snippet term highlighting and channel labels |
+| Search across channels | v0.43: native author, channel, on/after/before ISO date and has:files facets, validation and filter-only queries; server REST search, snippet highlights and channel labels. Dedicated file cards and cross-team picker remain absent |
 | Edit / delete own messages | v0.40: compact hover-only inline controls, permanent Reactions/More menus with edit/delete as accessible menu items; legacy always-visible buttons are a local preference. Server permissions apply |
 | Emoji reactions and counters | Complete Unicode emoji selector with categories/search; bounded custom emoji image previews, paged uploader metadata, upload/delete; rendering depends on OS emoji fonts |
 | Native Markdown rendering | v0.41: long posts render a safe plain-text teaser until expanded, full Markdown with clickable links on reveal; v0.37: color Unicode/custom emoji with bold/italic/strike in simple inline paragraphs; tables, links, lists and code remain rendered whole by CommonMark without fragment splitting |
