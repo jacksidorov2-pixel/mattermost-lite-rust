@@ -122,6 +122,7 @@ pub struct LiteApp {
     sending: bool, sending_thread: bool,
     next_transfer_id: u64, active_upload: Option<UploadView>,
     editing_id: String, editing_text: String, delete_id: String,
+    editing_focus_pending: bool, enter_to_send: bool,
     notice: String, dark: bool,
     user_settings_open: bool, user_settings_tab: usize,
     account_user: Option<crate::model::User>,
@@ -273,6 +274,7 @@ impl Default for LiteApp {
             sending: false, sending_thread: false,
             next_transfer_id: 0, active_upload: None,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
+            editing_focus_pending: false, enter_to_send: preferences.enter_to_send,
             notice: String::new(), dark: preferences.dark,
             user_settings_open: false, user_settings_tab: 0,
             account_user: None, account_loading: false,
@@ -1095,6 +1097,7 @@ impl LiteApp {
             send_typing_enabled: self.send_typing_enabled,
             zoom_factor: self.zoom_factor,
             compact_messages: self.compact_messages,
+            enter_to_send: self.enter_to_send,
             show_image_previews: self.show_image_previews,
             show_system_messages: self.show_system_messages,
             show_avatars: self.show_avatars,
@@ -1935,7 +1938,8 @@ impl LiteApp {
                     self.notice.clear();
                 }
                 Event::OperationDone(message) => {
-                    self.editing_id.clear(); self.delete_id.clear(); self.notice = message;
+                    self.editing_id.clear(); self.delete_id.clear();
+                    self.editing_focus_pending = false; self.notice = message;
                 }
                 Event::Disconnected => {
                     self.persist_drafts(true);
@@ -2756,13 +2760,20 @@ impl LiteApp {
                 draft.push_str(&quote_message(&message));
                 draft.push_str("\n\n");
             },
-            Action::Edit(id, text) => { self.editing_id = id; self.editing_text = text; }
+            Action::Edit(id, text) => {
+                self.editing_id = id;
+                self.editing_text = text;
+                self.editing_focus_pending = true;
+            }
             Action::Save(id) => {
                 if !self.editing_text.trim().is_empty() {
                     self.command(Command::EditPost { post_id: id, message: self.editing_text.trim().into() });
                 }
             }
-            Action::CancelEdit => { self.editing_id.clear(); self.editing_text.clear(); }
+            Action::CancelEdit => {
+                self.editing_id.clear(); self.editing_text.clear();
+                self.editing_focus_pending = false;
+            }
             Action::Delete(id) => self.delete_id = id,
             Action::ConfirmDelete(id) => self.command(Command::DeletePost(id)),
             Action::CancelDelete => self.delete_id.clear(),
@@ -3656,7 +3667,17 @@ impl LiteApp {
                             });
                         }
                         if self.editing_id == post.id {
-                            ui.add(egui::TextEdit::multiline(&mut self.editing_text).desired_rows(3));
+                            let edit = ui.add(egui::TextEdit::multiline(&mut self.editing_text)
+                                .id(egui::Id::new(format!("post_edit:{}", post.id)))
+                                .desired_rows(3));
+                            if self.editing_focus_pending {
+                                edit.request_focus();
+                                self.editing_focus_pending = false;
+                            }
+                            if edit.has_focus() && ui.input(|i|
+                                i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
+                                action = Some(Action::Save(post.id.clone()));
+                            }
                             ui.horizontal(|ui| {
                                 if ui.small_button("Сохранить").clicked() { action = Some(Action::Save(post.id.clone())); }
                                 if ui.small_button("Отмена").clicked() { action = Some(Action::CancelEdit); }
@@ -3923,7 +3944,22 @@ impl LiteApp {
             }
         }
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-        let mut send = false;
+        let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
+        // Only capture the original text on the frame of a plain Enter.
+        // egui's multiline editor may insert a newline before returning;
+        // in Enter-to-send mode the original draft must be sent instead.
+        let plain_enter_send = self.enter_to_send
+            && ui.memory(|m| m.has_focus(editor_id))
+            && ui.input(|input| input.raw.events.iter().any(|event|
+                matches!(event, egui::Event::Key {
+                    key: egui::Key::Enter, pressed: true, repeat: false, modifiers, ..
+                } if crate::composer_keys::plain_enter_sends(
+                    true, true, self.mention_active, pending,
+                    true, false,
+                    modifiers.ctrl, modifiers.shift, modifiers.alt, modifiers.command))));
+        let original_before_enter = plain_enter_send.then(|| draft.clone());
+        let mut send = plain_enter_send;
+        let mut edit_last = false;
         let mut schedule = false;
         let mut attach = false;
         let mut open_emoji = false;
@@ -3932,7 +3968,6 @@ impl LiteApp {
         let mut active = false;
         let mut edited = false;
         let mut insert: Option<&'static str> = None;
-        let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
         egui::Frame::default().fill(
             if self.dark { Color32::from_rgb(34, 57, 69) }
             else { Color32::from_rgb(249, 252, 254) })
@@ -3946,6 +3981,21 @@ impl LiteApp {
                 let editor_response = ui.add_enabled(!pending, editor);
                 active = editor_response.has_focus();
                 edited = editor_response.changed();
+                if let Some(ref previous) = original_before_enter {
+                    *draft = previous.clone();
+                    // If TextEdit processed the newline, return the cursor
+                    // to a valid position in the restored text.
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                        if let Some(mut selection) = state.cursor.char_range() {
+                            let limit = draft.chars().count();
+                            selection.primary.index = selection.primary.index.min(limit);
+                            selection.secondary.index = selection.secondary.index.min(limit);
+                            state.cursor.set_char_range(Some(selection));
+                            state.store(ui.ctx(), editor_id);
+                        }
+                    }
+                    edited = false;
+                }
                 if active && !pending {
                     // Clipboard text is still handled by egui TextEdit. When
                     // an image is present, the separate worker stages a PNG.
@@ -4001,7 +4051,9 @@ impl LiteApp {
                             egui::Button::new("Отправить")
                                 .min_size(egui::vec2(available.min(112.0), 29.0))
                                 .fill(theme_color(self.dark, ACTIVE)))
-                            .on_hover_text("Отправить сообщение (Ctrl+Enter)")
+                            .on_hover_text(if self.enter_to_send {
+                                "Отправить сообщение (Enter или Ctrl+Enter)"
+                            } else { "Отправить сообщение (Ctrl+Enter)" })
                             .clicked() {
                             send = true;
                         }
@@ -4153,6 +4205,11 @@ impl LiteApp {
                 });
             }
         }
+        if active && !pending && !has_files
+            && (if thread { self.thread_draft.trim().is_empty() } else { self.draft.trim().is_empty() })
+            && ui.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::ArrowUp)) {
+            edit_last = true;
+        }
         if active && !pending && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
             send = true;
         }
@@ -4162,6 +4219,14 @@ impl LiteApp {
             self.act(Action::EmojiPicker(
                 composer_emoji_target(&self.channel_id, root)
             ));
+        }
+        if edit_last {
+            let source = if thread { &self.thread_posts } else { &self.posts };
+            if let Some(post) = crate::composer_keys::latest_editable_post(
+                source, &self.my_id, &self.channel_id,
+                if thread { &self.thread_id } else { "" }) {
+                self.act(Action::Edit(post.id.clone(), post.message.clone()));
+            }
         }
         if send { self.send(thread); }
         if attach && !self.channel_id.is_empty() {
@@ -4834,6 +4899,16 @@ impl LiteApp {
                             ui.separator();
                             ui.checkbox(&mut self.compact_messages,
                                 "Компактное отображение сообщений");
+                            ui.separator();
+                            ui.heading("Редактор сообщений");
+                            ui.checkbox(&mut self.enter_to_send,
+                                "Отправлять сообщение по Enter");
+                            ui.weak(if self.enter_to_send {
+                                "Enter — отправить; Shift+Enter — новая строка. Ctrl+Enter всегда отправляет."
+                            } else {
+                                "Ctrl+Enter — отправить; Enter — новая строка. Можно включить отправку по Enter."
+                            });
+                            ui.weak("Стрелка вверх в пустом редакторе — редактировать последнее собственное сообщение.");
                             ui.checkbox(&mut self.show_avatars,
                                 "Показывать аватары участников");
                             ui.checkbox(&mut self.show_image_previews,
@@ -4872,7 +4947,9 @@ impl LiteApp {
                             }
                             ui.separator();
                             ui.label("Горячие клавиши:");
-                            ui.small("Ctrl+Enter — отправить сообщение");
+                            ui.small(if self.enter_to_send {
+                                "Enter / Ctrl+Enter — отправить; Shift+Enter — новая строка"
+                            } else { "Ctrl+Enter — отправить; Enter — новая строка" });
                             ui.small("Ctrl+K — быстрый переход по каналам и диалогам");
                             ui.small("Ctrl+J — черновики");
                             ui.small("Alt+← / Alt+→ — история переходов");
@@ -5207,7 +5284,9 @@ impl LiteApp {
                         ("Ctrl+Shift+Tab", "Предыдущий канал"),
                         ("Ctrl+J", "Открыть черновики"),
                         ("Ctrl+Shift+D", "Новое личное сообщение"),
-                        ("Ctrl+Enter", "Отправить сообщение"),
+                        ("Ctrl+Enter", "Отправить сообщение (всегда)"),
+                        ("Enter / Shift+Enter", "Отправка по настройке / новая строка"),
+                        ("↑ в пустом редакторе", "Редактировать последнее своё сообщение"),
                         ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
                         ("Ctrl+R", "Обновить сообщения"),
                         ("F1", "Показать горячие клавиши"),
