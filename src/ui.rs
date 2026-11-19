@@ -654,6 +654,34 @@ fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursor
     true
 }
 
+
+/// Insert the chosen Markdown formatting at the cursor instead of appending to
+/// the end of the post. Character offsets keep Cyrillic text and emoji intact.
+/// Selected text becomes the label/content of lists, quotes and hyperlinks.
+fn insert_markdown_at_selection(draft: &mut String,
+    start_char: usize, end_char: usize, snippet: &str) -> Option<usize> {
+    if start_char > end_char || end_char > draft.chars().count() { return None; }
+    let byte = |text: &str, n: usize| text.char_indices().nth(n)
+        .map(|(i, _)| i).unwrap_or(text.len());
+    let start = byte(draft, start_char);
+    let end = byte(draft, end_char);
+    let selected = draft[start..end].to_owned();
+    let replacement = if selected.is_empty() { snippet.to_owned() }
+        else {
+            match snippet {
+                "[ссылка](https://)" => format!("[{selected}](https://)"),
+                "\n- пункт списка" => selected.split('\n')
+                    .map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n"),
+                "\n> цитата" => selected.split('\n')
+                    .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
+                _ => snippet.to_owned(),
+            }
+        };
+    let new_index = start_char + replacement.chars().count();
+    draft.replace_range(start..end, &replacement);
+    Some(new_index)
+}
+
 /// Compose-only picker targets cannot collide with Mattermost post IDs
 /// (post IDs never contain the @ delimiter).
 fn composer_emoji_target(channel_id: &str, thread_id: &str) -> String {
@@ -4897,20 +4925,33 @@ impl LiteApp {
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
             let mut formatted = false;
-            if let Some(delimiter) = markdown_delimiter(snippet) {
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
-                    if let Some(mut selection) = state.cursor.char_range() {
-                        formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
-                        if formatted {
-                            state.cursor.set_char_range(Some(selection));
-                            state.store(ui.ctx(), editor_id);
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                if let Some(mut selection) = state.cursor.char_range() {
+                    let start = selection.primary.index.min(selection.secondary.index);
+                    let end = selection.primary.index.max(selection.secondary.index);
+                    if start != end {
+                        if let Some(delimiter) = markdown_delimiter(snippet) {
+                            formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
                         }
+                    }
+                    if !formatted {
+                        if let Some(index) =
+                            insert_markdown_at_selection(draft, start, end, snippet) {
+                            selection.primary.index = index;
+                            selection.secondary.index = index;
+                            formatted = true;
+                        }
+                    }
+                    if formatted {
+                        state.cursor.set_char_range(Some(selection));
+                        state.store(ui.ctx(), editor_id);
                     }
                 }
             }
             if !formatted {
                 append_markdown_snippet(draft, snippet);
             }
+            ui.memory_mut(|m| m.request_focus(editor_id));
         }
         if open_slash_picker {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -7499,6 +7540,25 @@ mod tests {
         assert_eq!(super::sidebar_sort_mode(&cat), "alpha");
         cat.kind = "direct_messages".into();
         assert_eq!(super::sidebar_sort_mode(&cat), "recent");
+    }
+
+    #[test]
+    fn formatting_inserts_at_caret_with_unicode_and_uses_selection() {
+        let mut text = "Начало конец".to_owned();
+        let cursor = super::insert_markdown_at_selection(&mut text, 7, 7,
+            "**жирный текст**").unwrap();
+        assert_eq!(text, "Начало **жирный текст**конец");
+        assert_eq!(cursor, 23);
+        let mut text = "Привет мир".to_owned();
+        super::insert_markdown_at_selection(&mut text, 7, 10,
+            "[ссылка](https://)").unwrap();
+        assert_eq!(text, "Привет [мир](https://)");
+        let mut text = "🚀первый\nвторой".to_owned();
+        super::insert_markdown_at_selection(&mut text, 0, text.chars().count(),
+            "\n> цитата").unwrap();
+        assert_eq!(text, "> 🚀первый\n> второй");
+        let mut text = "А Б".to_owned();
+        assert!(super::insert_markdown_at_selection(&mut text, 100, 101, "*x*").is_none());
     }
 
     #[test]
