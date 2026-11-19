@@ -667,7 +667,7 @@ fn format_editor_selection(ctx: &egui::Context, id: egui::Id,
             (pos, pos)
         });
     let (first, second) = composer_format::apply(text, start, end, kind);
-    if let Some(ref mut state) = state {
+    if let Some(mut state) = state {
         let range = egui::text::CCursorRange {
             primary: egui::text::CCursor::new(second),
             secondary: egui::text::CCursor::new(first),
