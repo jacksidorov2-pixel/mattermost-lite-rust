@@ -31,7 +31,7 @@ impl<R: Read> TrackedReader<R> {
 impl<R: Read> Read for TrackedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Upload cancelled"));
+            return Err(io::Error::new(io::ErrorKind::Other, "Upload cancelled"));
         }
         // The caller must not allocate a buffer proportional to the file size.
         let count = self.source.read(buf)?;
@@ -93,7 +93,7 @@ mod tests {
         let mut chunk = [0u8; 8];
         assert_eq!(reader.read(&mut chunk).unwrap(), 8);
         cancelled.store(true, Ordering::Release);
-        assert_eq!(reader.read(&mut chunk).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(reader.read(&mut chunk).unwrap_err().kind(), io::ErrorKind::Other);
         assert_eq!(bytes.load(Ordering::Relaxed), 8);
     }
 
