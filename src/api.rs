@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
+use crate::post_priority::{self, ComposePriority};
 use crate::{upload_stream::{self, ProgressSink}, model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}};
 
 /// Build a single atomic category update without dropping server-owned
@@ -627,7 +628,15 @@ impl Api {
     }
 
     pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
-        let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
+        self.send_post_with_priority(channel_id, message, root_id, ComposePriority::default())
+    }
+
+    pub fn send_post_with_priority(&self, channel_id: &str, message: &str,
+        root_id: Option<&str>, priority: ComposePriority) -> Result<()> {
+        safe_file_id(channel_id)?;
+        if let Some(root) = root_id { safe_file_id(root)?; }
+        let body = post_priority::create_post_payload(
+            channel_id, message, root_id, &[], priority)?;
         let _: Post = self.post_json("/posts", &body)?;
         Ok(())
     }
@@ -1313,15 +1322,23 @@ impl Api {
     pub fn send_post_with_files_reported(&self, channel_id: &str, message: &str,
         root_id: Option<&str>, paths: &[PathBuf], cancelled: Arc<AtomicBool>,
         progress: ProgressSink, on_publishing: &dyn Fn()) -> Result<()> {
+        self.send_post_with_files_priority_reported(channel_id, message, root_id,
+            paths, ComposePriority::default(), cancelled, progress, on_publishing)
+    }
+
+    pub fn send_post_with_files_priority_reported(&self, channel_id: &str, message: &str,
+        root_id: Option<&str>, paths: &[PathBuf], priority: ComposePriority,
+        cancelled: Arc<AtomicBool>, progress: ProgressSink,
+        on_publishing: &dyn Fn()) -> Result<()> {
         safe_file_id(channel_id)?;
         if let Some(root) = root_id { safe_file_id(root)?; }
-        if message.len() > 16 * 1024 {
-            bail!("Текст сообщения должен быть не длиннее 16 КиБ");
-        }
+        // Validate priority and root-post restrictions before uploading any files.
+        let _ = post_priority::create_post_payload(
+            channel_id, message, root_id, &[], priority)?;
         if cancelled.load(Ordering::Acquire) { bail!("Загрузка отменена"); }
         if paths.is_empty() {
             on_publishing();
-            return self.send_post(channel_id, message, root_id);
+            return self.send_post_with_priority(channel_id, message, root_id, priority);
         }
         validate_attachment_paths(paths)?;
         let total = paths.iter().try_fold(0u64, |sum, path| -> Result<u64> {
@@ -1361,9 +1378,9 @@ impl Api {
         }
         if cancelled.load(Ordering::Acquire) { bail!("Загрузка отменена"); }
         on_publishing();
-        let _: Post = self.post_json("/posts",
-            &json!({"channel_id":channel_id, "message":message, "file_ids":ids,
-                "root_id":root_id.unwrap_or("")}))?;
+        let body = post_priority::create_post_payload(
+            channel_id, message, root_id, &ids, priority)?;
+        let _: Post = self.post_json("/posts", &body)?;
         Ok(())
     }
 

@@ -204,3 +204,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Native Windows notifications respect the server's **global** desktop preference when the channel override is `default`, in addition to the local master toggle and DND.
 - None of these changes require system-administration access or direct access to the host server: everything is from the account's regular authenticated REST session. Enterprise policy can reject a change; surface that rejection.
 - Outstanding: full official client parity (per-user advanced push timings, reactions/emoji accessibility, unimplemented desktop features), plus live-server validation.
+
+## v0.47 — priority-aware outgoing posts
+- Root post composers offer normal/important/urgent and optional acknowledgements; urgent+ack enables persistent server notifications.
+- Regular messages omit priority metadata. Ordinary send, attachments, errors and account auth continue through the same REST worker.
+- Thread replies and slash/scheduled messages do not inherit priority; choices reset on channel switch or successful matching send, not after API failure.
+- Real-server license/policy compatibility and Windows UI behavior still need verification. See PARITY_V047.md.
