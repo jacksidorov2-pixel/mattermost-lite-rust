@@ -209,6 +209,32 @@ impl FileInfo {
 pub struct PostMetadata {
     #[serde(default)]
     pub reactions: Vec<PostReaction>,
+    /// Priority and acknowledgments are supplied by Mattermost as part
+    /// of the post metadata. Older servers omit this field altogether.
+    #[serde(default)]
+    pub priority: Option<PostPriority>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
+pub struct PostPriority {
+    #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub requested_ack: bool,
+    #[serde(default)]
+    pub persistent_notifications: bool,
+    #[serde(default)]
+    pub acknowledgements: Vec<PostAcknowledgement>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PostAcknowledgement {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub post_id: String,
+    #[serde(default)]
+    pub acknowledged_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -522,5 +548,35 @@ mod tests {
         let p2 = Post { id: "2".into(), user_id: "u".into(), channel_id: "c".into(), message: "new".into(), kind: String::new(), root_id: String::new(), reply_count: 0, last_reply_at: 0, is_pinned: false, create_at: 2, update_at: 2, edit_at: 0, delete_at: 0, file_ids: vec![], metadata: PostMetadata::default() };
         let page = PostsPage { order: vec!["2".into(), "1".into()], posts: HashMap::from([("1".into(), p1), ("2".into(), p2)]) };
         assert_eq!(page.chronological()[0].id, "1");
+    }
+}
+
+
+#[cfg(test)]
+mod priority_metadata_tests {
+    use super::*;
+    #[test]
+    fn old_servers_without_priority_deserialize_as_default() {
+        let p: Post = serde_json::from_value(serde_json::json!({
+            "id":"post1", "user_id":"person", "channel_id":"channel",
+            "message":"Standard post"
+        })).unwrap();
+        assert!(p.metadata.priority.is_none());
+    }
+    #[test]
+    fn urgent_post_acknowledgements_are_typed_and_accessible() {
+        let p: Post = serde_json::from_value(serde_json::json!({
+            "id":"post2", "user_id":"person", "message":"Critical",
+            "metadata":{"priority":{"priority":"urgent","requested_ack":true,
+                "persistent_notifications":true,
+                "acknowledgements":[{"post_id":"post2","user_id":"me","acknowledged_at":100}]
+            }}
+        })).unwrap();
+        let priority=p.metadata.priority.unwrap();
+        assert_eq!(priority.priority, "urgent");
+        assert!(priority.requested_ack);
+        assert!(priority.persistent_notifications);
+        assert_eq!(priority.acknowledgements[0].user_id, "me");
+        assert_eq!(priority.acknowledgements[0].acknowledged_at, 100);
     }
 }

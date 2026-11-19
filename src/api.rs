@@ -612,6 +612,20 @@ impl Api {
         self.send_post(target_channel_id, &message, None)
     }
 
+    /// Acknowledge or un-acknowledge a post using the authenticated user's
+    /// ordinary permissions. Mattermost controls timing and eligible posts.
+    pub fn set_post_acknowledgement(&self, post_id: &str,
+        acknowledged: bool) -> Result<()> {
+        safe_file_id(post_id)?;
+        safe_file_id(&self.me.id)?;
+        let url = self.url(&format!("/users/{}/posts/{post_id}/ack", self.me.id));
+        let request = if acknowledged { self.client.post(url) }
+            else { self.client.delete(url) };
+        let _ = response_ok(request.bearer_auth(&self.token).send()
+            .context("Не удалось связаться с Mattermost для подтверждения сообщения")?)?;
+        Ok(())
+    }
+
     pub fn send_post(&self, channel_id: &str, message: &str, root_id: Option<&str>) -> Result<()> {
         let body = json!({"channel_id": channel_id, "message": message, "root_id": root_id.unwrap_or("")});
         let _: Post = self.post_json("/posts", &body)?;

@@ -129,6 +129,7 @@ pub struct LiteApp {
     forward_target_id: String, forward_filter: String,
     forward_comment: String, forward_busy: bool, forward_error: String,
     sending: bool, sending_thread: bool,
+    ack_pending: HashSet<String>,
     slash_catalog_team: String,
     slash_catalog: Vec<crate::slash_commands::SlashCommand>,
     slash_ephemeral: Option<(String, String, String)>,
@@ -296,6 +297,7 @@ impl Default for LiteApp {
             forward_target_id: String::new(), forward_filter: String::new(),
             forward_comment: String::new(), forward_busy: false, forward_error: String::new(),
             sending: false, sending_thread: false,
+            ack_pending: HashSet::new(),
             slash_catalog_team: String::new(), slash_catalog: Vec::new(),
             slash_ephemeral: None,
             next_transfer_id: 0, active_upload: None,
@@ -387,6 +389,7 @@ enum Action {
     Channel(String), File(String), OpenImage(String), ReactEmoji(String, String), EmojiPicker(String),
     Quote(String, bool),
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Remind(String),
+    Ack(String, bool),
     Forward { post_id: String, source_channel: String, preview: String },
     Profile(String),
     Jump(String, String),
@@ -2016,6 +2019,28 @@ impl LiteApp {
                     self.persist_drafts(true);
                     self.notice.clear();
                 }
+                Event::AckUpdated { post_id, acknowledged } => {
+                    self.ack_pending.remove(&post_id);
+                    let me = self.my_id.clone();
+                    let now = Utc::now().timestamp_millis();
+                    let sync_post = |post: &mut Post| {
+                        crate::ack_state::apply_ack(post, &post_id, &me, acknowledged, now);
+                    };
+                    for post in &mut self.posts { sync_post(post); }
+                    for post in &mut self.thread_posts { sync_post(post); }
+                    for post in &mut self.search_posts { sync_post(post); }
+                    for cached in self.recent_posts.values_mut() {
+                        for post in cached { sync_post(post); }
+                    }
+                    self.notice = if acknowledged {
+                        "Сообщение подтверждено на сервере".into()
+                    } else { "Подтверждение снято на сервере".into() };
+                }
+                Event::AckFailed { post_id, message } => {
+                    if self.ack_pending.remove(&post_id) {
+                        self.notice = message.chars().take(400).collect();
+                    }
+                }
                 Event::ForwardDone { source_post_id, target_channel_id } => {
                     if self.forward_source_id == source_post_id {
                         self.forward_busy = false;
@@ -2066,6 +2091,7 @@ impl LiteApp {
                     self.reminder_error.clear();
                     self.forward_source_id.clear(); self.forward_comment.clear();
                     self.forward_busy = false; self.forward_error.clear();
+                    self.ack_pending.clear();
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2987,6 +3013,11 @@ impl LiteApp {
                     self.forward_busy = false;
                 } else {
                     self.notice = "Пересылка доступна только между публичными каналами одной команды, в которых вы состоите".into();
+                }
+            }
+            Action::Ack(post_id, acknowledged) => {
+                if self.ack_pending.insert(post_id.clone()) {
+                    self.command(Command::SetPostAck { post_id, acknowledged });
                 }
             }
             Action::Remind(post_id) => {
@@ -3935,6 +3966,21 @@ impl LiteApp {
                                 if post.edit_at > 0 { ui.weak("(изменено)"); }
                             });
                         }
+                        if let Some(priority) = &post.metadata.priority {
+                            let (label, color) = match priority.priority.as_str() {
+                                "important" => ("Важное сообщение", Color32::from_rgb(211, 143, 45)),
+                                "urgent" => ("Срочное сообщение", Color32::from_rgb(213, 78, 68)),
+                                _ => ("", Color32::TRANSPARENT),
+                            };
+                            if !label.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(color, RichText::new(label).strong().size(11.5));
+                                    if priority.persistent_notifications {
+                                        ui.weak("Повторные уведомления");
+                                    }
+                                });
+                            }
+                        }
                         if self.editing_id == post.id {
                             let edit = ui.add(egui::TextEdit::multiline(&mut self.editing_text)
                                 .id(egui::Id::new(format!("post_edit:{}", post.id)))
@@ -4078,6 +4124,26 @@ impl LiteApp {
                                     }
                                 }
                             });
+                        }
+                        if let Some(priority) = &post.metadata.priority {
+                            if priority.requested_ack {
+                                let mine = priority.acknowledgements.iter().any(
+                                    |ack| ack.user_id == self.my_id);
+                                ui.horizontal_wrapped(|ui| {
+                                    let label = if mine { "Подтверждено ✓" } else { "Подтвердить ознакомление" };
+                                    if ui.add_enabled(!self.ack_pending.contains(&post.id),
+                                        egui::Button::new(label))
+                                        .on_hover_text(if mine {
+                                            "Снять подтверждение (может быть ограничено сервером по времени)"
+                                        } else {
+                                            "Подтвердить прочтение/выполнение сообщения"
+                                        }).clicked() {
+                                        action = Some(Action::Ack(post.id.clone(), !mine));
+                                    }
+                                    ui.weak(format!("Подтвердили: {}", priority.acknowledgements.len()));
+                                    if self.ack_pending.contains(&post.id) { ui.spinner(); }
+                                });
+                            }
                         }
                         if !thread && post.reply_count > 0 {
                             ui.horizontal(|ui| {
