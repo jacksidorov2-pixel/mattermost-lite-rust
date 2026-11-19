@@ -1,5 +1,5 @@
 use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
-    path::PathBuf, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+    path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
@@ -31,6 +31,16 @@ impl EmojiAnimation {
         }
         self.frames.last().map(|(texture, _)| (texture, Duration::from_millis(100)))
     }
+}
+
+struct UploadView {
+    id: u64,
+    context: String,
+    bytes: u64,
+    total: u64,
+    publishing: bool,
+    cancelling: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 pub struct LiteApp {
@@ -107,6 +117,7 @@ pub struct LiteApp {
     scheduled_team: String, scheduled_loading: bool,
     scheduled_posts: Vec<ScheduledPost>, scheduled_delete_confirm: Option<(String, String)>,
     sending: bool, sending_thread: bool,
+    next_transfer_id: u64, active_upload: Option<UploadView>,
     editing_id: String, editing_text: String, delete_id: String,
     notice: String, dark: bool,
     user_settings_open: bool, user_settings_tab: usize,
@@ -254,6 +265,7 @@ impl Default for LiteApp {
             scheduled_loading: false, scheduled_posts: Vec::new(),
             scheduled_delete_confirm: None,
             sending: false, sending_thread: false,
+            next_transfer_id: 0, active_upload: None,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             notice: String::new(), dark: preferences.dark,
             user_settings_open: false, user_settings_tab: 0,
@@ -1835,7 +1847,39 @@ impl LiteApp {
                     else { self.scheduled_loading = false; }
                     self.schedule_error = message.chars().take(300).collect();
                 }
-                Event::Sent { channel_id, root_id, message, paths } => {
+                Event::UploadProgress { transfer_id, bytes, total } => {
+                    if let Some(upload) = self.active_upload.as_mut().filter(|u| u.id == transfer_id) {
+                        upload.total = total;
+                        upload.bytes = bytes.min(total);
+                        ctx.request_repaint();
+                    }
+                }
+                Event::UploadPublishing { transfer_id } => {
+                    if let Some(upload) = self.active_upload.as_mut().filter(|u| u.id == transfer_id) {
+                        upload.publishing = true;
+                        ctx.request_repaint();
+                    }
+                }
+                Event::UploadCancelled { transfer_id } => {
+                    if self.active_upload.as_ref().is_some_and(|u| u.id == transfer_id) {
+                        self.active_upload = None;
+                        self.sending = false;
+                        self.sending_thread = false;
+                        self.notice = "Загрузка отменена до отправки сообщения. Черновик и файлы сохранены.".into();
+                    }
+                }
+                Event::SendFailed { transfer_id, message } => {
+                    if self.active_upload.as_ref().is_some_and(|u| u.id == transfer_id) {
+                        self.active_upload = None;
+                    }
+                    self.sending = false;
+                    self.sending_thread = false;
+                    self.notice = message.chars().take(450).collect();
+                }
+                Event::Sent { transfer_id, channel_id, root_id, message, paths } => {
+                    if self.active_upload.as_ref().is_some_and(|u| u.id == transfer_id) {
+                        self.active_upload = None;
+                    }
                     let is_thread = root_id.as_deref().is_some_and(|root| !root.is_empty());
                     let key = attachment_context(&channel_id, root_id.as_deref());
                     // Never wipe a draft switched or modified during the async upload.
@@ -1876,6 +1920,10 @@ impl LiteApp {
                     self.persist_drafts(true);
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
+                    self.sending = false; self.sending_thread = false;
+                    if let Some(upload) = self.active_upload.take() {
+                        upload.cancel.store(true, Ordering::Release);
+                    }
                     self.mfa_phase = false;
                     self.password.clear(); self.otp.clear(); self.token.clear();
                     self.channel_id.clear(); self.thread_id.clear();
@@ -1952,7 +2000,8 @@ impl LiteApp {
                 }
                 Event::Error(e) => {
                     self.notice = e; self.connecting = false;
-                    self.sending = false; self.sending_thread = false; self.search_loading = false;
+                    // Unrelated refresh/preview errors must not unlock an active send.
+                    self.search_loading = false;
                 }
             }
         }
@@ -2559,12 +2608,25 @@ impl LiteApp {
 
     fn send(&mut self, thread: bool) {
         let text = if thread { &self.thread_draft } else { &self.draft };
-        let pending = if thread { self.sending_thread } else { self.sending };
         let key = self.attachment_key(thread);
         let paths = self.pending_attachments.get(&key).cloned().unwrap_or_default();
-        if (text.trim().is_empty() && paths.is_empty()) || pending
-            || self.channel_id.is_empty() { return; }
+        // One in-flight send at a time; the worker serializes HTTP requests.
+        if (text.trim().is_empty() && paths.is_empty())
+            || self.sending || self.sending_thread || self.channel_id.is_empty() { return; }
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        let transfer_id = self.next_transfer_id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if !paths.is_empty() {
+            let total = paths.iter().filter_map(|p| std::fs::metadata(p).ok())
+                .map(|metadata| metadata.len()).sum();
+            self.active_upload = Some(UploadView {
+                id: transfer_id, context: key, bytes: 0, total,
+                publishing: false, cancelling: false,
+                cancel: Arc::clone(&cancelled),
+            });
+        }
         self.command(Command::Send {
+            transfer_id, cancelled,
             channel_id: self.channel_id.clone(), message: text.trim().to_owned(),
             root_id: if thread { Some(self.thread_id.clone()) } else { None },
             paths
@@ -3901,7 +3963,7 @@ impl LiteApp {
             if pending {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.weak("Загружаем вложения и отправляем сообщение…");
+                    ui.weak("Отправка… ход передачи и отмена — в нижней панели.");
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
@@ -5908,9 +5970,36 @@ impl eframe::App for LiteApp {
             ctx.set_zoom_factor(self.zoom_factor);
         }
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-        if !self.notice.is_empty() {
+        if !self.notice.is_empty() || self.active_upload.is_some() {
             egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {
-                ui.label(RichText::new(&self.notice).color(Color32::from_rgb(196, 69, 40)));
+                if let Some(upload) = self.active_upload.as_mut() {
+                    ui.horizontal(|ui| {
+                        let fraction = if upload.total == 0 { 0.0 } else {
+                            (upload.bytes as f32 / upload.total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(egui::ProgressBar::new(fraction).show_percentage()
+                            .desired_width(150.0));
+                        let status = if upload.publishing {
+                            "Файлы переданы, публикуем сообщение…".into()
+                        } else if upload.cancelling {
+                            "Отменяем загрузку…".into()
+                        } else {
+                            format!("Подготовлено к передаче: {} из {}",
+                                attachment_display_size(upload.bytes),
+                                attachment_display_size(upload.total))
+                        };
+                        ui.label(status);
+                        if ui.add_enabled(!upload.publishing && !upload.cancelling,
+                            egui::Button::new("Отменить загрузку")).clicked() {
+                            upload.cancelling = true;
+                            upload.cancel.store(true, Ordering::Release);
+                        }
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                if !self.notice.is_empty() {
+                    ui.label(RichText::new(&self.notice).color(Color32::from_rgb(196, 69, 40)));
+                }
             });
         }
         if self.connected {
