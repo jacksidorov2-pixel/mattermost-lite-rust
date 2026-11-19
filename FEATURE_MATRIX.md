@@ -2,12 +2,12 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.49 status |
+| Area | Current v0.50 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
 | Quick switcher (Ctrl+K) | New modal with case-insensitive channel and DM search, basic subsequence matches, keyboard Up/Down/Enter/Esc, unread/favorite/recency ranking; searches the loaded current team's channels and DMs locally without server requests |
-| Sidebar: channels, DMs, favorites, unread filter | Server custom categories support create/rename/delete and channel moves via right-click menu; preserve category ordering, metadata, collapse and unrelated channel assignments |
+| Sidebar: channels, DMs, favorites, unread filter | v0.50: category sort mode selector (manual/alphabetical/recent activity), and per-channel move up/down/to first/to last with server preservation of unrelated fields; custom category management and cross-category channel moves remain supported |
 | Chat posts and compose | v0.41: bounded previews of long posts, explicit full Markdown expansion; v0.40: compact contextual actions on hover; v0.39: optional Enter-to-send (legacy Ctrl+Enter default, Shift+Enter newline), Up in empty composer edits last own loaded post in current channel/thread; v0.38 grouped messages and bounded paging |
 | Composer keyboard preferences | v0.39: per-device non-secret Enter-to-send setting in native Display settings; Ctrl+Enter always available; edit last own post on Up with channel/thread scoping and focused inline editor |
 | Native Markdown selection formatting | Bold, italic, strikethrough and inline code wrap/unwarp selected text including Unicode; Ctrl+B and Ctrl+I; other toolbar items still insert snippets |
@@ -222,3 +222,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Detect standalone mass mentions (avoid email addresses and longer usernames) before an immediate send in a channel or thread, and ask for confirmation. Approval expires after the attempted send and is bound to the exact channel, root ID and message text.
 - Changing or leaving the draft cancels the pending dialog; no server calls or new polling are involved until the actual message is sent.
 - Conservative detection may warn on mentions included in quoted/code Markdown; scheduled messages have separate server-owned sending semantics. See PARITY_V049.md.
+
+## v0.50 — sidebar sorting and channel order
+- Category header menus expose server-owned sorting (manual, alphabetic, recent) for editable categories; the Direct Messages category supports alpha/recent only.
+- Right-click channel or a DM in a personal category to move it up/down or to the top/bottom. The endpoint updates the user's sidebar, changes only the affected category to manual order and preserves all server-supplied properties and other categories.
+- Sorting/reordering are disabled while the unread-only or name filter is active to avoid moving a hidden channel. Managed categories cannot be modified.
+- API writes re-fetch the current category list and only update after server acceptance; errors do not change the local order. Added validation/tests for bounds, managed protections, unknown fields, sorting and category preservation.
+- Drag-and-drop gestures, large-account UX testing and live server compatibility remain open; see PARITY_V050.md.
