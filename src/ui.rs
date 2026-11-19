@@ -131,6 +131,7 @@ pub struct LiteApp {
     account_desktop: String, account_email: String, account_push: String,
     account_nickname: String, account_position: String,
     compact_messages: bool, compact_post_actions: bool,
+    collapse_long_messages: bool, expanded_posts: crate::long_posts::ExpandedPosts,
     hovered_post_id: String, show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -285,6 +286,8 @@ impl Default for LiteApp {
             account_nickname: String::new(), account_position: String::new(),
             compact_messages: preferences.compact_messages,
             compact_post_actions: preferences.compact_post_actions,
+            collapse_long_messages: preferences.collapse_long_messages,
+            expanded_posts: crate::long_posts::ExpandedPosts::default(),
             hovered_post_id: String::new(),
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
@@ -1101,6 +1104,7 @@ impl LiteApp {
             zoom_factor: self.zoom_factor,
             compact_messages: self.compact_messages,
             compact_post_actions: self.compact_post_actions,
+            collapse_long_messages: self.collapse_long_messages,
             enter_to_send: self.enter_to_send,
             show_image_previews: self.show_image_previews,
             show_system_messages: self.show_system_messages,
@@ -1951,6 +1955,7 @@ impl LiteApp {
                     self.editing_text.clear();
                     self.editing_focus_pending = false;
                     self.hovered_post_id.clear();
+                    self.expanded_posts.clear();
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2242,6 +2247,7 @@ impl LiteApp {
             self.editing_text.clear();
             self.editing_focus_pending = false;
             self.hovered_post_id.clear();
+            self.expanded_posts.clear();
         }
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
@@ -2491,6 +2497,7 @@ impl LiteApp {
         self.editing_text.clear();
         self.editing_focus_pending = false;
         self.hovered_post_id.clear();
+        self.expanded_posts.clear();
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -3708,9 +3715,29 @@ impl LiteApp {
                                 if ui.small_button("Сохранить").clicked() { action = Some(Action::Save(post.id.clone())); }
                                 if ui.small_button("Отмена").clicked() { action = Some(Action::CancelEdit); }
                             });
+                        } else if self.collapse_long_messages
+                            && crate::long_posts::should_fold(&post.message) {
+                            if self.expanded_posts.is_expanded(&post.id) {
+                                // Full, untouched Markdown only on demand.
+                                self.show_post_markdown(ui, &post.message);
+                                if ui.small_button("Свернуть сообщение").clicked() {
+                                    self.expanded_posts.toggle(&post.id);
+                                }
+                            } else {
+                                // Deliberately plain text: truncating CommonMark
+                                // may cut links, fences and formatting mid-token.
+                                // All files/reactions/actions remain below.
+                                let teaser = crate::long_posts::preview(&post.message);
+                                ui.label(RichText::new(teaser).size(12.5))
+                                    .on_hover_text("Краткий текст без Markdown. "
+                                        .to_owned()
+                                        + "Полная разметка и ссылки доступны после раскрытия.");
+                                if ui.small_button("Показать полностью").clicked() {
+                                    self.expanded_posts.toggle(&post.id);
+                                }
+                            }
                         } else {
-                            // Render Markdown with clickable links, lists, bold/italic and code blocks.
-                            // Remote image fetching is disabled at compile time.
+                            // Full Markdown rendering, including clickable links.
                             self.show_post_markdown(ui, &post.message);
                         }
                         if grouped && post.edit_at > 0 {
@@ -4969,6 +4996,12 @@ impl LiteApp {
                                 "Компактное отображение сообщений");
                             ui.checkbox(&mut self.compact_post_actions,
                                 "Скрывать дополнительные действия до наведения на сообщение");
+                            ui.checkbox(&mut self.collapse_long_messages,
+                                "Сворачивать длинные сообщения");
+                            ui.weak("Длинные сообщения показываются кратко до раскрытия; "
+                                .to_owned()
+                                + "полный Markdown, ссылки и содержимое доступны по кнопке «Показать полностью». "
+                                + "Вложения, реакции и действия остаются на месте.");
                             ui.weak("Реакции и меню «…» остаются доступными всегда. "
                                 .to_owned()
                                 + "Ответ, изменение и удаление есть в меню «…», "
