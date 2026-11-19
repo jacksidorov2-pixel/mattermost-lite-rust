@@ -36,6 +36,7 @@ pub fn unread_badge(unread: i64, mentions: i64) -> Option<UnreadBadge> {
 pub fn same_author_group(previous_author: &str, previous_at: i64,
     current_author: &str, current_at: i64, same_day: bool) -> bool {
     same_day && !previous_author.is_empty()
+        && previous_at > 0 && current_at > 0
         && previous_author == current_author
         && current_at >= previous_at
         && current_at.saturating_sub(previous_at) <= GROUP_WINDOW_MS
@@ -55,6 +56,8 @@ mod tests {
         assert!(!same_author_group("a", previous, "a", previous - 1, true));
         assert!(!same_author_group("a", previous, "a", previous + 1, false));
         assert!(!same_author_group("", previous, "", previous + 1, true));
+        assert!(!same_author_group("a", 0, "a", 0, true));
+        assert!(!same_author_group("a", i64::MAX, "a", i64::MIN, true));
     }
 
     #[test]
