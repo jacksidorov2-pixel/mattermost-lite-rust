@@ -1950,6 +1950,7 @@ impl LiteApp {
                     self.editing_id.clear();
                     self.editing_text.clear();
                     self.editing_focus_pending = false;
+                    self.hovered_post_id.clear();
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2240,6 +2241,7 @@ impl LiteApp {
             self.editing_id.clear();
             self.editing_text.clear();
             self.editing_focus_pending = false;
+            self.hovered_post_id.clear();
         }
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
