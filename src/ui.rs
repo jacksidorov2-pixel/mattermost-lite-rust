@@ -1943,6 +1943,9 @@ impl LiteApp {
                 }
                 Event::Disconnected => {
                     self.persist_drafts(true);
+                    self.editing_id.clear();
+                    self.editing_text.clear();
+                    self.editing_focus_pending = false;
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2229,6 +2232,11 @@ impl LiteApp {
 
     fn switch_thread(&mut self, root: String) {
         self.stash_thread_draft();
+        if self.thread_id != root {
+            self.editing_id.clear();
+            self.editing_text.clear();
+            self.editing_focus_pending = false;
+        }
         self.thread_id = root;
         self.thread_draft = if self.thread_id.is_empty() { String::new() }
             else { self.thread_drafts.get(&self.thread_draft_key())
@@ -2473,6 +2481,9 @@ impl LiteApp {
 
     fn open_channel(&mut self, id: String) {
         if self.channel_id == id { self.nav_skip_record = false; return; }
+        self.editing_id.clear();
+        self.editing_text.clear();
+        self.editing_focus_pending = false;
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
