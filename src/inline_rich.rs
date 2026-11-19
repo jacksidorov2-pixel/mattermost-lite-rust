@@ -33,7 +33,7 @@ fn complicated_markdown_line(line: &str) -> bool {
     // list, link, quote, image, escaped text, or indented code.
     let nested_code = line.len() - trimmed.len() >= 4;
     nested_code
-        || trimmed.starts_with("# ") || trimmed.starts_with("## ")
+        || (trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' '))
         || trimmed.starts_with('>')
         || trimmed.starts_with("- ") || trimmed.starts_with("* ")
         || trimmed.starts_with("+ ")
@@ -41,7 +41,7 @@ fn complicated_markdown_line(line: &str) -> bool {
         || trimmed.starts_with("~~~") || trimmed.starts_with("\x60\x60\x60")
         || trimmed.starts_with("1. ") || trimmed.starts_with("1) ")
         || line.contains("http://") || line.contains("https://")
-        || line.contains(['[', ']', '|', '<', '>', '\\', '\t'])
+        || line.contains(&['[', ']', '|', '<', '>', '\\', '\t'][..])
         || line.ends_with("  ")
 }
 fn push_text(parts: &mut Vec<Part>, buffer: &mut String, style: InlineStyle) {
