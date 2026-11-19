@@ -3,7 +3,7 @@ use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use crate::{color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
+use crate::{clipboard_image::{ClipboardCapture, CaptureResult}, color_emoji::{self, ColoredEmojiCache}, ui_preferences::{self, UiPreferences}, system_tray::{SystemTray, TrayAction}, draft_store::{DraftStore, Response as DraftResponse}, font_support, local_preview::{self, LocalPreviewer}, native_icons::{self, Icon as UiIcon}, emoji_media::{shortcode_candidates, inline_segments, Segment}, api::{Authentication, FOLLOWED_THREADS_PAGE_SIZE, FOLLOWED_THREADS_MAX_PAGES}, model::{Channel, ChannelMember, Post, PostReaction, Team, User, SidebarCategory, FollowedThread, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}, worker::{Command, Event, Worker}};
 
 // Palette derived from an end-user screenshot of the original dark desktop client.
 const TOP: Color32 = Color32::from_rgb(41, 62, 73);
@@ -101,6 +101,9 @@ pub struct LiteApp {
     draft: String, thread_draft: String, drafts: HashMap<String, String>,
     thread_drafts: HashMap<String, String>,
     pending_attachments: HashMap<String, Vec<PathBuf>>,
+    clipboard_capture: ClipboardCapture,
+    clipboard_pending: bool, clipboard_epoch: u64,
+    clipboard_owned: HashMap<PathBuf, tempfile::TempPath>,
     local_previewer: LocalPreviewer,
     local_preview_textures: HashMap<PathBuf, egui::TextureHandle>,
     local_preview_requested: HashSet<PathBuf>,
@@ -247,6 +250,9 @@ impl Default for LiteApp {
             unread_only: false, sections: [true, true, true],
             draft: String::new(), thread_draft: String::new(), drafts: HashMap::new(),
             thread_drafts: HashMap::new(), pending_attachments: HashMap::new(),
+            clipboard_capture: ClipboardCapture::start(),
+            clipboard_pending: false, clipboard_epoch: 0,
+            clipboard_owned: HashMap::new(),
             local_previewer: LocalPreviewer::start(),
             local_preview_textures: HashMap::new(),
             local_preview_requested: HashSet::new(),
@@ -1157,6 +1163,9 @@ impl LiteApp {
                     self.mfa_phase = false;
                     self.password.clear(); self.otp.clear(); self.token.clear();
                     self.me = username; self.my_id = user_id;
+                    self.clipboard_epoch = self.clipboard_epoch.wrapping_add(1);
+                    self.clipboard_pending = false;
+                    self.clipboard_owned.clear();
                     self.my_handle = handle; self.notice.clear();
                     self.account_user = None; self.account_error.clear();
                     self.account_saving = false; self.account_loading = false;
@@ -1949,6 +1958,9 @@ impl LiteApp {
                     self.category_title_input.clear(); self.category_delete_confirm = None;
                     self.favorites.clear(); self.saved_ids.clear(); self.drafts.clear();
                     self.thread_drafts.clear(); self.pending_attachments.clear();
+                    self.clipboard_owned.clear();
+                    self.clipboard_epoch = self.clipboard_epoch.wrapping_add(1);
+                    self.clipboard_pending = false;
                     self.local_preview_textures.clear();
                     self.local_preview_failed.clear();
                     self.local_preview_requested.clear();
@@ -2536,11 +2548,86 @@ impl LiteApp {
         self.command(Command::LoadScheduledPosts(team));
     }
 
+    fn stage_clipboard_image(&mut self, context: String, file: tempfile::TempPath) {
+        if !self.connected {
+            return;
+        }
+        if self.active_upload.as_ref().is_some_and(|upload| upload.context == context) {
+            self.notice = "Заверши отправку, прежде чем добавлять скриншот в этот черновик".into();
+            return;
+        }
+        if !self.pending_attachments.contains_key(&context)
+            && self.pending_attachments.len() >= 24 {
+            self.notice = "Слишком много черновиков с вложениями".into();
+            return;
+        }
+        let path = file.to_path_buf();
+        let valid = std::fs::metadata(&path).ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() > 0
+                && meta.len() <= 8 * 1024 * 1024);
+        if !valid {
+            self.notice = "Временный PNG отсутствует или превышает 8 МиБ".into();
+            return;
+        }
+        let staged = self.pending_attachments.entry(context.clone()).or_default();
+        if staged.len() >= 5 {
+            self.notice = "Максимум 5 вложений в одном сообщении".into();
+            return;
+        }
+        if staged.contains(&path) {
+            return;
+        }
+        staged.push(path.clone());
+        self.clipboard_owned.insert(path, file);
+        self.notice = if context == self.attachment_key(false)
+            || context == self.attachment_key(true) {
+            "Скриншот добавлен в черновик. Нажми «Отправить», когда будешь готов.".into()
+        } else {
+            "Скриншот добавлен в исходный черновик. Вернись к диалогу для просмотра.".into()
+        };
+    }
+
+    fn poll_clipboard_images(&mut self, ctx: &egui::Context) {
+        for _ in 0..3 {
+            let Some(result) = self.clipboard_capture.next() else { break };
+            match result {
+                CaptureResult::Image { generation, context, file } => {
+                    if generation == self.clipboard_epoch && self.connected {
+                        self.clipboard_pending = false;
+                        self.stage_clipboard_image(context, file);
+                        ctx.request_repaint();
+                    }
+                    // Old-session captures are dropped here, securely removing PNGs.
+                }
+                CaptureResult::Empty { generation, explicit } => {
+                    if generation == self.clipboard_epoch {
+                        self.clipboard_pending = false;
+                        if explicit {
+                            self.notice = "В буфере обмена нет изображения. Для текста используй обычный Ctrl+V.".into();
+                        }
+                    }
+                }
+                CaptureResult::Failed { generation, message } => {
+                    if generation == self.clipboard_epoch {
+                        self.clipboard_pending = false;
+                        self.notice = message.into();
+                    }
+                }
+            }
+        }
+        if self.clipboard_pending {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
     fn poll_local_previews(&mut self, ctx: &egui::Context) {
         // Unstage / logout evicts textures, including paths no longer visible.
         // Never store absolute paths or decoded image data on disk.
         let staged: HashSet<PathBuf> = self.pending_attachments.values()
             .flat_map(|paths| paths.iter().cloned()).collect();
+        // Clean up only files owned by this application. Keep them alive while
+        // staging; a successful send or explicit unstage releases TempPath.
+        self.clipboard_owned.retain(|path, _| staged.contains(path));
         self.local_preview_textures.retain(|path, _| staged.contains(path));
         self.local_preview_failed.retain(|path| staged.contains(path));
 
@@ -3860,6 +3947,8 @@ impl LiteApp {
         let mut schedule = false;
         let mut attach = false;
         let mut open_emoji = false;
+        let mut paste_image = false;
+        let mut explicit_paste = false;
         let mut active = false;
         let mut edited = false;
         let mut insert: Option<&'static str> = None;
@@ -3878,6 +3967,12 @@ impl LiteApp {
                 active = editor_response.has_focus();
                 edited = editor_response.changed();
                 if active && !pending {
+                    // Clipboard text is still handled by egui TextEdit. When
+                    // an image is present, the separate worker stages a PNG.
+                    paste_image = ui.input(|input| input.raw.events.iter().any(|event|
+                        matches!(event, egui::Event::Key {
+                            key: egui::Key::V, pressed: true, modifiers, ..
+                        } if modifiers.ctrl && !modifiers.alt && !modifiers.shift)));
                     for (key, snippet) in [
                         (egui::Key::B, "**жирный текст**"),
                         (egui::Key::I, "*курсив*"),
@@ -3903,6 +3998,11 @@ impl LiteApp {
                         }
                     }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    if ui.add_enabled(!pending, egui::Button::new("Скриншот"))
+                        .on_hover_text("Вставить изображение из буфера обмена (Ctrl+V)").clicked() {
+                        paste_image = true;
+                        explicit_paste = true;
+                    }
                     if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
                         .on_hover_text("Вставить эмодзи в сообщение").clicked() {
                         open_emoji = true;
@@ -3928,6 +4028,15 @@ impl LiteApp {
                     });
                 });
             });
+        if paste_image && !self.clipboard_pending {
+            if self.clipboard_capture.request(
+                self.clipboard_epoch, context.clone(), explicit_paste) {
+                self.clipboard_pending = true;
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            } else if explicit_paste {
+                self.notice = "Загрузка скриншота уже выполняется".into();
+            }
+        }
         // One preview row per file, without reading file contents into UI memory.
         let mut remove_attachment = None;
         if !attachments.is_empty() {
@@ -3970,7 +4079,10 @@ impl LiteApp {
         }
         if let Some(index) = remove_attachment {
             if let Some(files) = self.pending_attachments.get_mut(&context) {
-                if index < files.len() { files.remove(index); }
+                if index < files.len() {
+                    let removed = files.remove(index);
+                    self.clipboard_owned.remove(&removed);
+                }
                 if files.is_empty() { self.pending_attachments.remove(&context); }
             }
         }
@@ -5884,6 +5996,7 @@ impl eframe::App for LiteApp {
             self.hide_to_tray(ctx);
         }
         self.events(ctx);
+        self.poll_clipboard_images(ctx);
         self.poll_local_previews(ctx);
         self.typing_users.retain(|_, (_, _, at)|
             at.elapsed() < Duration::from_secs(6));
