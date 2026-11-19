@@ -1,9 +1,10 @@
-use std::{collections::{HashMap, HashSet}, time::Duration, path::{Path, PathBuf}, io::Read};
+use std::{collections::{HashMap, HashSet}, time::Duration, path::{Path, PathBuf}, io::Read,
+    sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, Url};
 use serde::{de::DeserializeOwned, Serialize, Deserialize};
 use serde_json::json;
-use crate::model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo};
+use crate::{upload_stream::{self, ProgressSink}, model::{Channel, ChannelMember, Team, Post, PostsPage, Preference, User, UserStatus, SidebarCategory, OrderedSidebarCategories, FollowedThread, FollowedThreadsPage, CustomEmoji, ChannelBookmark, ScheduledPost, FileInfo}};
 
 /// Build a single atomic category update without dropping server-owned
 /// fields (sorting options, etc.) or changing unrelated assignments.
@@ -1209,34 +1210,70 @@ impl Api {
         self.send_post_with_files(channel_id, "", root_id, &[source.to_path_buf()])
     }
 
-    /// Upload files together, then create ONE post containing the files and draft text.
-    /// reqwest blocking multipart streams opened files; no file bytes are cached in the UI.
+    /// Upload files together and create ONE post; never cache entire files.
+    /// Existing single-file API consumers use this non-interactive wrapper.
     pub fn send_post_with_files(&self, channel_id: &str, message: &str,
         root_id: Option<&str>, paths: &[PathBuf]) -> Result<()> {
+        self.send_post_with_files_reported(channel_id, message, root_id, paths,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_, _| {}), &|| {})
+    }
+
+    /// Reports bytes consumed by reqwest, not bytes acknowledged by Mattermost.
+    /// A cancel before /posts guarantees the draft is never published.
+    /// After publishing begins, cancellation is intentionally disabled in the UI:
+    /// a network timeout must not be reported as a successful cancellation.
+    pub fn send_post_with_files_reported(&self, channel_id: &str, message: &str,
+        root_id: Option<&str>, paths: &[PathBuf], cancelled: Arc<AtomicBool>,
+        progress: ProgressSink, on_publishing: &dyn Fn()) -> Result<()> {
         safe_file_id(channel_id)?;
         if let Some(root) = root_id { safe_file_id(root)?; }
-        if paths.is_empty() {
-            return self.send_post(channel_id, message, root_id);
-        }
-        validate_attachment_paths(paths)?;
         if message.len() > 16 * 1024 {
             bail!("Текст сообщения должен быть не длиннее 16 КиБ");
         }
+        if cancelled.load(Ordering::Acquire) { bail!("Загрузка отменена"); }
+        if paths.is_empty() {
+            on_publishing();
+            return self.send_post(channel_id, message, root_id);
+        }
+        validate_attachment_paths(paths)?;
+        let total = paths.iter().try_fold(0u64, |sum, path| -> Result<u64> {
+            Ok(sum.saturating_add(std::fs::metadata(path)?.len()))
+        })?;
+        let current = Arc::new(AtomicU64::new(0));
+        (progress)(0, total);
         let mut form = reqwest::blocking::multipart::Form::new()
             .text("channel_id", channel_id.to_owned());
         for path in paths {
-            form = form.file("files", path)
-                .context("Не удалось подготовить вложение")?;
+            if cancelled.load(Ordering::Acquire) { bail!("Загрузка отменена"); }
+            let size = std::fs::metadata(path)
+                .context("Не удалось прочитать размер вложения")?.len();
+            let name = path.file_name().and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| anyhow!("Неверное имя файла вложения"))?;
+            // Multipart Part streams File in small chunks. Its explicit length
+            // avoids buffering and ensures the server sees the right part size.
+            let reader = upload_stream::open_file(path, Arc::clone(&cancelled),
+                Arc::clone(&current), total, Arc::clone(&progress))
+                .context("Не удалось открыть вложение")?;
+            let part = reqwest::blocking::multipart::Part::reader_with_length(reader, size)
+                .file_name(name.to_owned());
+            form = form.part("files", part);
         }
-        let upload: UploadResponse = response_ok(self.client.post(self.url("/files"))
+        let response = self.client.post(self.url("/files"))
             .bearer_auth(&self.token).multipart(form)
             .timeout(Duration::from_secs(240))
-            .send().context("Ошибка загрузки вложений")?)?
+            .send();
+        if cancelled.load(Ordering::Acquire) { bail!("Загрузка отменена"); }
+        let upload: UploadResponse = response_ok(response.context(
+            "Ошибка загрузки вложений")?)?
             .json().context("Некорректный ответ сервера при загрузке")?;
         let ids: Vec<String> = upload.file_infos.into_iter().map(|f| f.id).collect();
         if ids.len() != paths.len() || ids.iter().any(|id| safe_file_id(id).is_err()) {
             bail!("Сервер вернул неверное количество идентификаторов файлов");
         }
+        if cancelled.load(Ordering::Acquire) { bail!("Загрузка отменена"); }
+        on_publishing();
         let _: Post = self.post_json("/posts",
             &json!({"channel_id":channel_id, "message":message, "file_ids":ids,
                 "root_id":root_id.unwrap_or("")}))?;
