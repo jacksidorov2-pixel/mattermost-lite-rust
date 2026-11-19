@@ -6091,108 +6091,131 @@ impl LiteApp {
         }
         if !self.forward_source_id.is_empty() {
             let mut open = true;
-            egui::Window::new("Переслать сообщение в публичный канал")
-                .id(egui::Id::new("forward_message_window"))
-                .open(&mut open).default_width(480.0)
-                .min_width(340.0).resizable(true)
-                .collapsible(false).show(ctx, |ui| {
-                    ui.strong("Исходное сообщение");
+            let source_channel = self.channels.iter()
+                .find(|ch| ch.id == self.forward_source_channel).cloned();
+            let private_source = source_channel.as_ref()
+                .is_none_or(crate::message_forward::needs_privacy_confirmation);
+            let source_label = source_channel.as_ref()
+                .map(|ch| ch.label(&self.users, &self.my_id))
+                .unwrap_or_else(|| "Неизвестный источник".into());
+            egui::Window::new("Переслать сообщение")
+                .id(egui::Id::new("forward_message_window_v053"))
+                .open(&mut open).default_width(510.0)
+                .min_width(350.0).resizable(true).collapsible(false)
+                .show(ctx, |ui| {
+                    ui.strong(format!("Источник: {source_label}"));
                     ui.group(|ui| {
-                        ui.label(&self.forward_excerpt)
-                            .on_hover_text("Краткий предпросмотр. Полное исходное сообщение не копируется.");
+                        ui.label(&self.forward_excerpt);
                     });
-                    ui.weak("Будет опубликована ссылка на исходное сообщение, "
-                        .to_owned() + "а Mattermost сформирует предпросмотр по своим правилам доступа.");
+                    ui.weak("Передаётся копия текста с указанием автора. Прикреплённые файлы не копируются. Упоминания не вызывают повторные уведомления.");
                     ui.separator();
-                    ui.strong("Получатель · публичный канал той же команды");
+                    ui.strong("Выберите получателя");
                     ui.add_enabled(!self.forward_busy,
                         egui::TextEdit::singleline(&mut self.forward_filter)
-                            .hint_text("Найти канал…")
+                            .hint_text("Канал, имя человека или команда…")
                             .desired_width(f32::INFINITY));
                     let term = self.forward_filter.trim().to_lowercase();
                     let mut candidates: Vec<(String, String)> = self.channels.iter()
-                        .filter(|ch| ch.kind == "O"
-                            && ch.team_id == self.forward_source_team
-                            && ch.id != self.forward_source_channel)
-                        .map(|ch| (ch.id.clone(),
-                            ch.label(&self.users, &self.my_id)))
+                        .filter(|ch| ch.id != self.forward_source_channel
+                            && matches!(ch.kind.as_str(), "O" | "P" | "D" | "G"))
+                        .map(|ch| {
+                            let prefix = match ch.kind.as_str() {
+                                "P" => "🔒 ",
+                                "D" | "G" => "💬 ",
+                                _ => "# ",
+                            };
+                            let team = self.teams.iter().find(|team| team.id == ch.team_id)
+                                .map(|team| format!(" · {}", team.label()))
+                                .unwrap_or_default();
+                            (ch.id.clone(), format!("{prefix}{}{team}",
+                                ch.label(&self.users, &self.my_id)))
+                        })
                         .filter(|(_, label)| term.is_empty()
                             || label.to_lowercase().contains(&term))
-                        .take(60).collect();
-                    candidates.sort_by(|a, b| a.1.cmp(&b.1));
-                    egui::ScrollArea::vertical().max_height(175.0)
-                        .id_salt("forward_destination_list")
-                        .show(ui, |ui| {
+                        .collect();
+                    candidates.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+                    candidates.truncate(100);
+                    egui::ScrollArea::vertical().max_height(190.0)
+                        .id_salt("forward_destinations_v053").show(ui, |ui| {
                             for (id, label) in &candidates {
-                                ui.add_enabled(!self.forward_busy,
+                                if ui.add_enabled(!self.forward_busy,
                                     egui::RadioButton::new(self.forward_target_id == *id, label))
-                                    .on_hover_text("Выбрать канал для пересылки")
-                                    .clicked()
-                                    .then(|| { self.forward_target_id = id.clone(); });
+                                    .on_hover_text("Получатель должен иметь доступ к своему каналу")
+                                    .clicked() {
+                                    self.forward_target_id = id.clone();
+                                    self.forward_private_confirmed = false;
+                                }
                             }
                             if candidates.is_empty() {
-                                ui.weak("Подходящих публичных каналов не найдено.");
+                                ui.weak("Доступные получатели не найдены. Попробуйте другой запрос.");
                             }
                         });
+                    if let Some(target) = self.channels.iter()
+                        .find(|ch| ch.id == self.forward_target_id) {
+                        ui.label(format!("Выбран получатель: {}",
+                            target.label(&self.users, &self.my_id)));
+                    }
                     ui.separator();
                     ui.label("Комментарий (необязательно)");
                     ui.add_enabled(!self.forward_busy,
                         egui::TextEdit::multiline(&mut self.forward_comment)
-                            .desired_rows(3).desired_width(f32::INFINITY)
-                            .hint_text("Добавить контекст к пересылаемому сообщению…"));
-                    ui.small(format!("Комментарий: {} / {} байт",
+                            .desired_rows(2).desired_width(f32::INFINITY)
+                            .hint_text("Добавить контекст…"));
+                    ui.small(format!("{} / {} байт",
                         self.forward_comment.len(),
                         crate::message_forward::MAX_FORWARD_COMMENT_BYTES));
+                    if private_source {
+                        ui.colored_label(Color32::YELLOW,
+                            "Внимание: исходное сообщение из приватного канала или личной переписки. Получатели выбранного канала могут быть другими людьми.");
+                        ui.add_enabled(!self.forward_busy,
+                            egui::Checkbox::new(&mut self.forward_private_confirmed,
+                                "Подтверждаю раскрытие текста выбранному получателю"));
+                    }
                     if !self.forward_error.is_empty() {
                         ui.colored_label(Color32::YELLOW, &self.forward_error);
                     }
                     if self.forward_busy {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.weak("Проверяем разрешения и отправляем на сервер…");
+                            ui.weak("Проверяем разрешения и публикуем…");
                         });
                     }
-                    let valid_target = self.channels.iter().any(|ch|
-                        ch.id == self.forward_target_id
-                            && ch.kind == "O"
-                            && ch.team_id == self.forward_source_team
-                            && ch.id != self.forward_source_channel);
+                    let valid_target = source_channel.as_ref().is_some_and(|source|
+                        self.channels.iter().any(|target|
+                            target.id == self.forward_target_id
+                                && crate::message_forward::forwardable_target(source, target)));
                     ui.horizontal(|ui| {
                         if ui.add_enabled(!self.forward_busy && valid_target
-                            && self.forward_comment.trim().len()
+                            && (!private_source || self.forward_private_confirmed)
+                            && self.forward_comment.len()
                                 <= crate::message_forward::MAX_FORWARD_COMMENT_BYTES,
-                            egui::Button::new("Переслать"))
-                            .on_hover_text("Опубликовать permalink и комментарий в выбранном канале")
+                            egui::Button::new("Переслать текст"))
+                            .on_hover_text("Сервер проверит права на чтение исходного сообщения и запись получателю")
                             .clicked() {
-                            if let Err(err) = crate::message_forward::forwarded_message(
-                                &self.server, &self.forward_source_id, &self.forward_comment) {
-                                self.forward_error = err.into();
-                            } else {
-                                self.forward_busy = true;
-                                self.forward_error.clear();
-                                self.command(Command::ForwardPost {
-                                    source_post_id: self.forward_source_id.clone(),
-                                    source_channel_id: self.forward_source_channel.clone(),
-                                    target_channel_id: self.forward_target_id.clone(),
-                                    comment: self.forward_comment.clone(),
-                                });
-                            }
+                            self.forward_busy = true;
+                            self.forward_error.clear();
+                            self.command(Command::ForwardPost {
+                                source_post_id: self.forward_source_id.clone(),
+                                source_channel_id: self.forward_source_channel.clone(),
+                                target_channel_id: self.forward_target_id.clone(),
+                                comment: self.forward_comment.clone(),
+                                private_share_confirmed: self.forward_private_confirmed,
+                            });
                         }
                         if ui.add_enabled(!self.forward_busy,
                             egui::Button::new("Отмена")).clicked() {
                             self.forward_source_id.clear();
                             self.forward_comment.clear();
                             self.forward_error.clear();
+                            self.forward_private_confirmed = false;
                         }
                     });
-                    ui.weak("Частные каналы, личные и групповые диалоги пересылать нельзя. "
-                        .to_owned() + "Исходные вложения не копируются. "
-                        + "Для просмотра ссылки получателю нужны права доступа.");
                 });
             if !open && !self.forward_busy {
                 self.forward_source_id.clear();
                 self.forward_comment.clear();
                 self.forward_error.clear();
+                self.forward_private_confirmed = false;
             }
         }
         if !self.reminder_post_id.is_empty() {
