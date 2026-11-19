@@ -210,7 +210,7 @@ pub struct LiteApp {
     next_transfer_id: u64, active_upload: Option<UploadView>,
     editing_id: String, editing_text: String, delete_id: String,
     editing_focus_pending: bool, enter_to_send: bool,
-    notice: String, dark: bool,
+    notice: String, displayed_notice: String, notice_at: Instant, dark: bool,
     user_settings_open: bool, user_settings_tab: usize,
     account_user: Option<crate::model::User>,
     account_loading: bool, account_saving: bool,
@@ -380,7 +380,8 @@ impl Default for LiteApp {
             next_transfer_id: 0, active_upload: None,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             editing_focus_pending: false, enter_to_send: preferences.enter_to_send,
-            notice: String::new(), dark: preferences.dark,
+            notice: String::new(), displayed_notice: String::new(),
+            notice_at: Instant::now(), dark: preferences.dark,
             user_settings_open: false, user_settings_tab: 0,
             account_user: None, account_loading: false,
             account_saving: false, account_error: String::new(), account_notice: String::new(),
@@ -1213,6 +1214,7 @@ impl LiteApp {
             compact_post_actions: self.compact_post_actions,
             collapse_long_messages: self.collapse_long_messages,
             enter_to_send: self.enter_to_send,
+            enter_behavior_v052: true,
             show_image_previews: self.show_image_previews,
             show_system_messages: self.show_system_messages,
             show_avatars: self.show_avatars,
@@ -2569,7 +2571,7 @@ impl LiteApp {
                     }
                     self.last_draft_snapshot = self.draft_snapshot();
                     self.draft_ready = true;
-                    self.notice = "Черновики восстановлены (Windows DPAPI)".into();
+                    // Silent success; no persistent footer.
                 }
                 DraftResponse::Failed(message) => {
                     self.notice = message;
@@ -4439,121 +4441,6 @@ impl LiteApp {
                                 }
                             });
                         }
-                        ui.horizontal(|ui| {
-                            if post.is_pinned {
-                                ui.label(RichText::new("Закреплено").color(theme_color(self.dark, MUTED)).size(11.0));
-                            }
-                            if !thread && extra_actions && ui.small_button("Ответить").clicked() {
-                                action = Some(Action::Thread(if post.root_id.is_empty() {
-                                    post.id.clone()
-                                } else { post.root_id.clone() }));
-                            }
-                            ui.menu_button("Реакции", |ui| {
-                                for (symbol, id) in [
-                                    ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
-                                    ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
-                                ] {
-                                    let displayed = if font_support::emoji_supported(ui.ctx(), symbol) {
-                                        symbol.to_owned()
-                                    } else { format!(":{id}:") };
-                                    if ui.button(displayed).clicked() {
-                                        action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
-                                        ui.close_menu();
-                                    }
-                                }
-                                ui.separator();
-                                ui.add(egui::TextEdit::singleline(&mut self.reaction_input)
-                                    .hint_text("Имя эмодзи, например rocket").desired_width(185.0));
-                                if ui.button("Поставить реакцию").clicked() {
-                                    let emoji = self.reaction_input.trim().trim_matches(':').to_owned();
-                                    action = Some(Action::ReactEmoji(post.id.clone(), emoji));
-                                    self.reaction_input.clear();
-                                    ui.close_menu();
-                                }
-                                if ui.button("Каталог эмодзи…").clicked() {
-                                    action = Some(Action::EmojiPicker(post.id.clone()));
-                                    ui.close_menu();
-                                }
-                            });
-                            ui.menu_button("...", |ui| {
-                                let currently_saved = self.saved_ids.contains(&post.id);
-                                if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
-                                    action = Some(Action::Saved(post.id.clone(), !currently_saved));
-                                    ui.close_menu();
-                                }
-                                if ui.button(if post.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
-                                    action = Some(Action::Pin(post.id.clone(), !post.is_pinned));
-                                    ui.close_menu();
-                                }
-                                if ui.button("Скопировать ссылку").clicked() {
-                                    let link = format!("{}/_redirect/pl/{}", self.server.trim_end_matches('/'), post.id);
-                                    ui.ctx().copy_text(link);
-                                    ui.close_menu();
-                                }
-                                if ui.button("Пометить как непрочитанное").clicked() {
-                                    action = Some(Action::MarkUnread(post.id.clone()));
-                                    ui.close_menu();
-                                }
-                                if ui.button("Напомнить позже…").clicked() {
-                                    action = Some(Action::Remind(post.id.clone()));
-                                    ui.close_menu();
-                                }
-                                if !post.metadata.reactions.is_empty()
-                                    && ui.button("Кто поставил реакции…").clicked() {
-                                    action = Some(Action::ShowPostPeople(
-                                        post_people::from_post(post, PeopleKind::Reactions)));
-                                    ui.close_menu();
-                                }
-                                if self.channels.iter().any(|ch|
-                                    crate::message_forward::forwardable_source(post, ch))
-                                    && ui.button("Переслать в канал…").clicked() {
-                                    action = Some(Action::Forward {
-                                        post_id: post.id.clone(),
-                                        source_channel: post.channel_id.clone(),
-                                        preview: crate::message_forward::snippet(&post.message),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if ui.button("Цитировать в ответе").clicked() {
-                                    action = Some(Action::Quote(post.message.clone(), thread));
-                                    ui.close_menu();
-                                }
-                                if ui.button("Копировать текст").clicked() {
-                                    ui.ctx().copy_text(post.message.clone());
-                                    ui.close_menu();
-                                }
-                                // Keep all actions accessible without hover,
-                                // including for keyboard navigation and touch.
-                                if is_mine {
-                                    ui.separator();
-                                    if ui.button("Изменить сообщение").clicked() {
-                                        action = Some(Action::Edit(post.id.clone(), post.message.clone()));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Удалить сообщение").clicked() {
-                                        action = Some(Action::Delete(post.id.clone()));
-                                        ui.close_menu();
-                                    }
-                                }
-                                if !thread {
-                                    ui.separator();
-                                    if ui.button("Ответить в обсуждении").clicked() {
-                                        action = Some(Action::Thread(post.id.clone()));
-                                        ui.close_menu();
-                                    }
-                                }
-                                if ui.button("Каталог эмодзи…").clicked() {
-                                    action = Some(Action::EmojiPicker(post.id.clone()));
-                                    ui.close_menu();
-                                }
-                            });
-                            if is_mine && extra_actions {
-                                if ui.small_button("Изменить").clicked() {
-                                    action = Some(Action::Edit(post.id.clone(), post.message.clone()));
-                                }
-                                if ui.small_button("Удалить").clicked() { action = Some(Action::Delete(post.id.clone())); }
-                            }
-                        });
                         if self.delete_id == post.id {
                             ui.horizontal(|ui| {
                                 ui.colored_label(Color32::RED, "Удалить сообщение?");
@@ -4565,6 +4452,128 @@ impl LiteApp {
                         }
                     });
                 });
+                // Floating post actions never add a row to message layout.
+                if extra_actions {
+                    let position = egui::pos2(
+                        row.response.rect.right() - if thread { 125.0 } else { 145.0 },
+                        row.response.rect.top() + 1.0);
+                    egui::Area::new(egui::Id::new(("post_tools_v052", post.id.as_str())))
+                        .fixed_pos(position).order(egui::Order::Foreground)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::default().fill(theme_color(self.dark, SURFACE))
+                                .stroke(egui::Stroke::new(1.0, theme_color(self.dark, BORDER)))
+                                .inner_margin(egui::Margin::symmetric(3, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if !thread && extra_actions && ui.small_button("↩").on_hover_text("Ответить в обсуждении").clicked() {
+                                            action = Some(Action::Thread(if post.root_id.is_empty() {
+                                                post.id.clone()
+                                            } else { post.root_id.clone() }));
+                                        }
+                                        ui.menu_button("☺", |ui| {
+                                            for (symbol, id) in [
+                                                ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
+                                                ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
+                                            ] {
+                                                let displayed = if font_support::emoji_supported(ui.ctx(), symbol) {
+                                                    symbol.to_owned()
+                                                } else { format!(":{id}:") };
+                                                if ui.button(displayed).clicked() {
+                                                    action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            ui.separator();
+                                            ui.add(egui::TextEdit::singleline(&mut self.reaction_input)
+                                                .hint_text("Имя эмодзи, например rocket").desired_width(185.0));
+                                            if ui.button("Поставить реакцию").clicked() {
+                                                let emoji = self.reaction_input.trim().trim_matches(':').to_owned();
+                                                action = Some(Action::ReactEmoji(post.id.clone(), emoji));
+                                                self.reaction_input.clear();
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Каталог эмодзи…").clicked() {
+                                                action = Some(Action::EmojiPicker(post.id.clone()));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                        ui.menu_button("⋯", |ui| {
+                                            let currently_saved = self.saved_ids.contains(&post.id);
+                                            if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
+                                                action = Some(Action::Saved(post.id.clone(), !currently_saved));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button(if post.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
+                                                action = Some(Action::Pin(post.id.clone(), !post.is_pinned));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Скопировать ссылку").clicked() {
+                                                let link = format!("{}/_redirect/pl/{}", self.server.trim_end_matches('/'), post.id);
+                                                ui.ctx().copy_text(link);
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Пометить как непрочитанное").clicked() {
+                                                action = Some(Action::MarkUnread(post.id.clone()));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Напомнить позже…").clicked() {
+                                                action = Some(Action::Remind(post.id.clone()));
+                                                ui.close_menu();
+                                            }
+                                            if !post.metadata.reactions.is_empty()
+                                                && ui.button("Кто поставил реакции…").clicked() {
+                                                action = Some(Action::ShowPostPeople(
+                                                    post_people::from_post(post, PeopleKind::Reactions)));
+                                                ui.close_menu();
+                                            }
+                                            if self.channels.iter().any(|ch|
+                                                crate::message_forward::forwardable_source(post, ch))
+                                                && ui.button("Переслать в канал…").clicked() {
+                                                action = Some(Action::Forward {
+                                                    post_id: post.id.clone(),
+                                                    source_channel: post.channel_id.clone(),
+                                                    preview: crate::message_forward::snippet(&post.message),
+                                                });
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Цитировать в ответе").clicked() {
+                                                action = Some(Action::Quote(post.message.clone(), thread));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Копировать текст").clicked() {
+                                                ui.ctx().copy_text(post.message.clone());
+                                                ui.close_menu();
+                                            }
+                                            // Keep all actions accessible without hover,
+                                            // including for keyboard navigation and touch.
+                                            if is_mine {
+                                                ui.separator();
+                                                if ui.button("Изменить сообщение").clicked() {
+                                                    action = Some(Action::Edit(post.id.clone(), post.message.clone()));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Удалить сообщение").clicked() {
+                                                    action = Some(Action::Delete(post.id.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            if !thread {
+                                                ui.separator();
+                                                if ui.button("Ответить в обсуждении").clicked() {
+                                                    action = Some(Action::Thread(post.id.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            if ui.button("Каталог эмодзи…").clicked() {
+                                                action = Some(Action::EmojiPicker(post.id.clone()));
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    });
+            
+                                });
+                        });
+                }
                 if !thread && self.history_anchor.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Min));
                     self.history_anchor = None;
@@ -4947,11 +4956,6 @@ impl LiteApp {
                 }
             }
         }
-        let editor_bytes = if thread { self.thread_draft.len() } else { self.draft.len() };
-        if editor_bytes > crate::draft_store::MAX_TEXT_BYTES {
-            ui.colored_label(Color32::YELLOW,
-                "Черновик длиннее 32 КиБ: текст останется в редакторе, но не сохранится между запусками");
-        }
         let mention_context = self.attachment_key(thread);
         if active && !pending {
             let text = if thread { &self.thread_draft } else { &self.draft };
@@ -5200,20 +5204,20 @@ impl LiteApp {
                 });
                 let posts = std::mem::take(&mut self.posts);
                 let mut action = None;
-                // Reserve enough vertical room for a wrapped formatting
-                // toolbar, send row and autocomplete even in compact windows.
-                let height = (ui.available_height() - 208.0).max(85.0);
-                ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                    action = self.posts_view(ui, &posts, false);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    self.composer(ui, false);
+                    if let Some(text) = self.typing_label("") {
+                        ui.label(RichText::new(text).size(11.0)
+                            .color(theme_color(self.dark, MUTED)));
+                    }
+                    let remaining = ui.available_size();
+                    ui.allocate_ui_with_layout(remaining,
+                        egui::Layout::top_down(egui::Align::Min), |ui| {
+                            action = self.posts_view(ui, &posts, false);
+                        });
                 });
                 self.posts = posts;
                 if let Some(action) = action { self.act(action); }
-                if let Some(text) = self.typing_label("") {
-                    ui.label(RichText::new(text).size(11.0)
-                        .color(theme_color(self.dark, MUTED)));
-                }
-                ui.add_space(6.0);
-                self.composer(ui, false);
             });
     }
 
@@ -5308,20 +5312,20 @@ impl LiteApp {
                         .color(theme_color(self.dark, MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
                     let mut action = None;
-                    // The narrow thread panel wraps formatting tools into
-                    // multiple rows; never clip its Send button at the bottom.
-                    let height = (ui.available_height() - 218.0).max(80.0);
-                    ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
-                        action = self.posts_view(ui, &posts, true);
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        self.composer(ui, true);
+                        if let Some(text) = self.typing_label(&self.thread_id) {
+                            ui.label(RichText::new(text).size(11.0)
+                                .color(theme_color(self.dark, MUTED)));
+                        }
+                        let remaining = ui.available_size();
+                        ui.allocate_ui_with_layout(remaining,
+                            egui::Layout::top_down(egui::Align::Min), |ui| {
+                                action = self.posts_view(ui, &posts, true);
+                            });
                     });
                     self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
-                    if let Some(text) = self.typing_label(&self.thread_id) {
-                        ui.label(RichText::new(text).size(11.0)
-                            .color(theme_color(self.dark, MUTED)));
-                    }
-                    ui.add_space(6.0);
-                    self.composer(ui, true);
                 }
             });
     }
@@ -5727,10 +5731,7 @@ impl LiteApp {
                                 .to_owned()
                                 + "полный Markdown, ссылки и содержимое доступны по кнопке «Показать полностью». "
                                 + "Вложения, реакции и действия остаются на месте.");
-                            ui.weak("Реакции и меню «…» остаются доступными всегда. "
-                                .to_owned()
-                                + "Ответ, изменение и удаление есть в меню «…», "
-                                + "даже если сообщение не выделено мышью.");
+                            ui.weak("Реакции, ответ и меню ⋯ показываются при наведении на сообщение.");
                             ui.separator();
                             ui.heading("Редактор сообщений");
                             ui.checkbox(&mut self.enter_to_send,
@@ -7263,8 +7264,10 @@ impl eframe::App for LiteApp {
             ctx.set_zoom_factor(self.zoom_factor);
         }
         ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-        if !self.notice.is_empty() || self.active_upload.is_some() {
-            egui::TopBottomPanel::bottom("notification").show(ctx, |ui| {
+        if self.active_upload.is_some() {
+            egui::TopBottomPanel::bottom("notification")
+                .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(8, 4)))
+                .show(ctx, |ui| {
                 if let Some(upload) = self.active_upload.as_mut() {
                     ui.horizontal(|ui| {
                         let fraction = if upload.total == 0 { 0.0 } else {
@@ -7290,10 +7293,31 @@ impl eframe::App for LiteApp {
                     });
                     ui.ctx().request_repaint_after(Duration::from_millis(100));
                 }
-                if !self.notice.is_empty() {
-                    ui.label(RichText::new(&self.notice).color(Color32::from_rgb(196, 69, 40)));
-                }
             });
+        }
+        if self.notice != self.displayed_notice {
+            self.displayed_notice = self.notice.clone();
+            self.notice_at = Instant::now();
+        }
+        if !self.notice.is_empty() && self.notice_at.elapsed() < Duration::from_secs(6) {
+            let mut dismiss = false;
+            egui::Area::new(egui::Id::new("status_toast_v052"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-14.0, 50.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::default().fill(theme_color(self.dark, SURFACE))
+                        .stroke(egui::Stroke::new(1.0, theme_color(self.dark, BORDER)))
+                        .inner_margin(egui::Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(self.notice.chars().take(180)
+                                    .collect::<String>()).size(11.0));
+                                if ui.small_button("×").clicked() { dismiss = true; }
+                            });
+                        });
+                });
+            ctx.request_repaint_after(Duration::from_millis(300));
+            if dismiss { self.notice.clear(); }
         }
         if self.connected {
             self.top_bar(ctx);

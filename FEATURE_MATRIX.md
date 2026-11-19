@@ -239,3 +239,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 ### v0.51 sidebar sort rendering refinement
 - The native sidebar renders alpha/recent sorting from category mode and currently loaded channel names/last_post_at; for equal recency timestamps it preserves server-stored relative order. Empty server mode follows Mattermost defaults (Channels: alpha, DMs: recent).
 - To avoid changing a list whose visual order differs from its stored manual channel_ids, drag and per-row manual ordering controls require explicit Manual sorting. No extra server polling or persistent memory.
+
+## v0.52 — composer Enter, hover toolbar and layout fixes
+- Enter sends by default (Shift+Enter newline; Ctrl+Enter supported); migrate the old default-off persisted preference once, preserve explicit opt-out in new settings.
+- Message toolbar (reaction, reply and More) appears as a floating control only on hovered posts, without a permanently allocated row.
+- Channel and thread composers anchor to the bottom and history uses remaining height, removing fixed 208/218px dead space.
+- Hide oversized-draft warning under composer and success toast for restored drafts. Temporary neutral notifications appear near top right; bottom panel is reserved for active file uploads.
+- Windows GUI verification required. See PARITY_V052.md.
