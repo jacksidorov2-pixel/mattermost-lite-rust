@@ -246,3 +246,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Channel and thread composers anchor to the bottom and history uses remaining height, removing fixed 208/218px dead space.
 - Hide oversized-draft warning under composer and success toast for restored drafts. Temporary neutral notifications appear near top right; bottom panel is reserved for active file uploads.
 - Windows GUI verification required. See PARITY_V052.md.
+
+## v0.53: Cross-channel forwarding
+- Explicitly confirmed text forwarding from public/private channels or DMs to any other joined channel or DM, including across teams. Source and destination are authenticated; user permissions enforced by server. Full text is quoted, attachments are not copied, and recipients are warned in the confirmation step.
+
+### v0.53 — Markdown editor correction
+- Formatting commands use Unicode-safe character offsets and selection state; formatting inserts at caret instead of appending at end. Links use selected text as label; list/quote can transform the selected lines.
+- Toolbar operations restore focus to the editor; no background processing, network calls or extra cached text.

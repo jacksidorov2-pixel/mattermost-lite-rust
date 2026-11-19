@@ -198,6 +198,7 @@ pub struct LiteApp {
     forward_source_team: String, forward_excerpt: String,
     forward_target_id: String, forward_filter: String,
     forward_comment: String, forward_busy: bool, forward_error: String,
+    forward_confirmed: bool,
     sending: bool, sending_thread: bool,
     broadcast_pending: Option<BroadcastConfirmation>,
     broadcast_approved: Option<BroadcastConfirmation>,
@@ -370,6 +371,7 @@ impl Default for LiteApp {
             forward_source_team: String::new(), forward_excerpt: String::new(),
             forward_target_id: String::new(), forward_filter: String::new(),
             forward_comment: String::new(), forward_busy: false, forward_error: String::new(),
+            forward_confirmed: false,
             sending: false, sending_thread: false,
             broadcast_pending: None, broadcast_approved: None,
             compose_priority: ComposePriority::default(), priority_channel: String::new(),
@@ -650,6 +652,34 @@ fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursor
         range.secondary.index += count;
     }
     true
+}
+
+
+/// Insert the chosen Markdown formatting at the cursor instead of appending to
+/// the end of the post. Character offsets keep Cyrillic text and emoji intact.
+/// Selected text becomes the label/content of lists, quotes and hyperlinks.
+fn insert_markdown_at_selection(draft: &mut String,
+    start_char: usize, end_char: usize, snippet: &str) -> Option<usize> {
+    if start_char > end_char || end_char > draft.chars().count() { return None; }
+    let byte = |text: &str, n: usize| text.char_indices().nth(n)
+        .map(|(i, _)| i).unwrap_or(text.len());
+    let start = byte(draft, start_char);
+    let end = byte(draft, end_char);
+    let selected = draft[start..end].to_owned();
+    let replacement = if selected.is_empty() { snippet.to_owned() }
+        else {
+            match snippet {
+                "[ссылка](https://)" => format!("[{selected}](https://)"),
+                "\n- пункт списка" => selected.split('\n')
+                    .map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n"),
+                "\n> цитата" => selected.split('\n')
+                    .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
+                _ => snippet.to_owned(),
+            }
+        };
+    let new_index = start_char + replacement.chars().count();
+    draft.replace_range(start..end, &replacement);
+    Some(new_index)
 }
 
 /// Compose-only picker targets cannot collide with Mattermost post IDs
@@ -2154,9 +2184,10 @@ impl LiteApp {
                         self.forward_source_id.clear();
                         self.forward_comment.clear();
                         self.forward_error.clear();
+                        self.forward_confirmed = false;
                         let label = self.channels.iter().find(|c| c.id == target_channel_id)
                             .map(|ch| ch.label(&self.users, &self.my_id))
-                            .unwrap_or_else(|| "выбранный публичный канал".into());
+                            .unwrap_or_else(|| "выбранную переписку".into());
                         self.notice = format!("Сообщение успешно переслано в {label}");
                     }
                 }
@@ -3137,7 +3168,7 @@ impl LiteApp {
             }
             Action::Forward { post_id, source_channel, preview } => {
                 let choice = self.channels.iter()
-                    .find(|ch| ch.id == source_channel && ch.kind == "O")
+                    .find(|ch| ch.id == source_channel)
                     .and_then(|source| {
                         self.channels.iter()
                             .find(|dest| crate::message_forward::forwardable_target(source, dest))
@@ -3153,8 +3184,9 @@ impl LiteApp {
                     self.forward_comment.clear();
                     self.forward_error.clear();
                     self.forward_busy = false;
+                    self.forward_confirmed = false;
                 } else {
-                    self.notice = "Пересылка доступна только между публичными каналами одной команды, в которых вы состоите".into();
+                    self.notice = "Нет другой доступной переписки для пересылки".into();
                 }
             }
             Action::ShowPostPeople(snapshot) => {
@@ -4528,7 +4560,7 @@ impl LiteApp {
                                             }
                                             if self.channels.iter().any(|ch|
                                                 crate::message_forward::forwardable_source(post, ch))
-                                                && ui.button("Переслать в канал…").clicked() {
+                                                && ui.button("Переслать…").clicked() {
                                                 action = Some(Action::Forward {
                                                     post_id: post.id.clone(),
                                                     source_channel: post.channel_id.clone(),
@@ -4893,20 +4925,33 @@ impl LiteApp {
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
             let mut formatted = false;
-            if let Some(delimiter) = markdown_delimiter(snippet) {
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
-                    if let Some(mut selection) = state.cursor.char_range() {
-                        formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
-                        if formatted {
-                            state.cursor.set_char_range(Some(selection));
-                            state.store(ui.ctx(), editor_id);
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                if let Some(mut selection) = state.cursor.char_range() {
+                    let start = selection.primary.index.min(selection.secondary.index);
+                    let end = selection.primary.index.max(selection.secondary.index);
+                    if start != end {
+                        if let Some(delimiter) = markdown_delimiter(snippet) {
+                            formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
                         }
+                    }
+                    if !formatted {
+                        if let Some(index) =
+                            insert_markdown_at_selection(draft, start, end, snippet) {
+                            selection.primary.index = index;
+                            selection.secondary.index = index;
+                            formatted = true;
+                        }
+                    }
+                    if formatted {
+                        state.cursor.set_char_range(Some(selection));
+                        state.store(ui.ctx(), editor_id);
                     }
                 }
             }
             if !formatted {
                 append_markdown_snippet(draft, snippet);
             }
+            ui.memory_mut(|m| m.request_focus(editor_id));
         }
         if open_slash_picker {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -6060,7 +6105,7 @@ impl LiteApp {
         }
         if !self.forward_source_id.is_empty() {
             let mut open = true;
-            egui::Window::new("Переслать сообщение в публичный канал")
+            egui::Window::new("Переслать сообщение")
                 .id(egui::Id::new("forward_message_window"))
                 .open(&mut open).default_width(480.0)
                 .min_width(340.0).resizable(true)
@@ -6070,18 +6115,17 @@ impl LiteApp {
                         ui.label(&self.forward_excerpt)
                             .on_hover_text("Краткий предпросмотр. Полное исходное сообщение не копируется.");
                     });
-                    ui.weak("Будет опубликована ссылка на исходное сообщение, "
-                        .to_owned() + "а Mattermost сформирует предпросмотр по своим правилам доступа.");
+                    ui.weak("Пересылается полный текст в виде цитаты, от вашего имени. "
+                        .to_owned() + "Вложения не копируются.");
                     ui.separator();
-                    ui.strong("Получатель · публичный канал той же команды");
+                    ui.strong("Получатель · канал или личная переписка");
                     ui.add_enabled(!self.forward_busy,
                         egui::TextEdit::singleline(&mut self.forward_filter)
                             .hint_text("Найти канал…")
                             .desired_width(f32::INFINITY));
                     let term = self.forward_filter.trim().to_lowercase();
                     let mut candidates: Vec<(String, String)> = self.channels.iter()
-                        .filter(|ch| ch.kind == "O"
-                            && ch.team_id == self.forward_source_team
+                        .filter(|ch| matches!(ch.kind.as_str(), "O" | "P" | "D" | "G")
                             && ch.id != self.forward_source_channel)
                         .map(|ch| (ch.id.clone(),
                             ch.label(&self.users, &self.my_id)))
@@ -6100,7 +6144,7 @@ impl LiteApp {
                                     .then(|| { self.forward_target_id = id.clone(); });
                             }
                             if candidates.is_empty() {
-                                ui.weak("Подходящих публичных каналов не найдено.");
+                                ui.weak("Подходящих каналов и диалогов не найдено.");
                             }
                         });
                     ui.separator();
@@ -6121,31 +6165,30 @@ impl LiteApp {
                             ui.weak("Проверяем разрешения и отправляем на сервер…");
                         });
                     }
+                    ui.checkbox(&mut self.forward_confirmed,
+                        "Подтверждаю передачу текста выбранным получателям");
+                    ui.weak("Содержимое закрытых каналов и личных диалогов станет "
+                        .to_owned() + "видно участникам выбранной переписки.");
                     let valid_target = self.channels.iter().any(|ch|
                         ch.id == self.forward_target_id
-                            && ch.kind == "O"
-                            && ch.team_id == self.forward_source_team
+                            && matches!(ch.kind.as_str(), "O" | "P" | "D" | "G")
                             && ch.id != self.forward_source_channel);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(!self.forward_busy && valid_target
+                        if ui.add_enabled(!self.forward_busy && valid_target && self.forward_confirmed
                             && self.forward_comment.trim().len()
                                 <= crate::message_forward::MAX_FORWARD_COMMENT_BYTES,
                             egui::Button::new("Переслать"))
-                            .on_hover_text("Опубликовать permalink и комментарий в выбранном канале")
+                            .on_hover_text("Скопировать текст в выбранный канал или диалог")
                             .clicked() {
-                            if let Err(err) = crate::message_forward::forwarded_message(
-                                &self.server, &self.forward_source_id, &self.forward_comment) {
-                                self.forward_error = err.into();
-                            } else {
-                                self.forward_busy = true;
-                                self.forward_error.clear();
-                                self.command(Command::ForwardPost {
-                                    source_post_id: self.forward_source_id.clone(),
-                                    source_channel_id: self.forward_source_channel.clone(),
-                                    target_channel_id: self.forward_target_id.clone(),
-                                    comment: self.forward_comment.clone(),
-                                });
-                            }
+                            self.forward_busy = true;
+                            self.forward_error.clear();
+                            self.command(Command::ForwardPost {
+                                source_post_id: self.forward_source_id.clone(),
+                                source_channel_id: self.forward_source_channel.clone(),
+                                target_channel_id: self.forward_target_id.clone(),
+                                comment: self.forward_comment.clone(),
+                                confirmed: self.forward_confirmed,
+                            });
                         }
                         if ui.add_enabled(!self.forward_busy,
                             egui::Button::new("Отмена")).clicked() {
@@ -6154,14 +6197,14 @@ impl LiteApp {
                             self.forward_error.clear();
                         }
                     });
-                    ui.weak("Частные каналы, личные и групповые диалоги пересылать нельзя. "
-                        .to_owned() + "Исходные вложения не копируются. "
-                        + "Для просмотра ссылки получателю нужны права доступа.");
+                    ui.weak("Доступны публичные и закрытые каналы, личные и групповые "
+                        .to_owned() + "диалоги, включая другие команды. Права проверяет сервер.");
                 });
             if !open && !self.forward_busy {
                 self.forward_source_id.clear();
                 self.forward_comment.clear();
                 self.forward_error.clear();
+                self.forward_confirmed = false;
             }
         }
         if !self.reminder_post_id.is_empty() {
@@ -7497,6 +7540,26 @@ mod tests {
         assert_eq!(super::sidebar_sort_mode(&cat), "alpha");
         cat.kind = "direct_messages".into();
         assert_eq!(super::sidebar_sort_mode(&cat), "recent");
+    }
+
+    #[test]
+    fn formatting_inserts_at_caret_with_unicode_and_uses_selection() {
+        let mut text = "Начало конец".to_owned();
+        let cursor = super::insert_markdown_at_selection(&mut text, 7, 7,
+            "**жирный текст**").unwrap();
+        assert_eq!(text, "Начало **жирный текст**конец");
+        assert_eq!(cursor, 23);
+        let mut text = "Привет мир".to_owned();
+        super::insert_markdown_at_selection(&mut text, 7, 10,
+            "[ссылка](https://)").unwrap();
+        assert_eq!(text, "Привет [мир](https://)");
+        let mut text = "🚀первый\nвторой".to_owned();
+        let len = text.chars().count();
+        super::insert_markdown_at_selection(&mut text, 0, len,
+            "\n> цитата").unwrap();
+        assert_eq!(text, "> 🚀первый\n> второй");
+        let mut text = "А Б".to_owned();
+        assert!(super::insert_markdown_at_selection(&mut text, 100, 101, "*x*").is_none());
     }
 
     #[test]
