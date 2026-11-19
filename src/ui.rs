@@ -62,6 +62,13 @@ struct BroadcastConfirmation {
     thread: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SidebarDragChannel {
+    team_id: String,
+    category_id: String,
+    channel_id: String,
+}
+
 pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
@@ -3740,6 +3747,7 @@ impl LiteApp {
                 let mut delete_category: Option<(String, String)> = None;
                 let mut reorder_category: Option<(String, i8)> = None;
                 let mut reorder_channel: Option<(String, String, i8)> = None;
+                let mut drop_channel: Option<(String, String, String, bool)> = None;
                 let mut category_sorting: Option<(String, String)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
@@ -3841,14 +3849,47 @@ impl LiteApp {
                                     let badge = crate::message_presentation::unread_badge(unread, mention);
                                     let width = (ui.available_width()
                                         - if badge.is_some() { 45.0 } else { 23.0 }).max(64.0);
-                                    let response = ui.add_sized([width, 23.0], btn);
-                                    if response.clicked() {
-                                        open_channel = Some(ch.id.clone());
-                                    }
                                     let can_reorder = matches!(category.kind.as_str(),
                                         "custom" | "channels" | "favorites")
                                         && category.channel_ids.len() > 1
                                         && !self.unread_only && filter.is_empty();
+                                    let btn = if can_reorder {
+                                        btn.sense(egui::Sense::click_and_drag())
+                                    } else { btn };
+                                    let response = ui.add_sized([width, 23.0], btn);
+                                    if response.clicked() {
+                                        open_channel = Some(ch.id.clone());
+                                    }
+                                    if can_reorder {
+                                        response.dnd_set_drag_payload(SidebarDragChannel {
+                                            team_id: self.team_id.clone(),
+                                            category_id: category.id.clone(),
+                                            channel_id: ch.id.clone(),
+                                        });
+                                        if let Some(held) =
+                                            response.dnd_hover_payload::<SidebarDragChannel>() {
+                                            if held.team_id == self.team_id
+                                                && held.category_id == category.id
+                                                && held.channel_id != ch.id {
+                                                let before = ui.ctx().pointer_hover_pos()
+                                                    .is_some_and(|p| p.y < response.rect.center().y);
+                                                let y = if before { response.rect.top() }
+                                                    else { response.rect.bottom() };
+                                                ui.painter().line_segment([
+                                                    egui::pos2(response.rect.left(), y),
+                                                    egui::pos2(response.rect.right(), y)
+                                                ], egui::Stroke::new(2.0,
+                                                    theme_color(self.dark, ACTIVE)));
+                                                if let Some(released) =
+                                                    response.dnd_release_payload::<SidebarDragChannel>() {
+                                                    if released == held {
+                                                        drop_channel = Some((category.id.clone(),
+                                                            held.channel_id.clone(), ch.id.clone(), before));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if can_reorder || matches!(ch.kind.as_str(), "O" | "P") {
                                         response.context_menu(|ui| {
                                             if can_reorder {
@@ -3952,6 +3993,12 @@ impl LiteApp {
                 if let Some((category_id, channel_id, direction)) = reorder_channel {
                     self.command(Command::ReorderSidebarChannel {
                         team_id: self.team_id.clone(), category_id, channel_id, direction
+                    });
+                }
+                if let Some((category_id, source_id, target_id, before)) = drop_channel {
+                    self.command(Command::DropSidebarChannel {
+                        team_id: self.team_id.clone(), category_id,
+                        source_id, target_id, before
                     });
                 }
                 if let Some((category_id, sorting)) = category_sorting {

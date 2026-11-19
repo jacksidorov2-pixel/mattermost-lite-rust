@@ -141,6 +141,63 @@ fn sidebar_reorder_channel_body(current: &serde_json::Value,
     Ok(sorted)
 }
 
+
+/// Insert one known channel before or after another in the SAME editable
+/// sidebar category. This is the single server write performed after a drag
+/// release; never update local category order while pointer is moving.
+fn sidebar_drop_channel_body(current: &serde_json::Value,
+    category_id: &str, source_id: &str, target_id: &str,
+    before: bool) -> Result<Vec<serde_json::Value>> {
+    safe_file_id(category_id)?;
+    safe_file_id(source_id)?;
+    safe_file_id(target_id)?;
+    if source_id == target_id { bail!("Нельзя перенести канал на самого себя"); }
+    let raw = current.get("categories").and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("Категории Mattermost недоступны"))?;
+    if raw.is_empty() || raw.len() > 256 { bail!("Некорректный список категорий"); }
+    let mut categories = raw.clone();
+    let order: Vec<&str> = current.get("order")
+        .and_then(serde_json::Value::as_array)
+        .map(|value| value.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    categories.sort_by_key(|cat| order.iter().position(|id| Some(*id) ==
+        cat.get("id").and_then(serde_json::Value::as_str))
+        .unwrap_or(usize::MAX));
+    let category = categories.iter_mut()
+        .find(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(category_id))
+        .ok_or_else(|| anyhow!("Категория не найдена"))?;
+    if !matches!(category.get("type").and_then(serde_json::Value::as_str),
+        Some("custom" | "channels" | "favorites")) {
+        bail!("Перетаскивание в управляемой категории запрещено");
+    }
+    let list = category.get_mut("channel_ids")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow!("Сервер вернул категорию без каналов"))?;
+    if list.len() < 2 || list.len() > 4096 ||
+        list.iter().any(|id| id.as_str().is_none()) {
+        bail!("Некорректный список каналов");
+    }
+    let find_exact = |name: &str| -> Result<usize> {
+        let positions: Vec<usize> = list.iter().enumerate()
+            .filter_map(|(index, item)| (item.as_str() == Some(name)).then_some(index))
+            .collect();
+        if positions.len() != 1 {
+            bail!("Канал отсутствует или повторяется в категории");
+        }
+        Ok(positions[0])
+    };
+    let from = find_exact(source_id)?;
+    let _ = find_exact(target_id)?;
+    let moved = list.remove(from);
+    let target = list.iter().position(|id| id.as_str() == Some(target_id))
+        .ok_or_else(|| anyhow!("Канал назначения изменился"))?;
+    let insert_at = target + usize::from(!before);
+    list.insert(insert_at, moved);
+    if insert_at == from { bail!("Порядок каналов не изменился"); }
+    category["sorting"] = json!("manual");
+    Ok(categories)
+}
+
 /// Set a single category's sorting mode while leaving all server-provided
 /// fields, channel memberships and other categories untouched.
 fn sidebar_sort_body(current: &serde_json::Value, category_id: &str,
@@ -1328,6 +1385,18 @@ impl Api {
         Ok(())
     }
 
+    pub fn drop_sidebar_channel(&self, team_id: &str, category_id: &str,
+        source_id: &str, target_id: &str, before: bool) -> Result<()> {
+        safe_file_id(team_id)?;
+        let route = format!("/users/{}/teams/{team_id}/channels/categories", self.me.id);
+        let current: serde_json::Value = self.get(&route)?;
+        let body = sidebar_drop_channel_body(&current,
+            category_id, source_id, target_id, before)?;
+        response_ok(self.client.put(self.url(&route)).bearer_auth(&self.token)
+            .json(&body).send().context("Не удалось сохранить перетаскивание канала")?)?;
+        Ok(())
+    }
+
     pub fn set_sidebar_sorting(&self, team_id: &str, category_id: &str,
         sorting: &str) -> Result<()> {
         safe_file_id(team_id)?;
@@ -1732,6 +1801,50 @@ mod tests {
         assert_eq!(original.order.len(), 3); // Inputs were not mutated.
     }
 
+
+    #[test]
+    fn drag_drop_preserves_unknown_fields_and_other_categories() {
+        let original = serde_json::json!({
+            "order":["fav","cat","managed"],
+            "categories":[
+                {"id":"managed","type":"managed","channel_ids":["restricted"],"managed_by":"server"},
+                {"id":"cat","type":"custom","channel_ids":["a","b","c","d"],
+                    "sorting":"recent","collapsed":true,"detail":{"x":5}},
+                {"id":"fav","type":"favorites","channel_ids":["z"],"sorting":"alpha"}
+            ]
+        });
+        let next = super::sidebar_drop_channel_body(&original, "cat", "d", "b", true).unwrap();
+        assert_eq!(next[0]["channel_ids"], serde_json::json!(["z"]));
+        assert_eq!(next[1]["channel_ids"], serde_json::json!(["a","d","b","c"]));
+        assert_eq!(next[1]["sorting"], "manual");
+        assert_eq!(next[1]["detail"]["x"], 5);
+        assert_eq!(next[1]["collapsed"], true);
+        assert_eq!(next[2]["managed_by"], "server");
+        assert_eq!(original["categories"][1]["channel_ids"],
+            serde_json::json!(["a","b","c","d"]));
+        let next = super::sidebar_drop_channel_body(&original, "cat", "a", "c", false).unwrap();
+        assert_eq!(next[1]["channel_ids"], serde_json::json!(["b","c","a","d"]));
+    }
+
+    #[test]
+    fn drag_drop_disallows_noops_managed_and_cross_category_injection() {
+        let original = serde_json::json!({
+            "categories":[
+                {"id":"custom","type":"custom","channel_ids":["a","b","c"]},
+                {"id":"managed","type":"managed","channel_ids":["z"]},
+                {"id":"other","type":"custom","channel_ids":["d"]}
+            ]
+        });
+        assert!(super::sidebar_drop_channel_body(&original,"custom","a","a",true).is_err());
+        assert!(super::sidebar_drop_channel_body(&original,"custom","a","b",true).is_err());
+        assert!(super::sidebar_drop_channel_body(&original,"managed","z","a",false).is_err());
+        assert!(super::sidebar_drop_channel_body(&original,"custom","a","d",false).is_err());
+        assert!(super::sidebar_drop_channel_body(&original,"custom","bad","b",true).is_err());
+        assert!(super::sidebar_drop_channel_body(&original,"missing","a","b",true).is_err());
+        let dup = serde_json::json!({"categories":[
+            {"id":"custom","type":"custom","channel_ids":["a","b","b"]}]});
+        assert!(super::sidebar_drop_channel_body(&dup,"custom","a","b",true).is_err());
+    }
 
     #[test]
     fn manual_order_changes_only_selected_category_and_keeps_unknown_fields() {
