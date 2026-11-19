@@ -21,6 +21,7 @@ mod clipboard_image;
 mod inline_rich;
 mod message_presentation;
 mod composer_keys;
+mod message_actions;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
