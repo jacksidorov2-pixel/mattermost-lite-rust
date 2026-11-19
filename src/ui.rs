@@ -53,6 +53,15 @@ struct PostPeopleViewer {
     error: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BroadcastConfirmation {
+    channel_id: String,
+    root_id: String,
+    text: String,
+    mentions: Vec<&'static str>,
+    thread: bool,
+}
+
 pub struct LiteApp {
     worker: Worker,
     zoom_factor: f32, font_status: String,
@@ -139,6 +148,8 @@ pub struct LiteApp {
     forward_target_id: String, forward_filter: String,
     forward_comment: String, forward_busy: bool, forward_error: String,
     sending: bool, sending_thread: bool,
+    broadcast_pending: Option<BroadcastConfirmation>,
+    broadcast_approved: Option<BroadcastConfirmation>,
     compose_priority: ComposePriority, priority_channel: String,
     ack_pending: HashSet<String>,
     people_request_id: u64, post_people_viewer: Option<PostPeopleViewer>,
@@ -309,6 +320,7 @@ impl Default for LiteApp {
             forward_target_id: String::new(), forward_filter: String::new(),
             forward_comment: String::new(), forward_busy: false, forward_error: String::new(),
             sending: false, sending_thread: false,
+            broadcast_pending: None, broadcast_approved: None,
             compose_priority: ComposePriority::default(), priority_channel: String::new(),
             ack_pending: HashSet::new(),
             people_request_id: 0, post_people_viewer: None,
@@ -2129,6 +2141,8 @@ impl LiteApp {
                     self.forward_busy = false; self.forward_error.clear();
                     self.ack_pending.clear();
                     self.post_people_viewer = None;
+                    self.broadcast_pending = None;
+                    self.broadcast_approved = None;
                     self.last_alert_channel = None;
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
@@ -2686,6 +2700,8 @@ impl LiteApp {
         self.forward_busy = false;
         self.forward_error.clear();
         self.post_people_viewer = None;
+        self.broadcast_pending = None;
+        self.broadcast_approved = None;
         if !std::mem::take(&mut self.nav_skip_record) {
             remember_channel(&mut self.nav_back, &self.channel_id);
             self.nav_forward.clear();
@@ -2986,6 +3002,26 @@ impl LiteApp {
             if thread { self.sending_thread = true; } else { self.sending = true; }
             return;
         }
+        // Warn before any mass mention in a public/private channel. A click
+        // to confirm only authorizes this exact channel/thread/text snapshot.
+        let regular_channel = self.channels.iter().any(|ch|
+            ch.id == self.channel_id && matches!(ch.kind.as_str(), "O" | "P"));
+        if regular_channel {
+            let mentions = crate::broadcast_mentions::find_broadcasts(text.trim());
+            if !mentions.is_empty() {
+                let confirmation = BroadcastConfirmation {
+                    channel_id: self.channel_id.clone(),
+                    root_id: if thread { self.thread_id.clone() } else { String::new() },
+                    text: text.trim().to_owned(),
+                    mentions, thread,
+                };
+                if self.broadcast_approved.as_ref() != Some(&confirmation) {
+                    self.broadcast_pending = Some(confirmation);
+                    return;
+                }
+            }
+        }
+        self.broadcast_approved = None;
         self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
         let transfer_id = self.next_transfer_id;
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -4768,6 +4804,15 @@ impl LiteApp {
             let mut chosen: Option<String> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.weak("Упомянуть:");
+                let in_regular_channel = self.channels.iter().any(|ch|
+                    ch.id == self.channel_id && matches!(ch.kind.as_str(), "O" | "P"));
+                for (trigger, description) in
+                    crate::broadcast_mentions::suggestions(&prefix, in_regular_channel) {
+                    if ui.small_button(format!("@{trigger}"))
+                        .on_hover_text(description).clicked() {
+                        chosen = Some(trigger.to_owned());
+                    }
+                }
                 for user in self.mention_users.iter().filter(|u| {
                     prefix.is_empty() || u.username.to_lowercase().contains(&prefix)
                         || u.label().to_lowercase().contains(&prefix)
@@ -5673,6 +5718,49 @@ impl LiteApp {
         }
     }
 
+    fn broadcast_confirmation_dialog(&mut self, ctx: &egui::Context) {
+        let Some(confirmation) = self.broadcast_pending.clone() else { return };
+        let current_text = if confirmation.thread {
+            &self.thread_draft
+        } else { &self.draft };
+        let current_root = if confirmation.thread {
+            self.thread_id.as_str()
+        } else { "" };
+        if self.channel_id != confirmation.channel_id
+            || current_root != confirmation.root_id
+            || current_text.trim() != confirmation.text {
+            self.broadcast_pending = None;
+            return;
+        }
+        let mut open = true;
+        let mut send_confirmed = false;
+        let mut cancel = false;
+        egui::Window::new("Подтвердить массовое упоминание")
+            .id(egui::Id::new("broadcast_confirmation_v049"))
+            .open(&mut open).collapsible(false).resizable(false)
+            .default_width(425.0)
+            .show(ctx, |ui| {
+                ui.strong(format!("В сообщении обнаружены массовые упоминания: {}",
+                    confirmation.mentions.iter().map(|name| format!("@{name}"))
+                        .collect::<Vec<_>>().join(", ")));
+                ui.label("Mattermost может уведомить большое число участников канала.");
+                ui.weak("Отправка с этими упоминаниями требует отдельного подтверждения.");
+                ui.horizontal(|ui| {
+                    if ui.button("Отправить и уведомить").clicked() {
+                        send_confirmed = true;
+                    }
+                    if ui.button("Вернуться к редактору").clicked() { cancel = true; }
+                });
+            });
+        if send_confirmed {
+            self.broadcast_pending = None;
+            self.broadcast_approved = Some(confirmation.clone());
+            self.send(confirmation.thread);
+        } else if !open || cancel {
+            self.broadcast_pending = None;
+        }
+    }
+
     fn post_people_dialog(&mut self, ctx: &egui::Context) {
         let Some(viewer) = self.post_people_viewer.as_ref() else { return };
         let mut open = true;
@@ -5740,6 +5828,7 @@ impl LiteApp {
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
+        self.broadcast_confirmation_dialog(ctx);
         self.post_people_dialog(ctx);
         self.user_settings_dialog(ctx);
         self.draft_browser(ctx);

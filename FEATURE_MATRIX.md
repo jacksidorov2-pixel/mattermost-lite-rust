@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.48 status |
+| Area | Current v0.49 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -23,7 +23,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Realtime WebSocket | Event stream, reconnect, REST resync and fallback polling; live-server integration test pending |
 | Search people / 1:1 & group DMs | Implemented; server API | 
 | Channel directory, join/leave and create channels | Implemented via Mattermost API; permission-dependent | 
-| @mention autocomplete | Native user suggestions (limited to basic usernames) |
+| @mention autocomplete | Native user suggestions plus v0.49 channel-wide @channel/@here/@all suggestions; mass sends require explicit confirmation scoped to the exact channel and draft |
 | Slash commands and integrations | v0.42: native execution via Mattermost user API, on-demand basic trigger autocomplete and ephemeral Markdown text. Integration dialogs, post-action controls and plugin-specific UI remain incomplete |
 | Clipboard screenshot paste | v0.36: Ctrl+V and explicit button in channel/thread composer; off-thread PNG encode, bounded size, automatic temporary-file cleanup on unstage/send/logout/normal exit |
 | Upload progress/cancellation | v0.35: streaming multipart byte-count progress in a global footer, cooperative cancellation before post creation, preservation of draft and staged file paths; disable cancellation during final publish request |
@@ -216,3 +216,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Native bounded viewer uses metadata already loaded in each post; the authenticated batch `/users/ids` resolves at most 64 unique visible participant IDs on demand, and never scans the organization.
 - Limit displayed metadata entries to 80, preserve total count from metadata, allow profile opening and copying user ID; stale asynchronous results are ignored by request ID.
 - Real-server permissions, paging beyond the metadata snapshot and Windows UX require validation. See PARITY_V048.md.
+
+## v0.49 — mass mentions with an explicit send confirmation
+- In public/private channel composers, native autocomplete suggests @channel, @here and @all beside individual users. DMs and group DMs do not offer mass mention suggestions.
+- Detect standalone mass mentions (avoid email addresses and longer usernames) before an immediate send in a channel or thread, and ask for confirmation. Approval expires after the attempted send and is bound to the exact channel, root ID and message text.
+- Changing or leaving the draft cancels the pending dialog; no server calls or new polling are involved until the actual message is sent.
+- Conservative detection may warn on mentions included in quoted/code Markdown; scheduled messages have separate server-owned sending semantics. See PARITY_V049.md.
