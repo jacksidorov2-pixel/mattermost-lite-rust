@@ -1,12 +1,19 @@
 //! Clipboard screenshot import. Only explicit composer actions read the clipboard.
 //! Expensive PNG encoding runs off the UI thread. Temporary PNGs are automatically
-//! deleted when their TempPath owners are dropped; paths are never persisted.
+//! deleted when their directory owners are dropped; paths are never persisted.
 use std::{
     io::Write,
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
 };
-use tempfile::TempPath;
+use std::path::PathBuf;
+
+/// Owns the private temporary directory so its contents disappear on drop.
+/// The upload path has a user-friendly basename while the parent is unique.
+pub struct CapturedImage {
+    pub path: PathBuf,
+    _directory: tempfile::TempDir,
+}
 
 const MAX_PIXELS: u64 = 10_000_000;
 const MAX_PNG_BYTES: u64 = 8 * 1024 * 1024;
@@ -18,7 +25,7 @@ struct CaptureRequest {
 }
 
 pub enum CaptureResult {
-    Image { generation: u64, context: String, file: TempPath },
+    Image { generation: u64, context: String, file: CapturedImage },
     Empty { generation: u64, explicit: bool },
     Failed { generation: u64, message: &'static str },
 }
@@ -36,33 +43,36 @@ fn valid_rgba(width: usize, height: usize, length: usize) -> bool {
         count.checked_mul(4) == Some(length))
 }
 
-fn png_file(width: u32, height: u32, bytes: Vec<u8>) -> Result<TempPath, &'static str> {
+fn png_file(width: u32, height: u32, bytes: Vec<u8>) -> Result<CapturedImage, &'static str> {
     if !valid_rgba(width as usize, height as usize, bytes.len()) {
         return Err("Изображение слишком велико или имеет неверный формат RGBA");
     }
     let pixels = image::RgbaImage::from_raw(width, height, bytes)
         .ok_or("Не удалось декодировать изображение из буфера")?;
-    // tempfile chooses a cryptographically random filename and creates it
-    // without a race. A user-owned OS temp directory is used, not the repo.
-    let mut file = tempfile::Builder::new()
+    // An atomically-created private temporary directory keeps the filename
+    // friendly and consistent on the server, but prevents path collisions.
+    let directory = tempfile::Builder::new()
         .prefix("mattermost-lite-clipboard-")
-        .suffix(".png")
-        .tempfile()
-        .map_err(|_| "Не удалось создать временный файл изображения")?;
+        .tempdir()
+        .map_err(|_| "Не удалось создать временную папку скриншота")?;
+    let path = directory.path().join("Screenshot.png");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true).create_new(true).open(&path)
+        .map_err(|_| "Не удалось создать временный PNG")?;
     image::DynamicImage::ImageRgba8(pixels)
-        .write_to(file.as_file_mut(), image::ImageFormat::Png)
+        .write_to(&mut file, image::ImageFormat::Png)
         .map_err(|_| "Не удалось преобразовать скриншот в PNG")?;
-    file.as_file_mut().flush()
-        .map_err(|_| "Не удалось записать скриншот")?;
-    if file.as_file().metadata().map_err(|_| "Не удалось проверить размер PNG")?
+    file.flush().map_err(|_| "Не удалось записать скриншот")?;
+    if file.metadata().map_err(|_| "Не удалось проверить размер PNG")?
         .len() > MAX_PNG_BYTES {
         return Err("Скриншот превышает лимит 8 МиБ");
     }
-    Ok(file.into_temp_path())
+    drop(file);
+    Ok(CapturedImage { path, _directory: directory })
 }
 
 #[cfg(windows)]
-fn capture_png() -> Result<Option<TempPath>, &'static str> {
+fn capture_png() -> Result<Option<CapturedImage>, &'static str> {
     let mut clipboard = arboard::Clipboard::new()
         .map_err(|_| "Буфер обмена сейчас недоступен")?;
     // Prefer the editor's normal text paste when both formats are present.
@@ -85,7 +95,7 @@ fn capture_png() -> Result<Option<TempPath>, &'static str> {
 }
 
 #[cfg(not(windows))]
-fn capture_png() -> Result<Option<TempPath>, &'static str> {
+fn capture_png() -> Result<Option<CapturedImage>, &'static str> {
     // This client targets Windows. Keep the crate testable on other OSes
     // without touching an unavailable system clipboard.
     Ok(None)
@@ -144,8 +154,8 @@ mod tests {
     #[test]
     fn temporary_png_is_bounded_decodable_and_removed_on_drop() {
         let file = png_file(16, 8, vec![122u8; 16 * 8 * 4]).unwrap();
-        let path = file.to_path_buf();
-        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("png"));
+        let path = file.path.clone();
+        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("Screenshot.png"));
         let decoded = image::open(&path).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (16, 8));
         assert!(std::fs::metadata(&path).unwrap().len() <= MAX_PNG_BYTES);
