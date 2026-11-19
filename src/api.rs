@@ -755,10 +755,8 @@ impl Api {
         Ok(())
     }
 
-    /// Forward public-channel posts as their original server permalink.
-    /// Recheck both channels and the post using the authenticated API:
-    /// a stale/forged UI selection must never turn a private post into
-    /// a forwarded copy. Mattermost creates the actual link preview.
+    /// Explicit text forwarding to another conversation with authenticated
+    /// source/target checks. Permissions are enforced by the server.
     pub fn forward_post_copy(&self, source_post_id: &str,
         source_channel_id: &str, target_channel_id: &str, comment: &str,
         confirmed: bool) -> Result<()> {
@@ -775,8 +773,12 @@ impl Api {
         if !crate::message_forward::forwardable_target(&source, &target) {
             bail!("Недоступный или совпадающий с исходным канал назначения");
         }
+        let author = if safe_file_id(&post.user_id).is_ok() {
+            self.get::<User>(&format!("/users/{}", post.user_id))
+                .ok().map(|user| user.label())
+        } else { None };
         let message = crate::message_forward::forwarded_copy(
-            &post, comment).map_err(anyhow::Error::msg)?;
+            &post, comment, author.as_deref()).map_err(anyhow::Error::msg)?;
         self.send_post(target_channel_id, &message, None)
     }
 

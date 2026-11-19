@@ -53,7 +53,8 @@ pub fn forwarded_message(base: &str, post_id: &str, comment: &str)
 
 /// Forward as an attributed quotation, not a permalink that might be
 /// inaccessible outside the source conversation. No attachments copied.
-pub fn forwarded_copy(post: &Post, comment: &str) -> Result<String, &'static str> {
+pub fn forwarded_copy(post: &Post, comment: &str, author: Option<&str>)
+    -> Result<String, &'static str> {
     if !valid_id(&post.id) || post.delete_at != 0 || post.is_system()
         || post.message.trim().is_empty() {
         return Err("Сообщение без текста или недоступно для пересылки");
@@ -69,11 +70,16 @@ pub fn forwarded_copy(post: &Post, comment: &str) -> Result<String, &'static str
     let quoted = post.message.lines()
         .map(|line| format!("> {}", line.replace('@', "@\u{200B}")))
         .collect::<Vec<_>>().join("\n");
-    Ok(if comment.trim().is_empty() {
-        format!("**Пересланное сообщение**\n\n{quoted}")
-    } else {
-        format!("{}\n\n**Пересланное сообщение**\n\n{quoted}", comment.trim())
-    })
+    // Author is read from the authenticated server. Avoid introducing
+    // new Markdown syntax or mention notifications through a display name.
+    let safe_author = author.unwrap_or_default().chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '.' | '_' | '-'))
+        .take(80).collect::<String>();
+    let author_line = if safe_author.trim().is_empty() { String::new() }
+        else { format!("Автор: {}\n\n", safe_author.trim()) };
+    let content = format!("**Пересланное сообщение**\n\n{author_line}{quoted}");
+    Ok(if comment.trim().is_empty() { content }
+        else { format!("{}\n\n{content}", comment.trim()) })
 }
 
 pub fn snippet(message: &str) -> String {
@@ -138,15 +144,17 @@ mod tests {
     fn quoted_forward_preserves_original_lines_and_rejects_unsafe_content() {
         let mut p = post("alpha1");
         p.message = "первая\n**вторая**".into();
-        assert_eq!(forwarded_copy(&p, "контекст").unwrap(),
+        assert_eq!(forwarded_copy(&p, "контекст", None).unwrap(),
             "контекст\n\n**Пересланное сообщение**\n\n> первая\n> **вторая**");
+        assert!(forwarded_copy(&p, "контекст", Some("Иван **Петров**"))
+            .unwrap().contains("Автор: Иван Петров"));
         p.message = "Пингуем @channel и @user".into();
-        let copy = forwarded_copy(&p, "").unwrap();
+        let copy = forwarded_copy(&p, "", None).unwrap();
         assert!(!copy.contains("@channel"));
         assert!(copy.contains("@\u{200B}channel"));
-        assert!(forwarded_copy(&p, &"x".repeat(MAX_FORWARD_COMMENT_BYTES+1)).is_err());
+        assert!(forwarded_copy(&p, &"x".repeat(MAX_FORWARD_COMMENT_BYTES+1), None).is_err());
         p.message.clear();
-        assert!(forwarded_copy(&p, "").is_err());
+        assert!(forwarded_copy(&p, "", None).is_err());
     }
     #[test]
     fn rejects_unsafe_ids_urls_and_large_comments() {

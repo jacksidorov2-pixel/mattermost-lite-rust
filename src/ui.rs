@@ -211,6 +211,7 @@ pub struct LiteApp {
     next_transfer_id: u64, active_upload: Option<UploadView>,
     editing_id: String, editing_text: String, delete_id: String,
     editing_focus_pending: bool, enter_to_send: bool,
+    compose_preview: bool, thread_preview: bool, editing_preview: bool,
     notice: String, displayed_notice: String, notice_at: Instant, dark: bool,
     user_settings_open: bool, user_settings_tab: usize,
     account_user: Option<crate::model::User>,
@@ -382,6 +383,7 @@ impl Default for LiteApp {
             next_transfer_id: 0, active_upload: None,
             editing_id: String::new(), editing_text: String::new(), delete_id: String::new(),
             editing_focus_pending: false, enter_to_send: preferences.enter_to_send,
+            compose_preview: false, thread_preview: false, editing_preview: false,
             notice: String::new(), displayed_notice: String::new(),
             notice_at: Instant::now(), dark: preferences.dark,
             user_settings_open: false, user_settings_tab: 0,
@@ -680,6 +682,38 @@ fn insert_markdown_at_selection(draft: &mut String,
     let new_index = start_char + replacement.chars().count();
     draft.replace_range(start..end, &replacement);
     Some(new_index)
+}
+
+
+/// Apply Markdown to the active caret/selection, preserving Unicode offsets.
+fn format_editor_markdown(ctx: &egui::Context, id: egui::Id, draft: &mut String,
+    snippet: &str) {
+    let mut applied = false;
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+        if let Some(mut selection) = state.cursor.char_range() {
+            let start = selection.primary.index.min(selection.secondary.index);
+            let end = selection.primary.index.max(selection.secondary.index);
+            if start != end {
+                if let Some(delimiter) = markdown_delimiter(snippet) {
+                    applied = toggle_markdown_selection(draft, &mut selection, delimiter);
+                }
+            }
+            if !applied {
+                if let Some(index) =
+                    insert_markdown_at_selection(draft, start, end, snippet) {
+                    selection.primary.index = index;
+                    selection.secondary.index = index;
+                    applied = true;
+                }
+            }
+            if applied {
+                state.cursor.set_char_range(Some(selection));
+                state.store(ctx, id);
+            }
+        }
+    }
+    if !applied { append_markdown_snippet(draft, snippet); }
+    ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
 /// Compose-only picker targets cannot collide with Mattermost post IDs
@@ -3160,6 +3194,7 @@ impl LiteApp {
                 self.editing_id = id;
                 self.editing_text = text;
                 self.editing_focus_pending = true;
+                self.editing_preview = false;
             }
             Action::Save(id) => {
                 if !self.editing_text.trim().is_empty() {
@@ -4293,16 +4328,67 @@ impl LiteApp {
                             }
                         }
                         if self.editing_id == post.id {
+                            let edit_id = egui::Id::new(format!("post_edit:{}", post.id));
+                            let plain_enter = self.enter_to_send
+                                && ui.memory(|m| m.has_focus(edit_id))
+                                && ui.input(|input| input.raw.events.iter().any(|event|
+                                    matches!(event, egui::Event::Key {
+                                        key: egui::Key::Enter, pressed: true, repeat: false,
+                                        modifiers, ..
+                                    } if !modifiers.ctrl && !modifiers.shift
+                                        && !modifiers.alt && !modifiers.command)));
+                            let original_edit = plain_enter.then(|| self.editing_text.clone());
                             let edit = ui.add(egui::TextEdit::multiline(&mut self.editing_text)
-                                .id(egui::Id::new(format!("post_edit:{}", post.id)))
-                                .desired_rows(3));
+                                .id(edit_id).desired_rows(3));
                             if self.editing_focus_pending {
                                 edit.request_focus();
                                 self.editing_focus_pending = false;
                             }
+                            if let Some(previous) = original_edit {
+                                self.editing_text = previous;
+                                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                                    if let Some(mut cursor) = state.cursor.char_range() {
+                                        let length = self.editing_text.chars().count();
+                                        cursor.primary.index = cursor.primary.index.min(length);
+                                        cursor.secondary.index = cursor.secondary.index.min(length);
+                                        state.cursor.set_char_range(Some(cursor));
+                                        state.store(ui.ctx(), edit_id);
+                                    }
+                                }
+                                action = Some(Action::Save(post.id.clone()));
+                            }
                             if edit.has_focus() && ui.input(|i|
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
                                 action = Some(Action::Save(post.id.clone()));
+                            }
+                            let mut edit_snippet = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for (label, snippet) in [
+                                    ("B", "**жирный текст**"), ("I", "*курсив*"),
+                                    ("S", "~~текст~~"), ("{}", "`код`"),
+                                    ("Список", "\n- пункт списка"),
+                                    ("Цитата", "\n> цитата"),
+                                    ("Ссылка", "[ссылка](https://)")
+                                ] {
+                                    if ui.small_button(label).clicked() {
+                                        edit_snippet = Some(snippet);
+                                    }
+                                }
+                                if ui.small_button(if self.editing_preview {
+                                    "Скрыть превью" } else { "Предпросмотр" }).clicked() {
+                                    self.editing_preview = !self.editing_preview;
+                                }
+                            });
+                            if let Some(snippet) = edit_snippet {
+                                format_editor_markdown(ui.ctx(), edit_id,
+                                    &mut self.editing_text, snippet);
+                            }
+                            if self.editing_preview {
+                                let preview = self.editing_text.clone();
+                                ui.group(|ui| {
+                                    ui.weak("Предпросмотр Markdown");
+                                    self.show_post_markdown(ui, &preview);
+                                });
                             }
                             ui.horizontal(|ui| {
                                 if ui.small_button("Сохранить").clicked() { action = Some(Action::Save(post.id.clone())); }
@@ -4723,6 +4809,7 @@ impl LiteApp {
         let mut attach = false;
         let mut open_emoji = false;
         let mut open_slash_picker = false;
+        let mut toggle_preview = false;
         let mut paste_image = false;
         let mut explicit_paste = false;
         let mut active = false;
@@ -4787,6 +4874,10 @@ impl LiteApp {
                             insert = Some(snippet);
                         }
                     }
+                    let shown = if thread { self.thread_preview } else { self.compose_preview };
+                    if ui.small_button(if shown { "Скрыть превью" } else { "Предпросмотр" })
+                        .on_hover_text("Показать отформатированное сообщение")
+                        .clicked() { toggle_preview = true; }
                     if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
                     if ui.add_enabled(!pending, egui::Button::new("Скриншот"))
                         .on_hover_text("Вставить изображение из буфера обмена (Ctrl+V)").clicked() {
@@ -4864,6 +4955,21 @@ impl LiteApp {
                     });
                 });
             });
+        if toggle_preview {
+            if thread { self.thread_preview = !self.thread_preview; }
+            else { self.compose_preview = !self.compose_preview; }
+        }
+        if (if thread { self.thread_preview } else { self.compose_preview }) {
+            let preview = if thread { self.thread_draft.clone() } else { self.draft.clone() };
+            if !preview.trim().is_empty() {
+                ui.group(|ui| {
+                    ui.weak("Предпросмотр Markdown");
+                    egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                        self.show_post_markdown(ui, &preview);
+                    });
+                });
+            }
+        }
         if paste_image && !self.clipboard_pending {
             if self.clipboard_capture.request(
                 self.clipboard_epoch, context.clone(), explicit_paste) {
@@ -4924,34 +5030,7 @@ impl LiteApp {
         }
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-            let mut formatted = false;
-            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
-                if let Some(mut selection) = state.cursor.char_range() {
-                    let start = selection.primary.index.min(selection.secondary.index);
-                    let end = selection.primary.index.max(selection.secondary.index);
-                    if start != end {
-                        if let Some(delimiter) = markdown_delimiter(snippet) {
-                            formatted = toggle_markdown_selection(draft, &mut selection, delimiter);
-                        }
-                    }
-                    if !formatted {
-                        if let Some(index) =
-                            insert_markdown_at_selection(draft, start, end, snippet) {
-                            selection.primary.index = index;
-                            selection.secondary.index = index;
-                            formatted = true;
-                        }
-                    }
-                    if formatted {
-                        state.cursor.set_char_range(Some(selection));
-                        state.store(ui.ctx(), editor_id);
-                    }
-                }
-            }
-            if !formatted {
-                append_markdown_snippet(draft, snippet);
-            }
-            ui.memory_mut(|m| m.request_focus(editor_id));
+            format_editor_markdown(ui.ctx(), editor_id, draft, snippet);
         }
         if open_slash_picker {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
