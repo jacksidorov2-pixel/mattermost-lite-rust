@@ -4433,12 +4433,14 @@ impl LiteApp {
                 }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
-                let menu_scope = (
-                    self.channel_id.clone(),
-                    if thread { self.thread_id.clone() } else { String::new() },
-                    post.id.clone(),
+                // Avoid allocating three Strings for each loaded post on every frame.
+                let menu_open_for_post = crate::message_actions::menu_matches(
+                    self.open_post_menu.as_ref().map(|(ch, root, id)|
+                        (ch.as_str(), root.as_str(), id.as_str())),
+                    &self.channel_id,
+                    if thread { self.thread_id.as_str() } else { "" },
+                    &post.id,
                 );
-                let menu_open_for_post = self.open_post_menu.as_ref() == Some(&menu_scope);
                 let extra_actions = crate::message_actions::show_inline_actions(
                     self.compact_post_actions,
                     self.hovered_post_id == post.id,
@@ -4878,8 +4880,12 @@ impl LiteApp {
                     // egui menus live outside the message rectangle. Keep their
                     // toolbar rendered for every frame the popup is visible.
                     if menu_shown {
-                        self.open_post_menu = Some(menu_scope.clone());
-                    } else if self.open_post_menu.as_ref() == Some(&menu_scope) {
+                        self.open_post_menu = Some((
+                            self.channel_id.clone(),
+                            if thread { self.thread_id.clone() } else { String::new() },
+                            post.id.clone(),
+                        ));
+                    } else if menu_open_for_post {
                         self.open_post_menu = None;
                     }
                     if pointer.is_some_and(|pos|
@@ -4912,6 +4918,15 @@ impl LiteApp {
         // Hover selection is ephemeral and scoped to the currently rendered
         // scroll panel. No post bodies, identities, or network requests are
         // retained to implement compact actions.
+        // If a server refresh removed the menu's post, do not leave a stale
+        // popup pin that suppresses hover for the remaining conversation.
+        let menu_post_missing = self.open_post_menu.as_ref().is_some_and(|(ch, root, id)| {
+            ch == &self.channel_id
+                && root.as_str() == if thread { self.thread_id.as_str() } else { "" }
+                && !posts.iter().any(|post| post.id == *id
+                    && post.delete_at == 0 && (thread || post.is_channel_root()))
+        });
+        if menu_post_missing { self.open_post_menu = None; }
         let pointer_in_scroll = ui.ctx().pointer_hover_pos()
             .is_some_and(|pos| scroll.inner_rect.contains(pos));
         let next_hover = if self.open_post_menu.is_some() {
