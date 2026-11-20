@@ -647,6 +647,53 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
 }
 
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorShortcut { Format(&'static str), Preview }
+
+fn editor_binding(key: egui::Key, modifiers: egui::Modifiers) -> Option<EditorShortcut> {
+    use egui::{Key, Modifiers};
+    use EditorShortcut::{Format, Preview};
+    let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+    let shift_alt = Modifiers::SHIFT | Modifiers::ALT;
+    [
+        (Modifiers::COMMAND, Key::B, Format("**жирный текст**")),
+        (Modifiers::COMMAND, Key::I, Format("*курсив*")),
+        (ctrl_alt, Key::K, Format("[ссылка](https://)")),
+        (ctrl_alt, Key::C, Format("`код`")),
+        (ctrl_alt, Key::P, Preview),
+        (shift_alt, Key::X, Format("~~текст~~")),
+        (shift_alt, Key::Num7, Format("\n1. пункт списка")),
+        (shift_alt, Key::Num8, Format("\n- пункт списка")),
+        (shift_alt, Key::Num9, Format("\n> цитата")),
+    ].into_iter().find_map(|(required, bound, action)|
+        (key == bound && modifiers.matches_exact(required)).then_some(action))
+}
+
+fn editor_shortcut(ui: &egui::Ui, id: egui::Id) -> Option<EditorShortcut> {
+    if !ui.memory(|memory| memory.has_focus(id)) { return None; }
+    ui.input_mut(|input| {
+        let mut action = None;
+        let typing = input.events.iter().any(|e| matches!(e, egui::Event::Text(text) if !text.is_empty()));
+        input.events.retain(|event| {
+            if let egui::Event::Key { key, physical_key, pressed: true, modifiers, repeat, .. } = event {
+                // Preserve printable AltGr input on international Windows layouts.
+                if typing && modifiers.ctrl && modifiers.alt { return true; }
+                let key = match physical_key {
+                    Some(k @ (egui::Key::Num7 | egui::Key::Num8 | egui::Key::Num9))
+                        if modifiers.alt && modifiers.shift => *k,
+                    _ => *key,
+                };
+                if let Some(binding) = editor_binding(key, *modifiers) {
+                    if !repeat { action = Some(binding); }
+                    return false;
+                }
+            }
+            true
+        });
+        action
+    })
+}
+
 fn markdown_delimiter(snippet: &str) -> Option<&'static str> {
     match snippet {
         "**жирный текст**" => Some("**"),
@@ -701,6 +748,7 @@ fn insert_markdown_at_selection(draft: &mut String, start_char: usize, end_char:
         "\n- пункт списка" => Some(LineStyle::Bullet),
         "\n1. пункт списка" => Some(LineStyle::Numbered),
         "\n> цитата" => Some(LineStyle::Quote),
+        "### " => Some(LineStyle::Heading),
         _ => None,
     };
     if let Some(style) = style {
@@ -717,18 +765,26 @@ fn insert_markdown_at_selection(draft: &mut String, start_char: usize, end_char:
         draft.replace_range(start..end, &replacement);
         return Some(selection);
     }
+    if start == end {
+        if let Some(marker) = markdown_delimiter(snippet) {
+            let cursor = start_char + marker.len();
+            draft.insert_str(start, &marker.repeat(2));
+            return Some(cursor..cursor);
+        }
+    }
     let cursor = start_char + snippet.chars().count();
     draft.replace_range(start..end, snippet);
     Some(cursor..cursor)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum LineStyle { Bullet, Numbered, Quote }
+enum LineStyle { Bullet, Numbered, Quote, Heading }
 
 fn marker_len(line: &str, style: LineStyle) -> usize {
     match style {
         LineStyle::Bullet if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") => 2,
         LineStyle::Quote if line.starts_with("> ") => 2,
+        LineStyle::Heading if line.starts_with("### ") => 4,
         LineStyle::Numbered => {
             let digits = line.bytes().take_while(u8::is_ascii_digit).count();
             if (1..=9).contains(&digits) && line[digits..].starts_with(". ") { digits + 2 } else { 0 }
@@ -758,13 +814,14 @@ fn format_line_selection(draft: &mut String, selected: std::ops::Range<usize>,
         let indent = line.len() - body.len();
         let at = offset + indent;
         let old = match style {
-            LineStyle::Quote => if remove { marker_len(body, style) } else { 0 },
+            LineStyle::Quote | LineStyle::Heading => if remove { marker_len(body, style) } else { 0 },
             _ => marker_len(body, LineStyle::Bullet).max(marker_len(body, LineStyle::Numbered)),
         };
         let new = if remove { String::new() } else {
             match style {
                 LineStyle::Bullet => "- ".into(),
                 LineStyle::Numbered => format!("{}. ", index + 1),
+                LineStyle::Heading => if marker_len(body, style) == 0 { "### ".into() } else { String::new() },
                 LineStyle::Quote => if marker_len(body, style) == 0 { "> ".into() } else { String::new() },
             }
         };
@@ -4582,6 +4639,14 @@ impl LiteApp {
                                     } if !modifiers.ctrl && !modifiers.shift
                                         && !modifiers.alt && !modifiers.command)));
                             let original_edit = plain_enter.then(|| self.editing_text.clone());
+                            let mut edit_snippet = match editor_shortcut(ui, edit_id) {
+                                Some(EditorShortcut::Format(snippet)) => Some(snippet),
+                                Some(EditorShortcut::Preview) => {
+                                    self.editing_preview = !self.editing_preview;
+                                    None
+                                }
+                                None => None,
+                            };
                             let edit = ui.add(egui::TextEdit::multiline(&mut self.editing_text)
                                 .id(edit_id).desired_rows(3));
                             if self.editing_focus_pending {
@@ -4605,13 +4670,12 @@ impl LiteApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
                                 action = Some(Action::Save(post.id.clone()));
                             }
-                            let mut edit_snippet = None;
                             ui.horizontal_wrapped(|ui| {
                                 for (label, snippet) in [
                                     ("B", "**жирный текст**"), ("I", "*курсив*"),
                                     ("S", "~~текст~~"), ("{}", "`код`"),
                                     ("•", "\n- пункт списка"), ("1.", "\n1. пункт списка"),
-                                    ("Цитата", "\n> цитата"),
+                                    ("H3", "### "), ("Цитата", "\n> цитата"),
                                     ("Ссылка", "[ссылка](https://)")
                                 ] {
                                     if ui.small_button(label).clicked() {
@@ -5148,6 +5212,13 @@ impl LiteApp {
             .stroke(egui::Stroke::new(2.0_f32, self.theme_palette.border))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
+                if !pending {
+                    match editor_shortcut(ui, editor_id) {
+                        Some(EditorShortcut::Format(snippet)) => insert = Some(snippet),
+                        Some(EditorShortcut::Preview) => toggle_preview = true,
+                        None => {}
+                    }
+                }
                 let editor = egui::TextEdit::multiline(draft)
                     .id(editor_id)
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
@@ -5177,15 +5248,6 @@ impl LiteApp {
                         matches!(event, egui::Event::Key {
                             key: egui::Key::V, pressed: true, modifiers, ..
                         } if modifiers.ctrl && !modifiers.alt && !modifiers.shift)));
-                    for (key, snippet) in [
-                        (egui::Key::B, "**жирный текст**"),
-                        (egui::Key::I, "*курсив*"),
-                    ] {
-                        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
-                        if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
-                            insert = Some(snippet);
-                        }
-                    }
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (label, tooltip, snippet) in [
@@ -5195,6 +5257,7 @@ impl LiteApp {
                         ("{}", "Вставить код", "`код`"),
                         ("•", "Маркированный список", "\n- пункт списка"),
                         ("1.", "Нумерованный список", "\n1. пункт списка"),
+                        ("H3", "Заголовок третьего уровня", "### "),
                         ("Цитата", "Оформить строки как цитату", "\n> цитата"),
                         ("Ссылка", "Вставить ссылку", "[ссылка](https://)"),
                     ] {
@@ -6984,6 +7047,9 @@ impl LiteApp {
                         ("Enter / Shift+Enter", "Отправка по настройке / новая строка"),
                         ("↑ в пустом редакторе", "Редактировать последнее своё сообщение"),
                         ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
+                        ("Ctrl+Alt+K / C / P", "Ссылка / встроенный код / предпросмотр"),
+                        ("Shift+Alt+X", "Зачёркнутый текст"),
+                        ("Shift+Alt+7 / 8 / 9", "Нумерованный список / маркеры / цитата"),
                         ("Ctrl+R", "Обновить сообщения"),
                         ("Ctrl+/ или F1", "Показать горячие клавиши"),
                         ("Esc", "Закрыть текущую панель")
@@ -7771,7 +7837,7 @@ impl eframe::App for LiteApp {
             let (channels, search, dm, reload, escape, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
-                    ctrl && i.key_pressed(egui::Key::K),
+                    i.modifiers.matches_exact(egui::Modifiers::CTRL) && i.key_pressed(egui::Key::K),
                     ctrl && i.key_pressed(egui::Key::F),
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
                     ctrl && i.key_pressed(egui::Key::R),
@@ -8120,8 +8186,8 @@ mod tests {
         let mut text = "Начало конец".to_owned();
         let cursor = super::insert_markdown_at_selection(&mut text, 7, 7,
             "**жирный текст**").unwrap();
-        assert_eq!(text, "Начало **жирный текст**конец");
-        assert_eq!(cursor, 23..23);
+        assert_eq!(text, "Начало ****конец");
+        assert_eq!(cursor, 9..9);
         let mut text = "Привет мир".to_owned();
         let url = super::insert_markdown_at_selection(&mut text, 7, 10,
             "[ссылка](https://)").unwrap();
@@ -8134,6 +8200,24 @@ mod tests {
         assert_eq!(text, "> 🚀первый\n> второй");
         let mut text = "А Б".to_owned();
         assert!(super::insert_markdown_at_selection(&mut text, 100, 101, "*x*").is_none());
+    }
+
+    #[test]
+    fn heading_toggles_and_editor_shortcuts_require_exact_modifiers() {
+        use eframe::egui::{Key, Modifiers};
+        use super::{editor_binding, EditorShortcut};
+        let mut text = "до\n🚀тема\nпункт".to_owned();
+        let end = text.chars().count();
+        let range = super::insert_markdown_at_selection(&mut text, 3, end, "### ").unwrap();
+        assert_eq!(text, "до\n### 🚀тема\n### пункт");
+        super::insert_markdown_at_selection(&mut text, range.start, range.end, "### ").unwrap();
+        assert_eq!(text, "до\n🚀тема\nпункт");
+        assert_eq!(editor_binding(Key::K, Modifiers::CTRL), None);
+        assert_eq!(editor_binding(Key::K, Modifiers::CTRL | Modifiers::ALT),
+            Some(EditorShortcut::Format("[ссылка](https://)")));
+        assert_eq!(editor_binding(Key::P, Modifiers::CTRL | Modifiers::ALT), Some(EditorShortcut::Preview));
+        assert_eq!(editor_binding(Key::Num7, Modifiers::SHIFT | Modifiers::ALT),
+            Some(EditorShortcut::Format("\n1. пункт списка")));
     }
 
     #[test]
