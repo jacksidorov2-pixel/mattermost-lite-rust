@@ -265,6 +265,8 @@ pub struct LiteApp {
     typing_users: HashMap<String, (String, String, Instant)>,
     last_typing_sent: Instant, last_typing_context: String,
     send_typing_enabled: bool,
+    quick_reactions: crate::message_actions::QuickReactions,
+    one_click_reactions: bool,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
     emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
@@ -440,6 +442,8 @@ impl Default for LiteApp {
             last_typing_sent: Instant::now() - Duration::from_secs(30),
             last_typing_context: String::new(),
             send_typing_enabled: preferences.send_typing_enabled,
+            quick_reactions: Default::default(),
+            one_click_reactions: preferences.one_click_reactions,
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
             emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
@@ -1320,6 +1324,7 @@ impl LiteApp {
             zoom_factor: self.zoom_factor,
             compact_messages: self.compact_messages,
             compact_post_actions: self.compact_post_actions,
+            one_click_reactions: self.one_click_reactions,
             collapse_long_messages: self.collapse_long_messages,
             enter_to_send: self.enter_to_send,
             enter_behavior_v052: true,
@@ -1402,6 +1407,7 @@ impl LiteApp {
                     self.server_theme_preferences = preferences;
                 }
                 Event::Connected { username, user_id, handle } => {
+                    self.quick_reactions = Default::default();
                     self.server_theme_preferences.clear();
                     self.connected = true; self.connecting = false;
                     self.mfa_phase = false;
@@ -2293,11 +2299,20 @@ impl LiteApp {
                         self.reminder_error = message.chars().take(350).collect();
                     }
                 }
+                Event::ReactionChanged { post_id, emoji, added } => {
+                    for post in self.posts.iter_mut().chain(&mut self.thread_posts)
+                        .chain(&mut self.search_posts).filter(|p| p.id == post_id) {
+                        post.set_reaction(&self.my_id, &emoji, added);
+                    }
+                    self.notice = format!("Реакция :{emoji}: {}", if added { "добавлена" } else { "снята" });
+                    if added { self.quick_reactions.added(emoji); }
+                }
                 Event::OperationDone(message) => {
                     self.editing_id.clear(); self.delete_id.clear();
                     self.editing_focus_pending = false; self.notice = message;
                 }
                 Event::Disconnected => {
+                    self.quick_reactions = Default::default();
                     self.persist_drafts(true);
                     self.editing_id.clear();
                     self.editing_text.clear();
@@ -4749,9 +4764,10 @@ impl LiteApp {
                     let previous_popup = self.open_post_menu.as_ref()
                         .filter(|_| menu_open_for_post).map(|owner| owner.3);
                     let mut popup = previous_popup;
-                    let position = egui::pos2(
-                        row.response.rect.right() - if thread { 125.0 } else { 145.0 },
-                        row.response.rect.top() + 1.0);
+                    let panel = ui.clip_rect();
+                    let show_quick = self.one_click_reactions && panel.width() >= 260.0
+                        && post.kind != "system_ephemeral" && post.kind != "ephemeral";
+                    let position = egui::pos2(panel.right() - 4.0, row.response.rect.top() + 1.0);
                     // The root post may appear in both the timeline and the
                     // right-side thread; the two toolbars need separate egui IDs.
                     let tools = egui::Area::new(egui::Id::new((
@@ -4760,7 +4776,7 @@ impl LiteApp {
                         if thread { self.thread_id.as_str() } else { "" },
                         post.id.as_str(),
                     )))
-                        .fixed_pos(position).movable(false).order(egui::Order::Foreground)
+                        .pivot(egui::Align2::RIGHT_TOP).fixed_pos(position).movable(false).order(egui::Order::Foreground)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::default().fill(self.theme_palette.role(SURFACE))
                                 .stroke(egui::Stroke::new(1.0, self.theme_palette.role(BORDER)))
@@ -4771,6 +4787,27 @@ impl LiteApp {
                                             action = Some(Action::Thread(if post.root_id.is_empty() {
                                                 post.id.clone()
                                             } else { post.root_id.clone() }));
+                                        }
+                                        if show_quick {
+                                            for name in self.quick_reactions.names() {
+                                                let mine = post.metadata.reactions.iter().any(|reaction|
+                                                    reaction.user_id == self.my_id && reaction.emoji_name == *name);
+                                                let symbol = emoji_symbol(name);
+                                                let texture = self.inline_emoji.get(name)
+                                                    .and_then(|id| self.emoji_texture(id, ui.ctx()))
+                                                    .map(|texture| texture.id())
+                                                    .or_else(|| self.color_emojis.texture(ui.ctx(), &symbol));
+                                                let button = if let Some(id) = texture {
+                                                    egui::Button::image(egui::Image::new((id, egui::vec2(18.0, 18.0))))
+                                                } else {
+                                                    egui::Button::new(name.chars().take(3).collect::<String>())
+                                                };
+                                                let verb = if mine { "Снять" } else { "Поставить" };
+                                                if ui.add(button.selected(mine))
+                                                    .on_hover_text(format!("{verb} реакцию :{name}:")).clicked() {
+                                                    action = Some(Action::ReactEmoji(post.id.clone(), name.clone()));
+                                                }
+                                            }
                                         }
                                         let saved = self.saved_ids.contains(&post.id);
                                         if native_icons::button(ui, UiIcon::Bookmark)
@@ -6159,6 +6196,8 @@ impl LiteApp {
                                 "Компактное отображение сообщений");
                             ui.checkbox(&mut self.compact_post_actions,
                                 "Скрывать дополнительные действия до наведения на сообщение");
+                            ui.checkbox(&mut self.one_click_reactions,
+                                "Показывать быстрые реакции на сообщениях");
                             ui.checkbox(&mut self.collapse_long_messages,
                                 "Сворачивать длинные сообщения");
                             ui.weak("Длинные сообщения показываются кратко до раскрытия; "

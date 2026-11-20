@@ -1012,19 +1012,28 @@ impl Api {
         Ok(())
     }
 
-    pub fn toggle_reaction(&self, post: &Post, emoji: &str) -> Result<()> {
+    /// Returns true for an added reaction and false for a removed reaction.
+    pub fn toggle_reaction(&self, post_id: &str, cached: Option<&Post>, emoji: &str) -> Result<bool> {
+        safe_file_id(post_id)?;
+        let emoji = emoji_name(emoji)?;
+        let fetched: Post;
+        let post = match cached {
+            Some(post) => post,
+            None => {
+                fetched = self.get(&format!("/posts/{post_id}"))?;
+                &fetched
+            }
+        };
         let mine = post.metadata.reactions.iter()
             .any(|r| r.user_id == self.me.id && r.emoji_name == emoji);
         if mine {
-            safe_file_id(&post.id)?;
-            let emoji = emoji_name(emoji)?;
             response_ok(self.client.delete(self.url(&format!(
-                "/users/{}/posts/{}/reactions/{emoji}", self.me.id, post.id)))
+                "/users/{}/posts/{post_id}/reactions/{emoji}", self.me.id)))
                 .bearer_auth(&self.token).send().context("Не удалось снять реакцию")?)?;
         } else {
-            self.react(&post.id, emoji)?;
+            self.react(post_id, emoji)?;
         }
-        Ok(())
+        Ok(!mine)
     }
 
     pub fn channel_directory(&self, team_id: &str, search: &str) -> Result<Vec<Channel>> {

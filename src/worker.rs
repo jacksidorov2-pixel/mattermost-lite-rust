@@ -156,6 +156,7 @@ pub enum Event {
     Memberships(Vec<ChannelMember>),
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
     Viewed(String),
+    ReactionChanged { post_id: String, emoji: String, added: bool },
     OperationDone(String),
     ReminderSaved(String),
     ReminderError { post_id: String, message: String },
@@ -1628,16 +1629,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(api) = api.as_mut() {
                     let current = last_posts.iter().chain(last_thread.iter())
                         .find(|post| post.id == post_id);
-                    let outcome = if let Some(post) = current {
-                        api.toggle_reaction(post, &emoji)
-                    } else {
-                        api.react(&post_id, &emoji)
-                    };
-                    match outcome {
-                        Ok(()) => {
-                            let _ = events.send(Event::OperationDone(format!("Реакция :{emoji}: добавлена")));
-                            last_posts.clear();
+                    let refresh_thread = !thread_root.is_empty() &&
+                        last_thread.iter().any(|post| post.id == post_id);
+                    let emoji = emoji.trim().trim_matches(':');
+                    match api.toggle_reaction(&post_id, current, emoji) {
+                        Ok(added) => {
+                            for post in last_posts.iter_mut().chain(&mut last_thread).filter(|p| p.id == post_id) {
+                                post.set_reaction(&api.me.id, emoji, added);
+                            }
+                            let _ = events.send(Event::ReactionChanged { post_id, emoji: emoji.to_owned(), added });
                             if !channel.is_empty() { let _ = emit_posts(api, &channel, &events, &mut last_posts); }
+                            if refresh_thread { let _ = emit_thread(api, &thread_root, &events, &mut last_thread); }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Реакция: {err}"))); }
                     }

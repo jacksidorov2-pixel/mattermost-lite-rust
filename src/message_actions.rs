@@ -68,9 +68,39 @@ pub fn popup_button(
     }
 }
 
+/// The toolbar starts with Mattermost's defaults. A successful addition moves
+/// that emoji to the front. Keep only the three visible names in memory.
+pub struct QuickReactions([String; 3]);
+
+impl Default for QuickReactions {
+    fn default() -> Self {
+        Self(["thumbsup", "grinning", "white_check_mark"].map(String::from))
+    }
+}
+
+impl QuickReactions {
+    pub fn names(&self) -> &[String; 3] { &self.0 }
+
+    pub fn added(&mut self, name: String) {
+        let index = self.0.iter().position(|entry| *entry == name).unwrap_or(2);
+        self.0[..=index].rotate_right(1);
+        self.0[0] = name;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_reactions_keep_three_unique_names_in_recent_order() {
+        let mut quick = QuickReactions::default();
+        assert_eq!(quick.names(), &["thumbsup", "grinning", "white_check_mark"]);
+        quick.added("company_fox".into());
+        quick.added("grinning".into());
+        quick.added("grinning".into());
+        assert_eq!(quick.names(), &["grinning", "company_fox", "thumbsup"]);
+    }
     #[test]
     fn pointer_can_cross_another_button_and_select_an_off_row_action() {
         use eframe::egui::{self, pos2, vec2, Event, PointerButton, Pos2};

@@ -282,6 +282,16 @@ pub struct Post {
 }
 
 impl Post {
+    pub fn set_reaction(&mut self, user: &str, name: &str, added: bool) {
+        let reactions = &mut self.metadata.reactions;
+        let matches = |r: &PostReaction| r.user_id == user && r.emoji_name == name;
+        if !added {
+            reactions.retain(|r| !matches(r));
+        } else if !reactions.iter().any(matches) {
+            reactions.push(PostReaction { user_id: user.into(), emoji_name: name.into() });
+        }
+    }
+
     /// A thread reply belongs only to the discussion panel, never the main timeline.
     pub fn is_channel_root(&self) -> bool { self.root_id.is_empty() }
     pub fn is_system(&self) -> bool { self.kind.starts_with("system_") }
