@@ -161,6 +161,8 @@ pub struct LiteApp {
     history_loading: bool, history_exhausted: bool, history_browsing: bool,
     history_anchor_pending: Option<String>, history_anchor: Option<String>,
     history_scroll_latest: bool,
+    new_messages_marker: Option<(String, i64)>,
+    unread_scroll_pending: bool,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
@@ -336,6 +338,7 @@ impl Default for LiteApp {
             history_loading: false, history_exhausted: false, history_browsing: false,
             history_anchor_pending: None, history_anchor: None,
             history_scroll_latest: false,
+            new_messages_marker: None, unread_scroll_pending: false,
             recent_posts: HashMap::new(), dm_sidebar_limit: preferences.dm_limit,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
@@ -2822,6 +2825,11 @@ impl LiteApp {
 
     fn open_channel(&mut self, id: String) {
         if self.channel_id == id { self.nav_skip_record = false; return; }
+        self.new_messages_marker = self.channels.iter().find(|ch| ch.id == id)
+            .and_then(|ch| self.membership.get(&id)
+                .and_then(|member| crate::new_messages::on_open(ch, member)))
+            .map(|at| (id.clone(), at));
+        self.unread_scroll_pending = self.new_messages_marker.is_some();
         self.editing_id.clear();
         self.editing_text.clear();
         self.editing_focus_pending = false;
@@ -4235,6 +4243,11 @@ impl LiteApp {
         let newest_post = posts.iter().rev()
             .find(|post| post.delete_at == 0 && post.is_channel_root() && !post.is_system())
             .map(|post| post.id.clone());
+        let first_unread = if thread { None }
+            else { self.new_messages_marker.as_ref()
+                .filter(|(channel, _)| channel == &self.channel_id)
+                .and_then(|(_, cutoff)| crate::new_messages::first_unread_post_id(posts, *cutoff))
+                .map(str::to_owned) };
         // Each conversation has a stable scroll position. Reusing one scroll
         // ID across all channels caused visual jumps on chat switches.
         let scroll_id = if thread {
@@ -4253,6 +4266,25 @@ impl LiteApp {
             let pointer = ui.ctx().pointer_hover_pos();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
+                if first_unread.as_deref() == Some(post.id.as_str()) {
+                    previous_author.clear();
+                    previous_timestamp = 0;
+                    ui.add_space(5.0);
+                    let divider = ui.horizontal(|ui| {
+                        ui.colored_label(self.theme_palette.separator,
+                            RichText::new("Новые сообщения").strong().size(11.5));
+                        let remaining = ui.available_width().max(1.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(remaining, 1.0), egui::Sense::hover());
+                        ui.painter().line_segment([rect.left_center(), rect.right_center()],
+                            egui::Stroke::new(1.0, self.theme_palette.separator));
+                    });
+                    ui.add_space(6.0);
+                    if self.unread_scroll_pending {
+                        ui.scroll_to_rect(divider.response.rect, Some(egui::Align::Center));
+                        self.unread_scroll_pending = false;
+                    }
+                }
                 if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
                     let date = date.with_timezone(&Local).format("%d.%m.%Y").to_string();
                     if previous_date != date {

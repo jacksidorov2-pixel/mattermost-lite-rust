@@ -265,3 +265,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Mixed themes (dark sidebar/light center) have independent foreground colors. Native rendering uses the theme across panels, compact editor and windows; sidebar default width 264px matches the official CSS baseline.
 - Local display selector offers match-server/default/presets/legacy; no Electron, embedded browser, or theme network polling.
 - See PARITY_UPSTREAM.md for remaining feature and visual differences.
+
+## v0.56 — server-informed new message divider
+- A channel visit snapshots the server's `last_viewed_at` and unread counters before the REST view call; post history renders a **New messages** line before the first newer root post (never thread-only or system events).
+- On opening an unread channel, the first visible unread row is scrolled into view once. Already-read channels, thread panels and invalid/unknown timestamps do not show an invented marker. No new polling/caches.
