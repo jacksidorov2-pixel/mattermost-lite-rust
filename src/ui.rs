@@ -4748,7 +4748,14 @@ impl LiteApp {
                     let position = egui::pos2(
                         row.response.rect.right() - if thread { 125.0 } else { 145.0 },
                         row.response.rect.top() + 1.0);
-                    let tools = egui::Area::new(egui::Id::new(("post_tools_v052", post.id.as_str())))
+                    // The root post may appear in both the timeline and the
+                    // right-side thread; the two toolbars need separate egui IDs.
+                    let tools = egui::Area::new(egui::Id::new((
+                        "post_tools_v059",
+                        self.channel_id.as_str(),
+                        if thread { self.thread_id.as_str() } else { "" },
+                        post.id.as_str(),
+                    )))
                         .fixed_pos(position).order(egui::Order::Foreground)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::default().fill(self.theme_palette.role(SURFACE))
