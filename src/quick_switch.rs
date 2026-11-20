@@ -110,6 +110,7 @@ mod tests {
         let membership = HashMap::from([("b".to_owned(), ChannelMember {
             channel_id: "b".into(), user_id: "me".into(),
             notify_props: HashMap::new(), msg_count: 1, mention_count: 0,
+            last_viewed_at: 0,
         })]);
         let result = search(&channels, &HashMap::new(), "me", "current", "project",
             &favorite, &membership, 2);

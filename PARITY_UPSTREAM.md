@@ -13,7 +13,7 @@ Official reference: https://github.com/mattermost/mattermost — relevant UI sou
 | `components/forward_post_modal` | Text forward to different channels/DMs | Rich destination UX, attachments, inline forwarded presentation |
 | `components/user_settings` | Local appearance and notification settings, profile | Full remote advanced, sidebar, push and security preferences |
 | `components/post_view/file_attachment` | File cards, image preview, upload and downloads | Audio/video, galleries, file search and richer previews |
-| `components/post_view/new_message_separator` | Not present | Server last-view based visual divider |
+| `components/post_view/new_message_separator` | v0.56 server-last-view unread divider and initial scroll | Additional actions and exact animation |
 | `components/post_view/post_list_virtualized` | Bounded incremental pagination | Native virtualized row layout with stable scroll anchors |
 | `components/emoji_picker` | Standard/custom emoji and reactions | Complete variants, GIF timing, exact baseline and grid parity |
 | Apps, Calls, Boards and Playbooks | Slash commands, external links | Native integrations subject to user permissions and APIs |

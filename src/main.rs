@@ -32,6 +32,7 @@ mod post_priority;
 mod post_people;
 mod broadcast_mentions;
 mod theme_parity;
+mod new_messages;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();

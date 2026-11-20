@@ -161,6 +161,8 @@ pub struct LiteApp {
     history_loading: bool, history_exhausted: bool, history_browsing: bool,
     history_anchor_pending: Option<String>, history_anchor: Option<String>,
     history_scroll_latest: bool,
+    new_messages_marker: Option<(String, i64)>,
+    unread_scroll_pending: bool,
     recent_posts: HashMap<String, Vec<Post>>, dm_sidebar_limit: usize,
     nav_back: Vec<String>, nav_forward: Vec<String>, nav_skip_record: bool,
     thread_id: String, thread_posts: Vec<Post>,
@@ -336,6 +338,7 @@ impl Default for LiteApp {
             history_loading: false, history_exhausted: false, history_browsing: false,
             history_anchor_pending: None, history_anchor: None,
             history_scroll_latest: false,
+            new_messages_marker: None, unread_scroll_pending: false,
             recent_posts: HashMap::new(), dm_sidebar_limit: preferences.dm_limit,
             nav_back: Vec::new(), nav_forward: Vec::new(), nav_skip_record: false,
             thread_id: String::new(), thread_posts: vec![],
@@ -1090,6 +1093,23 @@ fn theme_color(dark: bool, color: Color32) -> Color32 {
     else if color == MUTED { Color32::from_rgb(98, 117, 128) }
     else if color == WHITE { Color32::from_rgb(33, 52, 65) }
     else { color }
+}
+
+/// Native per-panel widget styling. Denim/Sapphire have a LIGHT center and
+/// DARK sidebar: body visuals alone would make buttons/text inputs unreadable.
+fn configure_sidebar_widgets(ui: &mut egui::Ui, theme: Palette) {
+    let v = ui.visuals_mut();
+    v.override_text_color = Some(theme.sidebar_text);
+    v.widgets.noninteractive.bg_fill = theme.nav;
+    v.widgets.inactive.bg_fill = theme.nav;
+    v.widgets.hovered.bg_fill = theme.selected;
+    v.widgets.active.bg_fill = theme.selected;
+    v.widgets.open.bg_fill = theme.selected;
+    v.widgets.noninteractive.fg_stroke.color = theme.sidebar_muted;
+    v.widgets.inactive.fg_stroke.color = theme.sidebar_text;
+    v.widgets.hovered.fg_stroke.color = theme.sidebar_text;
+    v.widgets.active.fg_stroke.color = theme.sidebar_text;
+    v.widgets.open.fg_stroke.color = theme.sidebar_text;
 }
 
 /// Compact readable counters; red for mentions and neutral for unread posts.
@@ -2822,6 +2842,11 @@ impl LiteApp {
 
     fn open_channel(&mut self, id: String) {
         if self.channel_id == id { self.nav_skip_record = false; return; }
+        self.new_messages_marker = self.channels.iter().find(|ch| ch.id == id)
+            .and_then(|ch| self.membership.get(&id)
+                .and_then(|member| crate::new_messages::on_open(ch, member)))
+            .map(|at| (id.clone(), at));
+        self.unread_scroll_pending = self.new_messages_marker.is_some();
         self.editing_id.clear();
         self.editing_text.clear();
         self.editing_focus_pending = false;
@@ -3459,7 +3484,7 @@ impl LiteApp {
         egui::TopBottomPanel::top("app_header")
             .frame(egui::Frame::default().fill(self.theme_palette.role(TOP)).inner_margin(egui::Margin::symmetric(8, 5)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.theme_palette.sidebar_text);
+                configure_sidebar_widgets(ui, self.theme_palette);
                 let current_team = self.teams.iter().find(|t| t.id == self.team_id)
                     .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".to_owned());
                 let mut switch_team = None;
@@ -3694,7 +3719,7 @@ impl LiteApp {
         egui::SidePanel::left("team_rail").resizable(false).exact_width(66.0)
             .frame(egui::Frame::default().fill(self.theme_palette.role(RAIL)).inner_margin(egui::Margin::symmetric(6, 10)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.theme_palette.sidebar_text);
+                configure_sidebar_widgets(ui, self.theme_palette);
                 ui.vertical_centered(|ui| {
                     ui.small("КОМ.");
                     ui.add_space(12.0);
@@ -3722,7 +3747,7 @@ impl LiteApp {
             .resizable(true).default_width(264.0).min_width(200.0).max_width(350.0)
             .frame(egui::Frame::default().fill(self.theme_palette.role(NAV)).inner_margin(egui::Margin::symmetric(8, 8)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.theme_palette.sidebar_text);
+                configure_sidebar_widgets(ui, self.theme_palette);
                 let team_name = self.teams.iter().find(|t| t.id == self.team_id)
                     .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".into());
                 ui.horizontal(|ui| {
@@ -4235,6 +4260,11 @@ impl LiteApp {
         let newest_post = posts.iter().rev()
             .find(|post| post.delete_at == 0 && post.is_channel_root() && !post.is_system())
             .map(|post| post.id.clone());
+        let first_unread = if thread { None }
+            else { self.new_messages_marker.as_ref()
+                .filter(|(channel, _)| channel == &self.channel_id)
+                .and_then(|(_, cutoff)| crate::new_messages::first_unread_post_id(posts, *cutoff))
+                .map(str::to_owned) };
         // Each conversation has a stable scroll position. Reusing one scroll
         // ID across all channels caused visual jumps on chat switches.
         let scroll_id = if thread {
@@ -4253,6 +4283,25 @@ impl LiteApp {
             let pointer = ui.ctx().pointer_hover_pos();
             for post in posts.iter().filter(|p| p.delete_at == 0
                 && (thread || p.is_channel_root())) {
+                if first_unread.as_deref() == Some(post.id.as_str()) {
+                    previous_author.clear();
+                    previous_timestamp = 0;
+                    ui.add_space(5.0);
+                    let divider = ui.horizontal(|ui| {
+                        ui.colored_label(self.theme_palette.separator,
+                            RichText::new("Новые сообщения").strong().size(11.5));
+                        let remaining = ui.available_width().max(1.0);
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(remaining, 1.0), egui::Sense::hover());
+                        ui.painter().line_segment([rect.left_center(), rect.right_center()],
+                            egui::Stroke::new(1.0, self.theme_palette.separator));
+                    });
+                    ui.add_space(6.0);
+                    if self.unread_scroll_pending {
+                        ui.scroll_to_rect(divider.response.rect, Some(egui::Align::Center));
+                        self.unread_scroll_pending = false;
+                    }
+                }
                 if let Some(date) = DateTime::<Utc>::from_timestamp_millis(post.create_at) {
                     let date = date.with_timezone(&Local).format("%d.%m.%Y").to_string();
                     if previous_date != date {

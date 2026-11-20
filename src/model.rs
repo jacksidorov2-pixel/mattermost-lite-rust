@@ -134,6 +134,8 @@ pub struct ChannelMember {
     pub msg_count: i64,
     #[serde(default)]
     pub mention_count: i64,
+    #[serde(default)]
+    pub last_viewed_at: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
