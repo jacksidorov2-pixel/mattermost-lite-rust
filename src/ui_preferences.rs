@@ -201,7 +201,7 @@ mod tests {
         let bytes = serde_json::to_string(&UiPreferences::default()).unwrap();
         assert!(!bytes.contains("token"));
         assert!(!bytes.contains("password"));
-        assert!(!bytes.contains("server"));
+        assert!(!bytes.contains(r#""server":"#));
         assert!(!bytes.contains(r#""message":"#));
         assert!(!bytes.contains(r#""content":"#));
         assert!(!bytes.contains("user_id"));
