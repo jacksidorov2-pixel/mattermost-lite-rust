@@ -669,6 +669,31 @@ fn editor_binding(key: egui::Key, modifiers: egui::Modifiers) -> Option<EditorSh
         (key == bound && modifiers.matches_exact(required)).then_some(action))
 }
 
+/// Dock below the history while laying the input, wrapped controls and Send top-to-bottom.
+fn composer_dock(ui: &mut egui::Ui, thread: bool, contents: impl FnOnce(&mut egui::Ui)) {
+    let limit = (ui.available_height() * 0.6).max(1.0);
+    let dock_id = if thread { "thread_composer_dock" } else { "channel_composer_dock" };
+    egui::TopBottomPanel::bottom(dock_id)
+        .frame(egui::Frame::NONE).show_separator_line(false)
+        .default_height(150.0).min_height(0.0).show_inside(ui, |ui| {
+            // Measure up to the limit even when the previous frame had fewer rows.
+            ui.set_max_height(limit);
+            egui::ScrollArea::vertical().id_salt(dock_id).max_height(limit)
+                .min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, contents);
+        });
+}
+
+fn send_button(ui: &mut egui::Ui, enabled: bool, fill: Color32, enter_sends: bool) -> egui::Response {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(egui::vec2(width, 29.0),
+        egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_enabled(enabled, egui::Button::new("Отправить")
+                .min_size(egui::vec2(width.min(112.0), 29.0)).fill(fill))
+                .on_hover_text(if enter_sends { "Отправить сообщение (Enter или Ctrl+Enter)" }
+                    else { "Отправить сообщение (Ctrl+Enter)" })
+        }).inner
+}
+
 fn editor_shortcut(ui: &egui::Ui, id: egui::Id) -> Option<EditorShortcut> {
     if !ui.memory(|memory| memory.has_focus(id)) { return None; }
     ui.input_mut(|input| {
@@ -5198,7 +5223,9 @@ impl LiteApp {
         let mut send = plain_enter_send;
         let mut edit_last = false;
         let mut schedule = false;
-        let mut attach = false;
+        let mut attach = !pending && attachments.len() < 5 && ui.memory(|m| m.has_focus(editor_id))
+            && ui.input_mut(|input| input.modifiers.matches_exact(egui::Modifiers::CTRL)
+                && input.consume_key(egui::Modifiers::CTRL, egui::Key::U));
         let mut open_emoji = false;
         let mut open_slash_picker = false;
         let mut toggle_preview = false;
@@ -5271,7 +5298,11 @@ impl LiteApp {
                     if ui.small_button(if shown { "Скрыть превью" } else { "Предпросмотр" })
                         .on_hover_text("Показать отформатированное сообщение")
                         .clicked() { toggle_preview = true; }
-                    if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
+                    if ui.add_enabled_ui(!pending && attachments.len() < 5, |ui|
+                        native_icons::button(ui, UiIcon::Attach)
+                            .on_hover_text("Прикрепить файлы (Ctrl+U)").clicked()).inner {
+                        attach = true;
+                    }
                     if ui.add_enabled(!pending, egui::Button::new("Скриншот"))
                         .on_hover_text("Вставить изображение из буфера обмена (Ctrl+V)").clicked() {
                         paste_image = true;
@@ -5330,23 +5361,10 @@ impl LiteApp {
                         });
                     });
                 }
-                // Keep the primary action outside the wrapping formatting row.
-                // A narrow split-pane never pushes Send beyond the right edge.
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let available = ui.available_width().max(78.0);
-                        if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
-                            egui::Button::new("Отправить")
-                                .min_size(egui::vec2(available.min(112.0), 29.0))
-                                .fill(self.theme_palette.role(ACTIVE)))
-                            .on_hover_text(if self.enter_to_send {
-                                "Отправить сообщение (Enter или Ctrl+Enter)"
-                            } else { "Отправить сообщение (Ctrl+Enter)" })
-                            .clicked() {
-                            send = true;
-                        }
-                    });
-                });
+                if send_button(ui, !pending && (!draft.trim().is_empty() || has_files),
+                    self.theme_palette.role(ACTIVE), self.enter_to_send).clicked() {
+                    send = true;
+                }
             });
         if toggle_preview {
             if thread { self.thread_preview = !self.thread_preview; }
@@ -5767,19 +5785,13 @@ impl LiteApp {
                     }
                 });
                 let posts = std::mem::take(&mut self.posts);
-                let mut action = None;
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                composer_dock(ui, false, |ui| {
                     self.composer(ui, false);
                     if let Some(text) = self.typing_label("") {
-                        ui.label(RichText::new(text).size(11.0)
-                            .color(self.theme_palette.role(MUTED)));
+                        ui.label(RichText::new(text).size(11.0).color(self.theme_palette.role(MUTED)));
                     }
-                    let remaining = ui.available_size();
-                    ui.allocate_ui_with_layout(remaining,
-                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                            action = self.posts_view(ui, &posts, false);
-                        });
                 });
+                let action = self.posts_view(ui, &posts, false);
                 self.posts = posts;
                 if let Some(action) = action { self.act(action); }
             });
@@ -5875,19 +5887,13 @@ impl LiteApp {
                     ui.label(RichText::new(reply_count_label(replies))
                         .color(self.theme_palette.role(MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
-                    let mut action = None;
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    composer_dock(ui, true, |ui| {
                         self.composer(ui, true);
                         if let Some(text) = self.typing_label(&self.thread_id) {
-                            ui.label(RichText::new(text).size(11.0)
-                                .color(self.theme_palette.role(MUTED)));
+                            ui.label(RichText::new(text).size(11.0).color(self.theme_palette.role(MUTED)));
                         }
-                        let remaining = ui.available_size();
-                        ui.allocate_ui_with_layout(remaining,
-                            egui::Layout::top_down(egui::Align::Min), |ui| {
-                                action = self.posts_view(ui, &posts, true);
-                            });
                     });
+                    let action = self.posts_view(ui, &posts, true);
                     self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
                 }
@@ -7047,6 +7053,7 @@ impl LiteApp {
                         ("Enter / Shift+Enter", "Отправка по настройке / новая строка"),
                         ("↑ в пустом редакторе", "Редактировать последнее своё сообщение"),
                         ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
+                        ("Ctrl+U", "Прикрепить файлы к сообщению или ответу"),
                         ("Ctrl+Alt+K / C / P", "Ссылка / встроенный код / предпросмотр"),
                         ("Shift+Alt+X", "Зачёркнутый текст"),
                         ("Shift+Alt+7 / 8 / 9", "Нумерованный список / маркеры / цитата"),
@@ -8218,6 +8225,40 @@ mod tests {
         assert_eq!(editor_binding(Key::P, Modifiers::CTRL | Modifiers::ALT), Some(EditorShortcut::Preview));
         assert_eq!(editor_binding(Key::Num7, Modifiers::SHIFT | Modifiers::ALT),
             Some(EditorShortcut::Format("\n1. пункт списка")));
+    }
+
+    #[test]
+    fn composer_keeps_send_below_wrapped_controls_in_both_panes() {
+        use eframe::egui::{self, pos2, vec2};
+        for (width, thread) in [(230.0, true), (320.0, true), (630.0, false)] {
+            let ctx = egui::Context::default();
+            let mut rects = None;
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let panel = ui.available_rect_before_wrap();
+                        super::composer_dock(ui, thread, |ui| {
+                            let editor = ui.text_edit_multiline(&mut String::new()).rect;
+                            let tools = ui.horizontal_wrapped(|ui| {
+                                for label in ["B", "I", "S", "{}", "1.", "Цитата", "Ссылка",
+                                    "Блок кода", "Предпросмотр", "Скриншот", "Эмодзи"] {
+                                    let _ = ui.small_button(label);
+                                }
+                            }).response.rect;
+                            let send = super::send_button(ui, true, egui::Color32::GRAY, true).rect;
+                            rects = Some((panel, editor, tools, send));
+                        });
+                    });
+                });
+            }
+            let (panel, editor, tools, send) = rects.unwrap();
+            assert!(editor.bottom() <= tools.top() && tools.bottom() <= send.top());
+            assert!(panel.contains_rect(send), "{width}: {send:?} outside {panel:?}");
+        }
     }
 
     #[test]
