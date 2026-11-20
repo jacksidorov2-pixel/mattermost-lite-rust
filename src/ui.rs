@@ -1095,6 +1095,23 @@ fn theme_color(dark: bool, color: Color32) -> Color32 {
     else { color }
 }
 
+/// Native per-panel widget styling. Denim/Sapphire have a LIGHT center and
+/// DARK sidebar: body visuals alone would make buttons/text inputs unreadable.
+fn configure_sidebar_widgets(ui: &mut egui::Ui, theme: Palette) {
+    let v = ui.visuals_mut();
+    v.override_text_color = Some(theme.sidebar_text);
+    v.widgets.noninteractive.bg_fill = theme.nav;
+    v.widgets.inactive.bg_fill = theme.nav;
+    v.widgets.hovered.bg_fill = theme.selected;
+    v.widgets.active.bg_fill = theme.selected;
+    v.widgets.open.bg_fill = theme.selected;
+    v.widgets.noninteractive.fg_stroke.color = theme.sidebar_muted;
+    v.widgets.inactive.fg_stroke.color = theme.sidebar_text;
+    v.widgets.hovered.fg_stroke.color = theme.sidebar_text;
+    v.widgets.active.fg_stroke.color = theme.sidebar_text;
+    v.widgets.open.fg_stroke.color = theme.sidebar_text;
+}
+
 /// Compact readable counters; red for mentions and neutral for unread posts.
 fn paint_sidebar_counter(ui: &mut egui::Ui,
     badge: &crate::message_presentation::UnreadBadge) {
@@ -3467,7 +3484,7 @@ impl LiteApp {
         egui::TopBottomPanel::top("app_header")
             .frame(egui::Frame::default().fill(self.theme_palette.role(TOP)).inner_margin(egui::Margin::symmetric(8, 5)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.theme_palette.sidebar_text);
+                configure_sidebar_widgets(ui, self.theme_palette);
                 let current_team = self.teams.iter().find(|t| t.id == self.team_id)
                     .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".to_owned());
                 let mut switch_team = None;
@@ -3702,7 +3719,7 @@ impl LiteApp {
         egui::SidePanel::left("team_rail").resizable(false).exact_width(66.0)
             .frame(egui::Frame::default().fill(self.theme_palette.role(RAIL)).inner_margin(egui::Margin::symmetric(6, 10)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.theme_palette.sidebar_text);
+                configure_sidebar_widgets(ui, self.theme_palette);
                 ui.vertical_centered(|ui| {
                     ui.small("КОМ.");
                     ui.add_space(12.0);
@@ -3730,7 +3747,7 @@ impl LiteApp {
             .resizable(true).default_width(264.0).min_width(200.0).max_width(350.0)
             .frame(egui::Frame::default().fill(self.theme_palette.role(NAV)).inner_margin(egui::Margin::symmetric(8, 8)))
             .show(ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.theme_palette.sidebar_text);
+                configure_sidebar_widgets(ui, self.theme_palette);
                 let team_name = self.teams.iter().find(|t| t.id == self.team_id)
                     .map(|t| t.label().to_owned()).unwrap_or_else(|| "Все команды".into());
                 ui.horizontal(|ui| {
