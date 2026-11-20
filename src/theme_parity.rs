@@ -137,7 +137,7 @@ mod tests{
             Preference{category:"theme".into(),name:"".into(),
                 value:r#"{"type":"Denim"}"#.into()},
             Preference{category:"theme".into(),name:"team".into(),
-                value:r#"{"type":"Indigo","sidebarBg":"#010203"}"#.into()},
+                value:r##"{"type":"Indigo","sidebarBg":"#010203"}"##.into()},
         ];
         assert_eq!(choose("server",&prefs,"team",true).nav,Color32::from_rgb(1,2,3));
         assert_eq!(choose("server",&prefs,"other",true),Palette::preset("denim").unwrap());
