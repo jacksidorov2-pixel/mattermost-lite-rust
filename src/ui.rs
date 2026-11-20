@@ -512,6 +512,17 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
     }
 }
 
+fn adjacent_index(len: usize, current: Option<usize>, reverse: bool) -> Option<usize> {
+    if len == 0 { return None; }
+    Some(match current {
+        None if reverse => len - 1,
+        None => 0,
+        Some(0) if reverse => len - 1,
+        Some(index) if reverse => index - 1,
+        Some(index) => (index + 1) % len,
+    })
+}
+
 fn next_unread_id(order: &[String], current: &str,
     unread: &HashSet<String>, reverse: bool) -> Option<String> {
     if order.is_empty() { return None; }
@@ -2778,31 +2789,16 @@ impl LiteApp {
         }
     }
 
-    fn cycle_channel(&mut self, reverse: bool) {
-        let mut ordered = Vec::<String>::new();
-        if self.sidebar_team == self.team_id && !self.sidebar_categories.is_empty() {
-            for category in &self.sidebar_categories {
-                if self.category_collapsed.get(&category.id)
-                    .copied().unwrap_or(category.collapsed) { continue; }
-                for id in &category.channel_ids {
-                    if self.channels.iter().any(|ch| &ch.id == id)
-                        && !ordered.contains(id) { ordered.push(id.clone()); }
-                }
-            }
-        } else {
-            for ch in &self.channels {
-                if !ordered.contains(&ch.id) { ordered.push(ch.id.clone()); }
-            }
-        }
-        if ordered.is_empty() { return; }
-        let current = ordered.iter().position(|id| id == &self.channel_id)
-            .unwrap_or(0);
-        let next = if reverse { (current + ordered.len() - 1) % ordered.len() }
-            else { (current + 1) % ordered.len() };
-        if ordered[next] != self.channel_id {
-            self.open_channel(ordered[next].clone());
+    fn select_sidebar_team(&mut self, team: String) {
+        if self.team_id == team { return; }
+        self.team_id.clone_from(&team);
+        self.sidebar_categories.clear();
+        self.sidebar_team.clear();
+        if !team.is_empty() {
+            self.command(Command::LoadSidebarCategories(team));
         }
     }
+
 
     fn jump_unread_channel(&mut self, reverse: bool) {
         let mut order = Vec::new();
@@ -3660,12 +3656,7 @@ impl LiteApp {
                     });
                 });
                 if let Some(team) = switch_team {
-                    self.team_id = team.clone();
-                    self.sidebar_categories.clear();
-                    self.sidebar_team.clear();
-                    if !team.is_empty() {
-                        self.command(Command::LoadSidebarCategories(team));
-                    }
+                    self.select_sidebar_team(team);
                 }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
@@ -3797,7 +3788,7 @@ impl LiteApp {
             });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
+    fn sidebar(&mut self, ctx: &egui::Context, cycle_reverse: Option<bool>) {
         egui::SidePanel::left("channel_sidebar")
             .resizable(true).default_width(264.0).min_width(200.0).max_width(350.0)
             .frame(egui::Frame::default().fill(self.theme_palette.role(NAV)).inner_margin(egui::Margin::symmetric(8, 8)))
@@ -3965,6 +3956,7 @@ impl LiteApp {
                 } else { Vec::new() };
                 let mut move_action: Option<(String, String)> = None;
                 let mut open_channel = None;
+                let mut navigation_order = Vec::new();
                 let mut sections = self.sections;
                 let mut toggle_category: Option<(String, bool)> = None;
                 let mut rename_category: Option<(String, String)> = None;
@@ -4077,7 +4069,7 @@ impl LiteApp {
                                     unread > 0 || mention > 0, &self.users, &self.my_id) {
                                     continue;
                                 }
-                                /* status and channel icon rendered separately */
+                                if cycle_reverse.is_some() { navigation_order.push(ch.id.clone()); }
                                 let mut label = ch.label(&self.users, &self.my_id);
                                 if let Some(rest) = label.strip_prefix("# ") { label = rest.to_string(); }
                                 if ch.kind == "D" { label = label.trim_start_matches('@').to_owned(); }
@@ -4228,7 +4220,7 @@ impl LiteApp {
                                 .unwrap_or((0, 0));
                             if !is_visible(ch, &self.team_id, &filter, self.unread_only,
                                 unread > 0 || mention > 0, &self.users, &self.my_id) { continue; }
-                            /* status and channel icon rendered separately */
+                            if cycle_reverse.is_some() { navigation_order.push(ch.id.clone()); }
                             let mut text = ch.label(&self.users, &self.my_id);
                             if let Some(s) = text.strip_prefix("# ") { text = s.to_string(); }
                             if ch.kind == "D" { text = text.trim_start_matches('@').to_owned(); }
@@ -4257,6 +4249,12 @@ impl LiteApp {
                     }
                     }
                 });
+                if let Some(reverse) = cycle_reverse {
+                    if let Some(index) = adjacent_index(navigation_order.len(),
+                        navigation_order.iter().position(|id| id == &self.channel_id), reverse) {
+                        open_channel = Some(navigation_order.swap_remove(index));
+                    }
+                }
                 self.sections = sections;
                 if let Some((id, direction)) = reorder_category {
                     self.command(Command::ReorderSidebarCategory {
@@ -6915,8 +6913,11 @@ impl LiteApp {
                         ("Ctrl+F", "Поиск сообщений"),
                         ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
                         ("Alt+Shift+↓ / ↑", "Следующий / предыдущий непрочитанный канал"),
-                        ("Ctrl+Tab", "Следующий канал"),
-                        ("Ctrl+Shift+Tab", "Предыдущий канал"),
+                        ("Alt+↓ / Ctrl+Tab", "Следующий канал в боковой панели"),
+                        ("Alt+↑ / Ctrl+Shift+Tab", "Предыдущий канал в боковой панели"),
+                        ("Ctrl+Alt+↑ / ↓", "Предыдущая / следующая команда"),
+                        ("Ctrl+Shift+U", "Переключить фильтр непрочитанных"),
+                        ("Ctrl+Shift+A", "Открыть настройки пользователя"),
                         ("Ctrl+J", "Открыть черновики"),
                         ("Ctrl+Shift+D", "Новое личное сообщение"),
                         ("Ctrl+Enter", "Отправить сообщение (всегда)"),
@@ -6924,7 +6925,7 @@ impl LiteApp {
                         ("↑ в пустом редакторе", "Редактировать последнее своё сообщение"),
                         ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
                         ("Ctrl+R", "Обновить сообщения"),
-                        ("F1", "Показать горячие клавиши"),
+                        ("Ctrl+/ или F1", "Показать горячие клавиши"),
                         ("Esc", "Закрыть текущую панель")
                     ] {
                         ui.horizontal(|ui| {
@@ -7705,8 +7706,9 @@ impl eframe::App for LiteApp {
             });
             if !dropped.is_empty() { self.queue_attachments(false, dropped); }
         }
+        let mut cycle_reverse = None;
         if self.connected {
-            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
                     ctrl && i.key_pressed(egui::Key::K),
@@ -7714,8 +7716,6 @@ impl eframe::App for LiteApp {
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
                     ctrl && i.key_pressed(egui::Key::R),
                     i.key_pressed(egui::Key::Escape),
-                    ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab),
-                    ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab),
                     ctrl && i.key_pressed(egui::Key::J),
                     i.key_pressed(egui::Key::F1),
                     i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
@@ -7728,8 +7728,43 @@ impl eframe::App for LiteApp {
             if forward { self.go_forward(); }
             if unread_next { self.jump_unread_channel(false); }
             if unread_prev { self.jump_unread_channel(true); }
-            if next { self.cycle_channel(false); }
-            if prev { self.cycle_channel(true); }
+            if !self.quick_switch_open && !self.user_settings_open && self.open_post_menu.is_none() {
+                use egui::{Key, Modifiers};
+                // Consume these before TextEdit and the quick switcher see the same keys.
+                let pressed = |mods: Modifiers, key| ctx.input_mut(|i| {
+                    let mut pressed = false;
+                    i.events.retain(|event| {
+                        if let egui::Event::Key { key: actual, pressed: true, repeat, modifiers, .. } = event {
+                            if *actual == key && modifiers.matches_exact(mods) {
+                                pressed |= !*repeat;
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    pressed
+                });
+                if pressed(Modifiers::ALT, Key::ArrowDown) || pressed(Modifiers::CTRL, Key::Tab) {
+                    cycle_reverse = Some(false);
+                } else if pressed(Modifiers::ALT, Key::ArrowUp)
+                    || pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                    cycle_reverse = Some(true);
+                }
+                let team_keys = Modifiers::CTRL | Modifiers::ALT;
+                let team_reverse = if pressed(team_keys, Key::ArrowUp) { Some(true) }
+                    else if pressed(team_keys, Key::ArrowDown) { Some(false) } else { None };
+                if let Some(reverse) = team_reverse {
+                    let current = self.teams.iter().position(|t| t.id == self.team_id);
+                    if let Some(index) = adjacent_index(self.teams.len(), current, reverse) {
+                        self.select_sidebar_team(self.teams[index].id.clone());
+                    }
+                }
+                if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::U) {
+                    self.unread_only = !self.unread_only;
+                }
+                if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::A) { self.open_user_settings(); }
+                if pressed(Modifiers::CTRL, Key::Slash) { self.shortcuts_open = !self.shortcuts_open; }
+            }
             if drafts { self.draft_browser_open = true; }
             if help { self.shortcuts_open = !self.shortcuts_open; }
             if channels {
@@ -7842,7 +7877,7 @@ impl eframe::App for LiteApp {
         }
         if self.connected {
             self.top_bar(ctx);
-            self.sidebar(ctx);
+            self.sidebar(ctx, cycle_reverse);
             self.right(ctx);
             self.center(ctx);
             self.overlays(ctx);
@@ -8258,6 +8293,18 @@ mod tests {
         assert_eq!(super::attachment_context("channel", Some("")), "c:channel");
         assert_eq!(super::attachment_context("channel", Some("root")), "t:channel:root");
         assert_eq!(super::attachment_display_size(1024), "1.0 КБ");
+    }
+
+    #[test]
+    fn sidebar_navigation_wraps_and_handles_a_hidden_selection() {
+        use super::adjacent_index;
+        assert_eq!(adjacent_index(0, None, false), None);
+        assert_eq!(adjacent_index(3, None, false), Some(0));
+        assert_eq!(adjacent_index(3, None, true), Some(2));
+        assert_eq!(adjacent_index(3, Some(2), false), Some(0));
+        assert_eq!(adjacent_index(3, Some(0), true), Some(2));
+        assert_eq!(adjacent_index(3, Some(2), true), Some(1));
+        assert_eq!(adjacent_index(1, Some(0), false), Some(0));
     }
 
     #[test]
