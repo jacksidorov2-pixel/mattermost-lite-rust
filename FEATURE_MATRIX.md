@@ -28,7 +28,7 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 | Clipboard screenshot paste | v0.36: Ctrl+V and explicit button in channel/thread composer; off-thread PNG encode, bounded size, automatic temporary-file cleanup on unstage/send/logout/normal exit |
 | Upload progress/cancellation | v0.35: streaming multipart byte-count progress in a global footer, cooperative cancellation before post creation, preservation of draft and staged file paths; disable cancellation during final publish request |
 | File upload/download | Up to five attachments staged per channel/thread composer, sent as one message; v0.25 adds offline small-image previews for PNG/JPEG/WebP/GIF and sending indicator; authenticated downloads remain | 
-| Image previews | Server previews rendered inline when available; bounded cache and downloads |
+| Image previews | v0.58: navigable full-image gallery for already loaded images in the current channel and open thread; Left/Right keys, previous/next buttons, bounded 96-item window, cached thumbnails/fallback; authenticated downloads remain |
 | Post permalink, saved messages, pin/unpin | Implemented (server APIs) |
 | Message reminders | v0.44: server-backed one-time reminder via current user/post API; quick presets and custom DST-safe local time, server-delivered DM, no background Lite timers or admin rights |
 | Forward messages | v0.45: forward public posts to another same-team public channel using an authenticated sender-side permalink post with optional comment; original files/text are not duplicated; private/DM/GM excluded at UI and API levels |
