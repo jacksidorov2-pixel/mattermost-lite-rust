@@ -6,9 +6,9 @@
 /// classic layout, points at the message, or has a pending edit/delete.
 pub fn show_inline_actions(
     compact_actions: bool, is_hovered: bool,
-    editing: bool, deleting: bool,
+    editing: bool, deleting: bool, menu_open: bool,
 ) -> bool {
-    !compact_actions || is_hovered || editing || deleting
+    !compact_actions || is_hovered || editing || deleting || menu_open
 }
 
 /// A hover hit only affects the message under the pointer in the active
@@ -25,12 +25,14 @@ mod tests {
     use super::*;
     #[test]
     fn compact_mode_hides_extras_until_hover_edit_or_delete() {
-        assert!(!show_inline_actions(true, false, false, false));
-        assert!(show_inline_actions(true, true, false, false));
-        assert!(show_inline_actions(true, false, true, false));
-        assert!(show_inline_actions(true, false, false, true));
-        assert!(show_inline_actions(false, false, false, false));
-        assert!(show_inline_actions(false, true, false, false));
+        assert!(!show_inline_actions(true, false, false, false, false));
+        assert!(show_inline_actions(true, true, false, false, false));
+        assert!(show_inline_actions(true, false, true, false, false));
+        assert!(show_inline_actions(true, false, false, true, false));
+        assert!(show_inline_actions(false, false, false, false, false));
+        assert!(show_inline_actions(false, true, false, false, false));
+        assert!(show_inline_actions(true, false, false, false, true)); // popup stays visible
+        assert!(!show_inline_actions(true, false, false, false, false)); // popup closed
     }
     #[test]
     fn pointer_outside_scroll_cannot_hover_another_post() {

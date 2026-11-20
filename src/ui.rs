@@ -226,7 +226,10 @@ pub struct LiteApp {
     account_nickname: String, account_position: String,
     compact_messages: bool, compact_post_actions: bool,
     collapse_long_messages: bool, expanded_posts: crate::long_posts::ExpandedPosts,
-    hovered_post_id: String, show_image_previews: bool,
+    hovered_post_id: String,
+    // Open menu belongs to an exact channel + panel/thread + post.
+    open_post_menu: Option<(String, String, String)>,
+    show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
@@ -407,6 +410,7 @@ impl Default for LiteApp {
             collapse_long_messages: preferences.collapse_long_messages,
             expanded_posts: crate::long_posts::ExpandedPosts::default(),
             hovered_post_id: String::new(),
+            open_post_menu: None,
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
             show_avatars: preferences.show_avatars,
@@ -481,6 +485,7 @@ enum Action {
     CancelEdit, Delete(String), ConfirmDelete(String), CancelDelete,
     Channel(String), File(String), OpenImage(String), ReactEmoji(String, String), EmojiPicker(String),
     Quote(String, bool),
+    QuoteInThread { root_id: String, message: String },
     Saved(String, bool), Pin(String, bool), MarkUnread(String), Remind(String),
     Ack(String, bool),
     ShowPostPeople(PeopleSnapshot),
@@ -844,6 +849,16 @@ fn quote_message(input: &str) -> String {
     input.lines().take(40).map(|line| {
         format!("> {}", line.chars().take(240).collect::<String>())
     }).collect::<Vec<_>>().join("\n")
+}
+
+/// Append a bounded Markdown quote without overwriting any existing draft.
+fn append_quoted_reply(draft: &mut String, message: &str) {
+    if message.trim().is_empty() { return; }
+    let quote = quote_message(message);
+    if quote.is_empty() { return; }
+    if !draft.is_empty() && !draft.ends_with('\n') { draft.push('\n'); }
+    draft.push_str(&quote);
+    draft.push_str("\n\n");
 }
 
 fn build_search_query(text: &str, from: Option<&str>, in_channel: Option<&str>, files: bool) -> String {
@@ -2288,6 +2303,7 @@ impl LiteApp {
                     self.editing_text.clear();
                     self.editing_focus_pending = false;
                     self.hovered_post_id.clear();
+                    self.open_post_menu = None;
                     self.expanded_posts.clear();
                     self.slash_catalog_team.clear();
                     self.slash_catalog.clear();
@@ -2590,6 +2606,7 @@ impl LiteApp {
             self.editing_text.clear();
             self.editing_focus_pending = false;
             self.hovered_post_id.clear();
+            self.open_post_menu = None;
             self.expanded_posts.clear();
         }
         self.slash_ephemeral = None;
@@ -2852,6 +2869,7 @@ impl LiteApp {
         self.editing_text.clear();
         self.editing_focus_pending = false;
         self.hovered_post_id.clear();
+        self.open_post_menu = None;
         self.expanded_posts.clear();
         self.slash_ephemeral = None;
         self.reminder_post_id.clear(); self.reminder_busy = false;
@@ -3223,9 +3241,18 @@ impl LiteApp {
             },
             Action::Quote(message, thread) => {
                 let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-                if !draft.is_empty() && !draft.ends_with('\n') { draft.push('\n'); }
-                draft.push_str(&quote_message(&message));
-                draft.push_str("\n\n");
+                append_quoted_reply(draft, &message);
+                self.persist_drafts(true);
+            },
+            Action::QuoteInThread { root_id, message } => {
+                if self.thread_id != root_id {
+                    self.switch_thread(root_id.clone());
+                    self.thread_posts.clear();
+                    self.search_open = false;
+                    self.command(Command::OpenThread(root_id));
+                }
+                append_quoted_reply(&mut self.thread_draft, &message);
+                self.persist_drafts(true);
             },
             Action::Edit(id, text) => {
                 self.editing_id = id;
@@ -4347,6 +4374,7 @@ impl LiteApp {
             format!("channel-scroll-{}", self.channel_id)
         };
         let mut pointed_post: Option<&str> = None;
+        let mut hovered_toolbar_post: Option<&str> = None;
         let scroll = egui::ScrollArea::vertical()
             .id_salt(scroll_id)
             .stick_to_bottom(!self.jump_mode && !self.history_browsing)
@@ -4405,11 +4433,18 @@ impl LiteApp {
                 }
                 let user = self.users.get(&post.user_id).cloned().unwrap_or_else(|| "?".into());
                 let is_mine = post.user_id == self.my_id;
+                let menu_scope = (
+                    self.channel_id.clone(),
+                    if thread { self.thread_id.clone() } else { String::new() },
+                    post.id.clone(),
+                );
+                let menu_open_for_post = self.open_post_menu.as_ref() == Some(&menu_scope);
                 let extra_actions = crate::message_actions::show_inline_actions(
                     self.compact_post_actions,
                     self.hovered_post_id == post.id,
                     self.editing_id == post.id,
                     self.delete_id == post.id,
+                    menu_open_for_post,
                 );
                 let grouped = crate::message_presentation::same_author_group(
                     &previous_author, previous_timestamp,
@@ -4707,10 +4742,11 @@ impl LiteApp {
                 });
                 // Floating post actions never add a row to message layout.
                 if extra_actions {
+                    let mut menu_shown = false;
                     let position = egui::pos2(
                         row.response.rect.right() - if thread { 125.0 } else { 145.0 },
                         row.response.rect.top() + 1.0);
-                    egui::Area::new(egui::Id::new(("post_tools_v052", post.id.as_str())))
+                    let tools = egui::Area::new(egui::Id::new(("post_tools_v052", post.id.as_str())))
                         .fixed_pos(position).order(egui::Order::Foreground)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::default().fill(self.theme_palette.role(SURFACE))
@@ -4723,7 +4759,7 @@ impl LiteApp {
                                                 post.id.clone()
                                             } else { post.root_id.clone() }));
                                         }
-                                        ui.menu_button("☺", |ui| {
+                                        let reactions = ui.menu_button("☺", |ui| {
                                             for (symbol, id) in [
                                                 ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
                                                 ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
@@ -4750,7 +4786,8 @@ impl LiteApp {
                                                 ui.close_menu();
                                             }
                                         });
-                                        ui.menu_button("⋯", |ui| {
+                                        menu_shown |= reactions.inner.is_some();
+                                        let more = ui.menu_button("⋯", |ui| {
                                             let currently_saved = self.saved_ids.contains(&post.id);
                                             if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
                                                 action = Some(Action::Saved(post.id.clone(), !currently_saved));
@@ -4789,9 +4826,20 @@ impl LiteApp {
                                                 });
                                                 ui.close_menu();
                                             }
-                                            if ui.button("Цитировать в ответе").clicked() {
-                                                action = Some(Action::Quote(post.message.clone(), thread));
-                                                ui.close_menu();
+                                            if !post.message.trim().is_empty() {
+                                                if ui.button("Цитировать в ответе").clicked() {
+                                                    action = Some(Action::Quote(post.message.clone(), thread));
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Цитировать в обсуждении").clicked() {
+                                                    action = Some(Action::QuoteInThread {
+                                                        root_id: if post.root_id.is_empty() {
+                                                            post.id.clone()
+                                                        } else { post.root_id.clone() },
+                                                        message: post.message.clone(),
+                                                    });
+                                                    ui.close_menu();
+                                                }
                                             }
                                             if ui.button("Копировать текст").clicked() {
                                                 ui.ctx().copy_text(post.message.clone());
@@ -4822,10 +4870,22 @@ impl LiteApp {
                                                 ui.close_menu();
                                             }
                                         });
+                                        menu_shown |= more.inner.is_some();
                                     });
             
                                 });
                         });
+                    // egui menus live outside the message rectangle. Keep their
+                    // toolbar rendered for every frame the popup is visible.
+                    if menu_shown {
+                        self.open_post_menu = Some(menu_scope.clone());
+                    } else if self.open_post_menu.as_ref() == Some(&menu_scope) {
+                        self.open_post_menu = None;
+                    }
+                    if pointer.is_some_and(|pos|
+                        tools.response.rect.expand(5.0).contains(pos)) {
+                        hovered_toolbar_post = Some(post.id.as_str());
+                    }
                 }
                 if !thread && self.history_anchor.as_deref() == Some(post.id.as_str()) {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Min));
@@ -4854,8 +4914,14 @@ impl LiteApp {
         // retained to implement compact actions.
         let pointer_in_scroll = ui.ctx().pointer_hover_pos()
             .is_some_and(|pos| scroll.inner_rect.contains(pos));
-        let next_hover = crate::message_actions::next_hovered(
-            pointer_in_scroll, pointed_post).unwrap_or_default();
+        let next_hover = if self.open_post_menu.is_some() {
+            // A menu anchored to another post must not be replaced by hover.
+            ""
+        } else {
+            crate::message_actions::next_hovered(
+                pointer_in_scroll || hovered_toolbar_post.is_some(),
+                hovered_toolbar_post.or(pointed_post)).unwrap_or_default()
+        };
         if pointer_in_scroll || posts.iter().any(|p| p.id == self.hovered_post_id) {
             if self.hovered_post_id != next_hover {
                 self.hovered_post_id = next_hover.to_owned();
@@ -8133,6 +8199,19 @@ mod tests {
         assert_eq!(super::initials("Sidorov"), "S");
         assert_eq!(super::initials(""), "?");
         assert_eq!(super::initials("!!"), "?");
+    }
+
+    #[test]
+    fn thread_quote_keeps_previous_text_and_bounds_length() {
+        let mut draft = "Previously typed".to_string();
+        super::append_quoted_reply(&mut draft, "First\nSecond");
+        assert_eq!(draft, "Previously typed\n> First\n> Second\n\n");
+        let current = draft.clone();
+        super::append_quoted_reply(&mut draft, "   ");
+        assert_eq!(draft, current);
+        let mut long = String::new();
+        super::append_quoted_reply(&mut long, &"x".repeat(10000));
+        assert!(long.len() <= 250);
     }
 
     #[test]
