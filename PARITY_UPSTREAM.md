@@ -1,0 +1,22 @@
+# Mattermost upstream parity tracker
+
+Official reference: https://github.com/mattermost/mattermost — relevant UI source at `webapp/channels/src`, Apache-2.0 licensed. Mattermost Lite remains native Rust/egui, without Electron/Chromium. The UI is rebuilt natively, not embedded.
+
+| Official client area | Lite coverage | Remaining differences |
+|---|---|---|
+| `sass/base/_css_variables.scss`, `packages/mattermost-redux/src/constants/preferences.ts` | v0.55 server theme colors, 5 official presets | Contextual hover, exact margins, focus rings, theme change propagation |
+| `components/sidebar` | Categories, sort, drag/drop within category, DMs, filters | Cross-category mouse drag, exact icon spacing, keyboard accessibility |
+| `components/channel_header` | Channel details, actions, bookmarks, members | Header tabs, icon/interaction placement, adaptive responsive layouts |
+| `components/post_view/post_list_row` | Posts, date separators, grouped authors, reactions, hover tools, threads | New-messages separator, virtualization, interactive attachments |
+| `components/advanced_text_editor` | Markdown keyboard shortcuts and previews | WYSIWYG, inline link popover, exact toolbar layout and active formatting |
+| `components/post_view/interactive_messages` | Slash commands and ephemeral replies | Button/selection actions, signed callbacks, plugin dialogs |
+| `components/forward_post_modal` | Text forward to different channels/DMs | Rich destination UX, attachments, inline forwarded presentation |
+| `components/user_settings` | Local appearance and notification settings, profile | Full remote advanced, sidebar, push and security preferences |
+| `components/post_view/file_attachment` | File cards, image preview, upload and downloads | Audio/video, galleries, file search and richer previews |
+| `components/post_view/new_message_separator` | Not present | Server last-view based visual divider |
+| `components/post_view/post_list_virtualized` | Bounded incremental pagination | Native virtualized row layout with stable scroll anchors |
+| `components/emoji_picker` | Standard/custom emoji and reactions | Complete variants, GIF timing, exact baseline and grid parity |
+| Apps, Calls, Boards and Playbooks | Slash commands, external links | Native integrations subject to user permissions and APIs |
+
+## Constraints
+No SSO requirement, no server administrator access, no Electron, preserve session/drafts/thread isolation, bounded caches and low memory. Each feature needs Windows unit and release checks, and live Mattermost integration/visual QA before full-parity claims. No organization-specific server URLs or paths in release notes.

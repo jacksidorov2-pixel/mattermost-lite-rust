@@ -2,7 +2,7 @@
 
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
-| Area | Current v0.51 status |
+| Area | Current v0.55 status |
 |---|---|
 | Server login by username/password, optional MFA code, personal token | Branded FinTechRobot screen, official public mascot/logo with a native offline fallback |
 | Team selection / user status menu | Implemented; presence and custom statuses (text/emoji/time limit) via server API |
@@ -258,3 +258,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - New post and thread composers offer opt-in bounded Markdown preview (160px) using the same renderer as posted messages.
 - Edit-existing-post provides formatting B/I/strike/code/list/quote/link, selection-aware commands and preview. Enter saves edits if Enter-to-send is enabled; Shift+Enter adds a newline, Ctrl+Enter always saves.
 - No background requests or additional persistent caches.
+
+## v0.55 — native official theme compatibility
+- Read authenticated Mattermost user preferences under category `theme`, select per-team preference over global preference and preserve safe fallback when absent. No administrative API access.
+- Named upstream palettes Denim, Sapphire, Quartz, Indigo, Onyx plus custom color JSON for sidebar, center surface, button, link, message separator.
+- Mixed themes (dark sidebar/light center) have independent foreground colors. Native rendering uses the theme across panels, compact editor and windows; sidebar default width 264px matches the official CSS baseline.
+- Local display selector offers match-server/default/presets/legacy; no Electron, embedded browser, or theme network polling.
+- See PARITY_UPSTREAM.md for remaining feature and visual differences.

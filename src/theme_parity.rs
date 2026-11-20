@@ -13,7 +13,8 @@ pub struct Palette {
     pub link: Color32, pub separator: Color32, pub dark: bool,
 }
 fn hex(value: &str) -> Option<Color32> {
-    if value.len() != 7 || !value.starts_with('#') { return None; }
+    if value.len() != 7 || !value.starts_with('#')
+        || !value.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit) { return None; }
     let r = u8::from_str_radix(&value[1..3],16).ok()?;
     let g = u8::from_str_radix(&value[3..5],16).ok()?;
     let b = u8::from_str_radix(&value[5..7],16).ok()?;
