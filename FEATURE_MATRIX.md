@@ -277,3 +277,6 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 
 ### v0.57 native sidebar density
 - Move saved posts, drafts, scheduled posts, followed threads and DM recency limit into a single keyboard-accessible overflow menu; simplify the fixed rows above the actual channel list. Existing API and shortcuts are unchanged.
+
+### v0.57 channel header layout
+- Compare against upstream `components/channel_header/channel_header.tsx`: keep title/favorite left, tools aligned right, hide wide-only pin/bookmark icons in narrow split pane while keeping them in overflow. No loss of functionality or extra network calls.

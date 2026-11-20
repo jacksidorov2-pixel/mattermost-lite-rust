@@ -5328,37 +5328,67 @@ impl LiteApp {
                 let mut open_members = false;
                 let mut open_pinned = false;
                 let mut open_bookmarks = false;
+                // Upstream keeps the title at left and channel tools aligned
+                // to the far right; overflow prevents controls from pushing
+                // the title offscreen in narrow split panes.
                 ui.horizontal(|ui| {
-                    if ui.small_button(if self.favorites.contains(&self.channel_id) { "★" } else { "☆" })
-                        .on_hover_text("Добавить в Избранное").clicked() { favorite = true; }
-                    ui.label(RichText::new(&title).size(15.0).strong().color(self.theme_palette.role(WHITE)));
-                    ui.add_space(10.0);
-                    if native_icons::button(ui, UiIcon::Users).on_hover_text("Участники канала").clicked() {
-                        open_members = true;
-                    }
-                    if native_icons::button(ui, UiIcon::Pin).on_hover_text("Закреплённые сообщения").clicked() {
-                        open_pinned = true;
-                    }
-                    if native_icons::button(ui, UiIcon::Bookmark).on_hover_text("Закладки канала").clicked() {
-                        open_bookmarks = true;
-                    }
-                    ui.menu_button("...", |ui| {
-                        if ui.button("Настройки канала…").clicked() {
-                            open_settings = true;
-                            ui.close_menu();
-                        }
-                        if regular_channel && ui.button("Выйти из канала…").clicked() {
-                            self.leave_confirm = true;
-                            ui.close_menu();
-                        }
-                    });
-                    if native_icons::button(ui, UiIcon::Search).on_hover_text("Поиск по этому каналу").clicked() {
-                        self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
-                        self.search();
-                    }
+                    let starred = self.favorites.contains(&self.channel_id);
+                    if ui.small_button(if starred { "★" } else { "☆" })
+                        .on_hover_text(if starred { "Убрать из Избранного" }
+                            else { "Добавить в Избранное" }).clicked() { favorite = true; }
+                    let width = ui.available_width();
+                    let visible_chars = if width < 350.0 { 19 } else { 45 };
+                    let short_title = if title.chars().count() > visible_chars {
+                        format!("{}…", title.chars().take(visible_chars - 1).collect::<String>())
+                    } else { title.clone() };
+                    ui.label(RichText::new(short_title).size(15.0).strong()
+                        .color(self.theme_palette.role(WHITE))).on_hover_text(&title);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить переписку").clicked() {
-                            self.command(Command::SelectChannel(self.channel_id.clone()));
+                        ui.menu_button("⋯", |ui| {
+                            if ui.button("Информация и настройки канала…").clicked() {
+                                open_settings = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Закреплённые сообщения").clicked() {
+                                open_pinned = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Закладки канала").clicked() {
+                                open_bookmarks = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Обновить переписку").clicked() {
+                                self.command(Command::SelectChannel(self.channel_id.clone()));
+                                ui.close_menu();
+                            }
+                            if regular_channel {
+                                ui.separator();
+                                if ui.button("Выйти из канала…").clicked() {
+                                    self.leave_confirm = true;
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if native_icons::button(ui, UiIcon::Search)
+                            .on_hover_text("Поиск по этому каналу").clicked() {
+                            self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
+                            self.search();
+                        }
+                        if width > 380.0 {
+                            if native_icons::button(ui, UiIcon::Bookmark)
+                                .on_hover_text("Закладки канала").clicked() {
+                                open_bookmarks = true;
+                            }
+                            if native_icons::button(ui, UiIcon::Pin)
+                                .on_hover_text("Закреплённые сообщения").clicked() {
+                                open_pinned = true;
+                            }
+                        }
+                        if channel_kind != "D" && channel_kind != "G" {
+                            if native_icons::button(ui, UiIcon::Users)
+                                .on_hover_text("Участники канала").clicked() {
+                                open_members = true;
+                            }
                         }
                     });
                 });
