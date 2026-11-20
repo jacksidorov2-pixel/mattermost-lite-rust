@@ -226,7 +226,7 @@ pub struct LiteApp {
     account_nickname: String, account_position: String,
     compact_messages: bool, compact_post_actions: bool,
     collapse_long_messages: bool, expanded_posts: crate::long_posts::ExpandedPosts,
-    hovered_post_id: String,
+    hovered_post_id: [String; 2],
     // Open menu belongs to an exact channel + panel/thread + post.
     open_post_menu: Option<(String, String, String, crate::message_actions::PopupKind)>,
     show_image_previews: bool,
@@ -411,7 +411,7 @@ impl Default for LiteApp {
             compact_post_actions: preferences.compact_post_actions,
             collapse_long_messages: preferences.collapse_long_messages,
             expanded_posts: crate::long_posts::ExpandedPosts::default(),
-            hovered_post_id: String::new(),
+            hovered_post_id: Default::default(),
             open_post_menu: None,
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
@@ -2328,7 +2328,7 @@ impl LiteApp {
                     self.editing_id.clear();
                     self.editing_text.clear();
                     self.editing_focus_pending = false;
-                    self.hovered_post_id.clear();
+                    self.hovered_post_id = Default::default();
                     self.open_post_menu = None;
                     self.expanded_posts.clear();
                     self.slash_catalog_team.clear();
@@ -2631,7 +2631,7 @@ impl LiteApp {
             self.editing_id.clear();
             self.editing_text.clear();
             self.editing_focus_pending = false;
-            self.hovered_post_id.clear();
+            self.hovered_post_id = Default::default();
             self.open_post_menu = None;
             self.expanded_posts.clear();
         }
@@ -2879,7 +2879,7 @@ impl LiteApp {
         self.editing_id.clear();
         self.editing_text.clear();
         self.editing_focus_pending = false;
-        self.hovered_post_id.clear();
+        self.hovered_post_id = Default::default();
         self.open_post_menu = None;
         self.expanded_posts.clear();
         self.slash_ephemeral = None;
@@ -4458,7 +4458,7 @@ impl LiteApp {
                 );
                 let extra_actions = crate::message_actions::show_inline_actions(
                     self.compact_post_actions,
-                    self.hovered_post_id == post.id,
+                    self.hovered_post_id[usize::from(thread)] == post.id,
                     self.editing_id == post.id,
                     self.delete_id == post.id,
                     menu_open_for_post,
@@ -4960,7 +4960,8 @@ impl LiteApp {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
-                if pointer.is_some_and(|pos| row.response.rect.contains(pos)) {
+                if pointer.is_some_and(|pos| crate::message_actions::row_hover_rect(
+                    row.response.rect, ui.clip_rect()).contains(pos)) {
                     pointed_post = Some(post.id.as_str());
                 }
                 // Messages from the same author form a compact visual group.
@@ -4991,11 +4992,11 @@ impl LiteApp {
                 pointer_in_scroll || hovered_toolbar_post.is_some(),
                 hovered_toolbar_post.or(pointed_post)).unwrap_or_default()
         };
-        if pointer_in_scroll || posts.iter().any(|p| p.id == self.hovered_post_id) {
-            if self.hovered_post_id != next_hover {
-                self.hovered_post_id = next_hover.to_owned();
-                ui.ctx().request_repaint();
-            }
+        let hovered = &mut self.hovered_post_id[usize::from(thread)];
+        if hovered.as_str() != next_hover {
+            hovered.clear();
+            hovered.push_str(next_hover);
+            ui.ctx().request_repaint();
         }
         if !thread {
             let wheel_y = ui.input(|input| input.raw_scroll_delta.y);

@@ -7,7 +7,6 @@ use unicode_segmentation::UnicodeSegmentation;
 const MAX_SOURCE_BYTES: usize = 12 * 1024;
 const MAX_LINES: usize = 100;
 const MAX_PARTS: usize = 350;
-const TICK: char = '\x60';
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InlineStyle {
@@ -27,131 +26,89 @@ fn is_custom_name(candidate: &str) -> bool {
         && candidate.bytes().all(|b| b.is_ascii_alphanumeric()
             || matches!(b, b'_' | b'-' | b'+'))
 }
-fn complicated_markdown_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    // Keep block markup intact. Never manually split a table, heading,
-    // list, link, quote, image, escaped text, or indented code.
-    let nested_code = line.len() - trimmed.len() >= 4;
-    nested_code
-        || (trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' '))
-        || trimmed.starts_with('>')
-        || trimmed.starts_with("- ") || trimmed.starts_with("* ")
-        || trimmed.starts_with("+ ")
-        || trimmed.starts_with("---")
-        || trimmed.starts_with("~~~") || trimmed.starts_with("\x60\x60\x60")
-        || trimmed.starts_with("1. ") || trimmed.starts_with("1) ")
-        || line.contains("http://") || line.contains("https://")
-        || line.contains(&['[', ']', '|', '<', '>', '\\', '\t'][..])
-        || line.ends_with("  ")
-}
-fn push_text(parts: &mut Vec<Part>, buffer: &mut String, style: InlineStyle) {
-    if !buffer.is_empty() {
-        parts.push(Part::Text { content: std::mem::take(buffer), style });
+fn push_text(parts: &mut Vec<Part>, text: &str, style: InlineStyle) {
+    if !text.is_empty() {
+        parts.push(Part::Text { content: text.to_owned(), style });
     }
 }
-fn parse_line(line: &str, resolved: &HashMap<String, String>)
-    -> Option<(Vec<Part>, bool)> {
-    if complicated_markdown_line(line) { return None; }
-    let mut parts = Vec::new();
-    let mut plain = String::new();
-    let mut style = InlineStyle::default();
-    let mut has_images = false;
-    let mut rest = line;
-    while !rest.is_empty() {
-        if parts.len() >= MAX_PARTS { return None; }
-        // Paired delimiters only; unmatched markers remain literal. Inline
-        // code takes priority over all emoji parsing.
-        if rest.starts_with(TICK) {
-            let suffix = &rest[1..];
-            if style.code || suffix.contains(TICK) {
-                push_text(&mut parts, &mut plain, style);
-                style.code = !style.code;
-                rest = suffix;
-                continue;
-            }
-        }
-        if !style.code {
-            let mut handled = false;
-            for marker in ["**", "~~", "*", "_"] {
-                if !rest.starts_with(marker) { continue; }
-                let currently_open = match marker {
-                    "**" => style.bold, "~~" => style.strike,
-                    _ => style.italic,
-                };
-                // An opening delimiter with no closing partner is ambiguous:
-                // delegate the entire post to CommonMark instead of silently
-                // discarding a marker in a mixed text/emoji message.
-                if !currently_open && !rest[marker.len()..].contains(marker) {
-                    return None;
-                }
-                if currently_open || rest[marker.len()..].contains(marker) {
-                    push_text(&mut parts, &mut plain, style);
-                    match marker {
-                        "**" => style.bold = !style.bold,
-                        "~~" => style.strike = !style.strike,
-                        _ => style.italic = !style.italic,
-                    }
-                    rest = &rest[marker.len()..];
-                    handled = true;
-                    break;
-                }
-            }
-            if handled { continue; }
-            if let Some(after) = rest.strip_prefix(':') {
-                if let Some(end) = after.find(':') {
-                    let name = &after[..end];
-                    if is_custom_name(name) {
-                        if let Some(id) = resolved.get(name) {
-                            push_text(&mut parts, &mut plain, style);
-                            parts.push(Part::Custom {
-                                name: name.to_owned(), id: id.clone(),
-                            });
-                            rest = &after[end + 1..];
-                            has_images = true;
-                            continue;
-                        }
-                        if let Some(emoji) = emojis::get_by_shortcode(name) {
-                            push_text(&mut parts, &mut plain, style);
-                            parts.push(Part::Unicode(emoji.as_str().to_owned()));
-                            rest = &after[end + 1..];
-                            has_images = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let grapheme = rest.graphemes(true).next().unwrap_or_default();
-        if grapheme.is_empty() { break; }
-        if !style.code && emojis::get(grapheme).is_some() {
-            push_text(&mut parts, &mut plain, style);
-            parts.push(Part::Unicode(grapheme.to_owned()));
-            has_images = true;
+
+/// Split only parser-confirmed text nodes, never Markdown delimiters or code spans.
+fn push_tokens(parts: &mut Vec<Part>, text: &str, style: InlineStyle,
+    resolved: &HashMap<String, String>, with_images: &mut bool) -> Option<()> {
+    let mut plain = 0;
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        let glyph = rest.graphemes(true).next()?;
+        let mut len = glyph.len();
+        let token = if let Some(tail) = rest.strip_prefix(':') {
+            let name = tail.split_once(':').map(|(s, _)| s).filter(|s| is_custom_name(s));
+            name.and_then(|name| {
+                let token = resolved.get(name).map(|id| Part::Custom {
+                    name: name.to_owned(), id: id.clone(),
+                }).or_else(|| emojis::get_by_shortcode(name)
+                    .map(|e| Part::Unicode(e.as_str().to_owned())));
+                if token.is_some() { len = name.len() + 2; }
+                token
+            })
         } else {
-            plain.push_str(grapheme);
+            emojis::get(glyph).map(|_| Part::Unicode(glyph.to_owned()))
+        };
+        if let Some(token) = token {
+            push_text(parts, &text[plain..index], style);
+            parts.push(token);
+            *with_images = true;
+            plain = index + len;
         }
-        rest = &rest[grapheme.len()..];
+        if parts.len() > MAX_PARTS { return None; }
+        index += len;
     }
-    if style.code || style.bold || style.italic || style.strike {
+    push_text(parts, &text[plain..], style);
+    Some(())
+}
+
+/// Inline layout provides native emoji images. Structured blocks and links
+/// are rendered by the full Markdown viewer.
+pub fn parse_message(source: &str, resolved: &HashMap<String, String>) -> Option<Vec<Vec<Part>>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    if source.len() > MAX_SOURCE_BYTES || (source.is_ascii() && !source.contains(':')) {
         return None;
     }
-    push_text(&mut parts, &mut plain, style);
-    Some((parts, has_images))
-}
-/// Render only unambiguous simple inline syntax, and only if an image token
-/// is present. Otherwise use CommonMark on the entire original message.
-pub fn parse_message(source: &str, resolved: &HashMap<String, String>)
-    -> Option<Vec<Vec<Part>>> {
-    if source.len() > MAX_SOURCE_BYTES { return None; }
-    let mut rendered = Vec::new();
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut lines = Vec::new();
+    let mut parts = Vec::new();
     let mut with_images = false;
-    for line in source.split('\n') {
-        if rendered.len() >= MAX_LINES { return None; }
-        let (parts, has_images) = parse_line(line, resolved)?;
-        with_images |= has_images;
-        rendered.push(parts);
+    let mut depth = [0usize; 3];
+    let mut text = String::new();
+    let mut paragraph = false;
+    for event in Parser::new_ext(source, options) {
+        if let Event::Text(value) = event {
+            text.push_str(&value);
+            continue;
+        }
+        let style = InlineStyle { bold: depth[0] > 0, italic: depth[1] > 0,
+            strike: depth[2] > 0, code: false };
+        if !text.is_empty() {
+            push_tokens(&mut parts, &text, style, resolved, &mut with_images)?;
+            text.clear();
+        }
+        match event {
+            Event::Start(Tag::Paragraph) if !paragraph => paragraph = true,
+            Event::End(TagEnd::Paragraph) => {}
+            Event::Start(Tag::Strong) => depth[0] += 1,
+            Event::End(TagEnd::Strong) => depth[0] -= 1,
+            Event::Start(Tag::Emphasis) => depth[1] += 1,
+            Event::End(TagEnd::Emphasis) => depth[1] -= 1,
+            Event::Start(Tag::Strikethrough) => depth[2] += 1,
+            Event::End(TagEnd::Strikethrough) => depth[2] -= 1,
+            Event::Code(value) => push_text(&mut parts, &value, InlineStyle { code: true, ..style }),
+            Event::SoftBreak | Event::HardBreak => lines.push(std::mem::take(&mut parts)),
+            _ => return None,
+        }
+        if lines.len() >= MAX_LINES || parts.len() > MAX_PARTS { return None; }
     }
-    if with_images { Some(rendered) } else { None }
+    lines.push(parts);
+    with_images.then_some(lines)
 }
 #[cfg(test)]
 mod tests {
@@ -186,8 +143,20 @@ mod tests {
             "> 😀 quoted",
             "    :corp:",
             "# 😀 Heading",
-            "unbalanced **bold ✅",
         ] { assert!(parse_message(input, &custom).is_none(), "{input}"); }
+    }
+    #[test]
+    fn gfm_delimiters_and_literal_underscores_survive_next_to_emoji() {
+        let lines = parse_message("__жирный__ ***оба*** ~~нет~~ snake_case_id ✅", &HashMap::new()).unwrap();
+        let has = |value: &str, b, i, strike| lines[0].iter().any(|p|
+            matches!(p, Part::Text { content, style } if content.contains(value)
+                && (style.bold, style.italic, style.strike) == (b, i, strike)));
+        assert!(has("жирный", true, false, false));
+        assert!(has("оба", true, true, false));
+        assert!(has("нет", false, false, true));
+        assert!(has("snake_case_id", false, false, false));
+        let literal = parse_message("unbalanced **bold ✅", &HashMap::new()).unwrap();
+        assert!(literal[0].iter().any(|p| matches!(p, Part::Text { content, .. } if content.contains("**bold"))));
     }
     #[test]
     fn bounded_parsing_and_code_only_use_commonmark() {

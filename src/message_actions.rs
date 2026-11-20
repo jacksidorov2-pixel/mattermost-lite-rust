@@ -22,6 +22,13 @@ pub fn menu_matches(
     })
 }
 
+/// Actions are anchored to the panel's right edge, including for a one-word post.
+pub fn row_hover_rect(row: eframe::egui::Rect, viewport: eframe::egui::Rect) -> eframe::egui::Rect {
+    use eframe::egui::{pos2, Rect};
+    Rect::from_min_max(pos2(viewport.left(), row.top()), pos2(viewport.right(), row.bottom()))
+        .intersect(viewport)
+}
+
 /// A hover hit only affects the message under the pointer in the active
 /// scroll panel; stale pointers outside the visible scroll rect are ignored.
 pub fn next_hovered<'a>(
@@ -114,9 +121,11 @@ mod tests {
                 events, ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let in_row = ctx.pointer_hover_pos().is_some_and(|p| p.y < 90.0);
+                let text = egui::Rect::from_min_size(pos2(12.0, 48.0), vec2(25.0, 34.0));
+                let panel = egui::Rect::from_min_size(pos2(8.0, 10.0), vec2(616.0, 400.0));
+                let in_row = ctx.pointer_hover_pos().is_some_and(|p| row_hover_rect(text, panel).contains(p));
                 if !in_row && open.is_none() { return; }
-                egui::Area::new(egui::Id::new("toolbar")).fixed_pos(pos2(80.0, 50.0))
+                egui::Area::new(egui::Id::new("toolbar")).fixed_pos(pos2(445.0, 50.0))
                     .order(egui::Order::Foreground).movable(false).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         let reactions = ui.button("reactions");
@@ -140,8 +149,12 @@ mod tests {
         let click = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
         }];
-        frame(motion(pos2(90.0, 55.0)));
-        let (_, buttons, _) = frame(motion(pos2(90.0, 55.0)));
+        frame(motion(pos2(20.0, 55.0)));
+        let (_, buttons, _) = frame(motion(pos2(20.0, 55.0)));
+        for x in [50.0, 120.0, 240.0, 380.0, 440.0] {
+            let (_, live, _) = frame(motion(pos2(x, 55.0)));
+            assert_ne!(live[1], Pos2::ZERO, "toolbar disappeared before reaching More at {x}");
+        }
         frame(motion(buttons[1]));
         frame(click(buttons[1], true));
         assert_eq!(frame(click(buttons[1], false)).0, Some(PopupKind::More));
