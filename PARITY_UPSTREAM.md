@@ -5,7 +5,7 @@ Official reference: https://github.com/mattermost/mattermost — relevant UI sou
 | Official client area | Lite coverage | Remaining differences |
 |---|---|---|
 | `sass/base/_css_variables.scss`, `packages/mattermost-redux/src/constants/preferences.ts` | v0.55 server theme colors, 5 official presets | Contextual hover, exact margins, focus rings, theme change propagation |
-| `components/sidebar` | Categories, sort, drag/drop within category, DMs, filters | Cross-category mouse drag, exact icon spacing, keyboard accessibility |
+| `components/sidebar` | v0.57 category drag/drop within and between editable categories, sorting, DMs, filters | Exact icon spacing, keyboard accessibility, managed-category behavior |
 | `components/channel_header` | Channel details, actions, bookmarks, members | Header tabs, icon/interaction placement, adaptive responsive layouts |
 | `components/post_view/post_list_row` | Posts, date separators, grouped authors, reactions, hover tools, threads | New-messages separator, virtualization, interactive attachments |
 | `components/advanced_text_editor` | Markdown keyboard shortcuts and previews | WYSIWYG, inline link popover, exact toolbar layout and active formatting |

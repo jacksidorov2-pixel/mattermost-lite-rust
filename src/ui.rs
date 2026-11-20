@@ -70,6 +70,24 @@ struct SidebarDragChannel {
     channel_id: String,
 }
 
+
+/// Cross-category drop is intentionally limited to ordinary channels and
+/// the user's editable categories. The server revalidates permissions and
+/// current membership before committing a single category update.
+fn sidebar_cross_drop_allowed(
+    held: &SidebarDragChannel,
+    team_id: &str,
+    destination: &SidebarCategory,
+    source_editable: bool,
+    channel_kind: Option<&str>,
+    filtered: bool,
+) -> bool {
+    !filtered && source_editable && held.team_id == team_id
+        && held.category_id != destination.id
+        && matches!(destination.kind.as_str(), "custom" | "channels")
+        && matches!(channel_kind, Some("O" | "P"))
+}
+
 /// Return a new insertion index only when the drop would change the order.
 /// The target index is from the original list, before removal of the source.
 fn sidebar_drop_index(from: usize, target: usize, before: bool) -> Option<usize> {
@@ -3912,12 +3930,38 @@ impl LiteApp {
                             };
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if ui.selectable_label(false,
+                                let header = ui.selectable_label(false,
                                     RichText::new(format!("{}  {}",
                                         if collapsed { "▸" } else { "▾" }, title))
                                         .color(self.theme_palette.sidebar_muted)
-                                        .strong().size(11.0)).clicked() {
+                                        .strong().size(11.0));
+                                if header.clicked() {
                                     toggle_category = Some((category.id.clone(), !collapsed));
+                                }
+                                if let Some(held) =
+                                    header.dnd_hover_payload::<SidebarDragChannel>() {
+                                    let source_editable = self.sidebar_categories.iter()
+                                        .any(|source| source.id == held.category_id
+                                            && matches!(source.kind.as_str(), "custom" | "channels"));
+                                    let kind = self.channels.iter()
+                                        .find(|channel| channel.id == held.channel_id)
+                                        .map(|channel| channel.kind.as_str());
+                                    if sidebar_cross_drop_allowed(&held, &self.team_id,
+                                        category, source_editable, kind,
+                                        self.unread_only || !filter.is_empty()) {
+                                        let rect = header.rect;
+                                        ui.painter().line_segment([
+                                            egui::pos2(rect.left(), rect.bottom()),
+                                            egui::pos2(rect.right(), rect.bottom())
+                                        ], egui::Stroke::new(2.0, self.theme_palette.active));
+                                        if let Some(released) =
+                                            header.dnd_release_payload::<SidebarDragChannel>() {
+                                            if released == held {
+                                                move_action = Some((
+                                                    held.channel_id.clone(), category.id.clone()));
+                                            }
+                                        }
+                                    }
                                 }
                                 if matches!(category.kind.as_str(),
                                     "custom" | "channels" | "favorites" | "direct_messages") {
@@ -4003,12 +4047,22 @@ impl LiteApp {
                                         && sidebar_sort_mode(category) == "manual"
                                         && ordered_ids.len() > 1
                                         && !self.unread_only && filter.is_empty();
-                                    let btn = if can_reorder {
+                                    let can_cross_drag = matches!(ch.kind.as_str(), "O" | "P")
+                                        && matches!(category.kind.as_str(), "custom" | "channels")
+                                        && !self.unread_only && filter.is_empty();
+                                    let btn = if can_reorder || can_cross_drag {
                                         btn.sense(egui::Sense::click_and_drag())
                                     } else { btn };
                                     let response = ui.add_sized([width, 23.0], btn);
                                     if response.clicked() {
                                         open_channel = Some(ch.id.clone());
+                                    }
+                                    if can_cross_drag && !can_reorder {
+                                        response.dnd_set_drag_payload(SidebarDragChannel {
+                                            team_id: self.team_id.clone(),
+                                            category_id: category.id.clone(),
+                                            channel_id: ch.id.clone(),
+                                        });
                                     }
                                     if can_reorder {
                                         response.dnd_set_drag_payload(SidebarDragChannel {
@@ -7734,6 +7788,36 @@ mod tests {
         assert_eq!(text, "> 🚀первый\n> второй");
         let mut text = "А Б".to_owned();
         assert!(super::insert_markdown_at_selection(&mut text, 100, 101, "*x*").is_none());
+    }
+
+    #[test]
+    fn cross_category_drop_requires_safe_source_destination_and_team() {
+        let held = super::SidebarDragChannel {
+            team_id: "team".into(), category_id: "source".into(),
+            channel_id: "channel".into(),
+        };
+        let cat: crate::model::SidebarCategory = serde_json::from_value(
+            serde_json::json!({"id":"target","type":"custom"})).unwrap();
+        assert!(super::sidebar_cross_drop_allowed(
+            &held, "team", &cat, true, Some("O"), false));
+        assert!(super::sidebar_cross_drop_allowed(
+            &held, "team", &cat, true, Some("P"), false));
+        assert!(!super::sidebar_cross_drop_allowed(
+            &held, "other", &cat, true, Some("O"), false));
+        assert!(!super::sidebar_cross_drop_allowed(
+            &held, "team", &cat, false, Some("O"), false));
+        assert!(!super::sidebar_cross_drop_allowed(
+            &held, "team", &cat, true, Some("D"), false));
+        assert!(!super::sidebar_cross_drop_allowed(
+            &held, "team", &cat, true, Some("O"), true));
+        let same: crate::model::SidebarCategory = serde_json::from_value(
+            serde_json::json!({"id":"source","type":"custom"})).unwrap();
+        assert!(!super::sidebar_cross_drop_allowed(
+            &held, "team", &same, true, Some("O"), false));
+        let managed: crate::model::SidebarCategory = serde_json::from_value(
+            serde_json::json!({"id":"target","type":"managed"})).unwrap();
+        assert!(!super::sidebar_cross_drop_allowed(
+            &held, "team", &managed, true, Some("O"), false));
     }
 
     #[test]

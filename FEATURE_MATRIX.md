@@ -269,3 +269,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 ## v0.56 — server-informed new message divider
 - A channel visit snapshots the server's `last_viewed_at` and unread counters before the REST view call; post history renders a **New messages** line before the first newer root post (never thread-only or system events).
 - On opening an unread channel, the first visible unread row is scrolled into view once. Already-read channels, thread panels and invalid/unknown timestamps do not show an invented marker. No new polling/caches.
+
+## v0.57 — cross-category drag/drop
+- Drag an ordinary public/private channel row onto a different editable category header (custom/Channels); a two-pixel indicator shows the destination, including collapsed headers. One server-side MoveSidebarChannel operation is made on release.
+- Team/source/category guards prevent managed folders, personal/group DM movement, self-drop or filter-specific surprises. When destination is rejected by Mattermost, the original list remains unchanged and the error is shown.
+- Within-category drag remains unchanged. No new polling, image caches or server admin APIs. Native egui drag payloads only; see PARITY_V057.md.
