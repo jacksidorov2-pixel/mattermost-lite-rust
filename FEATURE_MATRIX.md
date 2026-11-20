@@ -269,3 +269,8 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 ## v0.56 — server-informed new message divider
 - A channel visit snapshots the server's `last_viewed_at` and unread counters before the REST view call; post history renders a **New messages** line before the first newer root post (never thread-only or system events).
 - On opening an unread channel, the first visible unread row is scrolled into view once. Already-read channels, thread panels and invalid/unknown timestamps do not show an invented marker. No new polling/caches.
+
+## v0.57 — upstream sidebar interactions
+- Compare against official `webapp/channels/src/components/sidebar/sidebar_category_header.tsx` and `sidebar/sidebar.tsx`.
+- Native drag-and-drop now supports editable categories within the same team, inserting before/after a channel or at the end via category header, including empty/closed categories; re-fetches server-side category assignment before committing.
+- Managed/Favorites categories and cross-team drops remain protected. Existing in-category ordering and mouse-free context-menu moves remain available.

@@ -20,3 +20,6 @@ Official reference: https://github.com/mattermost/mattermost — relevant UI sou
 
 ## Constraints
 No SSO requirement, no server administrator access, no Electron, preserve session/drafts/thread isolation, bounded caches and low memory. Each feature needs Windows unit and release checks, and live Mattermost integration/visual QA before full-parity claims. No organization-specific server URLs or paths in release notes.
+
+### v0.57
+Native cross-category drag/drop in editable categories supports row-relative positioning and category-header drop (append); status is refreshed from the server after successful PUT. Favorites, managed categories and cross-team drops are not writable drag targets. Sidebar compact-menu layout aligned with upstream category/action affordances. This remains a Rust implementation and not a React/CSS copy.

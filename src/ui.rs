@@ -3898,6 +3898,7 @@ impl LiteApp {
                 let mut reorder_category: Option<(String, i8)> = None;
                 let mut reorder_channel: Option<(String, String, i8)> = None;
                 let mut drop_channel: Option<(String, String, String, bool)> = None;
+                let mut cross_drop: Option<(String, String, String, Option<String>, bool)> = None;
                 let mut category_sorting: Option<(String, String)> = None;
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if !self.sidebar_categories.is_empty() && self.sidebar_team == self.team_id {
@@ -3912,12 +3913,35 @@ impl LiteApp {
                             };
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if ui.selectable_label(false,
+                                let header_response = ui.selectable_label(false,
                                     RichText::new(format!("{}  {}",
                                         if collapsed { "▸" } else { "▾" }, title))
                                         .color(self.theme_palette.sidebar_muted)
-                                        .strong().size(11.0)).clicked() {
+                                        .strong().size(11.0));
+                                if header_response.clicked() {
                                     toggle_category = Some((category.id.clone(), !collapsed));
+                                }
+                                if !self.unread_only && filter.is_empty()
+                                    && matches!(category.kind.as_str(), "custom" | "channels") {
+                                    if let Some(dragged) =
+                                        header_response.dnd_hover_payload::<SidebarDragChannel>() {
+                                        if dragged.team_id == self.team_id
+                                            && dragged.category_id != category.id {
+                                            ui.painter().rect_stroke(
+                                                header_response.rect.expand(2.0), 3.0,
+                                                egui::Stroke::new(1.5, self.theme_palette.active),
+                                                egui::StrokeKind::Outside);
+                                            if let Some(released) =
+                                                header_response.dnd_release_payload::<SidebarDragChannel>() {
+                                                if released == dragged {
+                                                    cross_drop = Some((
+                                                        dragged.category_id.clone(),
+                                                        category.id.clone(),
+                                                        dragged.channel_id.clone(), None, false));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if matches!(category.kind.as_str(),
                                     "custom" | "channels" | "favorites" | "direct_messages") {
@@ -4003,14 +4027,16 @@ impl LiteApp {
                                         && sidebar_sort_mode(category) == "manual"
                                         && ordered_ids.len() > 1
                                         && !self.unread_only && filter.is_empty();
-                                    let btn = if can_reorder {
+                                    let can_cross_drag = !self.unread_only && filter.is_empty()
+                                        && matches!(category.kind.as_str(), "custom" | "channels");
+                                    let btn = if can_reorder || can_cross_drag {
                                         btn.sense(egui::Sense::click_and_drag())
                                     } else { btn };
                                     let response = ui.add_sized([width, 23.0], btn);
                                     if response.clicked() {
                                         open_channel = Some(ch.id.clone());
                                     }
-                                    if can_reorder {
+                                    if can_reorder || can_cross_drag {
                                         response.dnd_set_drag_payload(SidebarDragChannel {
                                             team_id: self.team_id.clone(),
                                             category_id: category.id.clone(),
@@ -4019,8 +4045,9 @@ impl LiteApp {
                                         if let Some(held) =
                                             response.dnd_hover_payload::<SidebarDragChannel>() {
                                             if held.team_id == self.team_id
-                                                && held.category_id == category.id
-                                                && held.channel_id != ch.id {
+                                                && held.channel_id != ch.id
+                                                && (held.category_id == category.id
+                                                    || matches!(category.kind.as_str(), "custom" | "channels")) {
                                                 let before = ui.ctx().pointer_hover_pos()
                                                     .is_some_and(|p| p.y < response.rect.center().y);
                                                 let y = if before { response.rect.top() }
@@ -4032,15 +4059,24 @@ impl LiteApp {
                                                     self.theme_palette.role(ACTIVE)));
                                                 if let Some(released) =
                                                     response.dnd_release_payload::<SidebarDragChannel>() {
-                                                    if released == held
-                                                        && category.channel_ids.iter()
-                                                            .position(|id| id == &held.channel_id)
-                                                            .and_then(|source_index|
-                                                                sidebar_drop_index(source_index,
-                                                                    channel_index, before))
-                                                            .is_some() {
-                                                        drop_channel = Some((category.id.clone(),
-                                                            held.channel_id.clone(), ch.id.clone(), before));
+                                                    if released == held {
+                                                        if held.category_id == category.id {
+                                                            if can_reorder && category.channel_ids.iter()
+                                                                .position(|id| id == &held.channel_id)
+                                                                .and_then(|source_index|
+                                                                    sidebar_drop_index(source_index,
+                                                                        channel_index, before))
+                                                                .is_some() {
+                                                                drop_channel = Some((category.id.clone(),
+                                                                    held.channel_id.clone(), ch.id.clone(), before));
+                                                            }
+                                                        } else {
+                                                            cross_drop = Some((
+                                                                held.category_id.clone(),
+                                                                category.id.clone(),
+                                                                held.channel_id.clone(),
+                                                                Some(ch.id.clone()), before));
+                                                        }
                                                     }
                                                 }
                                             }
@@ -4162,6 +4198,12 @@ impl LiteApp {
                     self.command(Command::DropSidebarChannel {
                         team_id: self.team_id.clone(), category_id,
                         source_id, target_id, before
+                    });
+                }
+                if let Some((source_category, target_category, channel_id, anchor_id, before)) = cross_drop {
+                    self.command(Command::CrossDropSidebarChannel {
+                        team_id: self.team_id.clone(),
+                        source_category, target_category, channel_id, anchor_id, before
                     });
                 }
                 if let Some((category_id, sorting)) = category_sorting {
