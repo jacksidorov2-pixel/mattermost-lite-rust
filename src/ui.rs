@@ -691,59 +691,116 @@ fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursor
 /// Insert the chosen Markdown formatting at the cursor instead of appending to
 /// the end of the post. Character offsets keep Cyrillic text and emoji intact.
 /// Selected text becomes the label/content of lists, quotes and hyperlinks.
-fn insert_markdown_at_selection(draft: &mut String,
-    start_char: usize, end_char: usize, snippet: &str) -> Option<usize> {
+fn insert_markdown_at_selection(draft: &mut String, start_char: usize, end_char: usize,
+    snippet: &str) -> Option<std::ops::Range<usize>> {
     if start_char > end_char || end_char > draft.chars().count() { return None; }
-    let byte = |text: &str, n: usize| text.char_indices().nth(n)
-        .map(|(i, _)| i).unwrap_or(text.len());
-    let start = byte(draft, start_char);
-    let end = byte(draft, end_char);
-    let selected = draft[start..end].to_owned();
-    let replacement = if selected.is_empty() { snippet.to_owned() }
-        else {
-            match snippet {
-                "[ссылка](https://)" => format!("[{selected}](https://)"),
-                "\n- пункт списка" => selected.split('\n')
-                    .map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n"),
-                "\n> цитата" => selected.split('\n')
-                    .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
-                _ => snippet.to_owned(),
-            }
+    let byte = |n| draft.char_indices().nth(n).map_or(draft.len(), |(i, _)| i);
+    let start = byte(start_char);
+    let end = byte(end_char);
+    let style = match snippet {
+        "\n- пункт списка" => Some(LineStyle::Bullet),
+        "\n1. пункт списка" => Some(LineStyle::Numbered),
+        "\n> цитата" => Some(LineStyle::Quote),
+        _ => None,
+    };
+    if let Some(style) = style {
+        return Some(format_line_selection(draft, start..end, style));
+    }
+    if snippet == "[ссылка](https://)" {
+        let label = &draft[start..end];
+        let replacement = format!("[{label}](https://)");
+        let selection = if label.is_empty() {
+            start_char + 1..start_char + 1
+        } else {
+            end_char + 3..end_char + 3 + "https://".len()
         };
-    let new_index = start_char + replacement.chars().count();
-    draft.replace_range(start..end, &replacement);
-    Some(new_index)
+        draft.replace_range(start..end, &replacement);
+        return Some(selection);
+    }
+    let cursor = start_char + snippet.chars().count();
+    draft.replace_range(start..end, snippet);
+    Some(cursor..cursor)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineStyle { Bullet, Numbered, Quote }
 
-/// Apply Markdown to the active caret/selection, preserving Unicode offsets.
-fn format_editor_markdown(ctx: &egui::Context, id: egui::Id, draft: &mut String,
-    snippet: &str) {
-    let mut applied = false;
-    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-        if let Some(mut selection) = state.cursor.char_range() {
-            let start = selection.primary.index.min(selection.secondary.index);
-            let end = selection.primary.index.max(selection.secondary.index);
-            if start != end {
-                if let Some(delimiter) = markdown_delimiter(snippet) {
-                    applied = toggle_markdown_selection(draft, &mut selection, delimiter);
-                }
+fn marker_len(line: &str, style: LineStyle) -> usize {
+    match style {
+        LineStyle::Bullet if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") => 2,
+        LineStyle::Quote if line.starts_with("> ") => 2,
+        LineStyle::Numbered => {
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits) && line[digits..].starts_with(". ") { digits + 2 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// The editor passes byte endpoints on character boundaries. Return egui character indices.
+fn format_line_selection(draft: &mut String, selected: std::ops::Range<usize>,
+    style: LineStyle) -> std::ops::Range<usize> {
+    let first = draft[..selected.start].rfind('\n').map_or(0, |n| n + 1);
+    let last = if !selected.is_empty() && draft[..selected.end].ends_with('\n') {
+        selected.end - 1
+    } else {
+        draft[selected.end..].find('\n').map_or(draft.len(), |n| selected.end + n)
+    };
+    let block = &draft[first..last];
+    let lines = || block.split('\n');
+    let remove = lines().all(|line| marker_len(line.trim_start_matches([' ', '\t']), style) > 0);
+    let mut replacement = String::new();
+    let mut offset = first;
+    let mut mapped = [selected.start, selected.end];
+    for (index, line) in lines().enumerate() {
+        if index > 0 { replacement.push('\n'); }
+        let body = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - body.len();
+        let at = offset + indent;
+        let old = match style {
+            LineStyle::Quote => if remove { marker_len(body, style) } else { 0 },
+            _ => marker_len(body, LineStyle::Bullet).max(marker_len(body, LineStyle::Numbered)),
+        };
+        let new = if remove { String::new() } else {
+            match style {
+                LineStyle::Bullet => "- ".into(),
+                LineStyle::Numbered => format!("{}. ", index + 1),
+                LineStyle::Quote => if marker_len(body, style) == 0 { "> ".into() } else { String::new() },
             }
-            if !applied {
-                if let Some(index) =
-                    insert_markdown_at_selection(draft, start, end, snippet) {
-                    selection.primary.index = index;
-                    selection.secondary.index = index;
-                    applied = true;
-                }
-            }
-            if applied {
-                state.cursor.set_char_range(Some(selection));
-                state.store(ctx, id);
+        };
+        for (position, original) in mapped.iter_mut().zip([selected.start, selected.end]) {
+            if original >= at {
+                *position = *position - (original - at).min(old) + new.len();
             }
         }
+        replacement.push_str(&line[..indent]);
+        replacement.push_str(&new);
+        replacement.push_str(&body[old..]);
+        offset += line.len() + 1;
     }
-    if !applied { append_markdown_snippet(draft, snippet); }
+    draft.replace_range(first..last, &replacement);
+    draft[..mapped[0]].chars().count()..draft[..mapped[1]].chars().count()
+}
+
+/// Apply the same editing operation to the timeline, thread and edit-post fields.
+fn format_editor_markdown(ctx: &egui::Context, id: egui::Id, draft: &mut String, snippet: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let length = draft.chars().count();
+    let mut range = state.cursor.char_range().filter(|r|
+        r.primary.index <= length && r.secondary.index <= length)
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(length)));
+    let a = range.primary.index;
+    let b = range.secondary.index;
+    let toggled = markdown_delimiter(snippet).is_some_and(|delimiter|
+        toggle_markdown_selection(draft, &mut range, delimiter));
+    if !toggled {
+        if let Some(result) = insert_markdown_at_selection(draft, a.min(b), a.max(b), snippet) {
+            range = CCursorRange::two(CCursor::new(result.start), CCursor::new(result.end));
+        }
+    }
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id);
     ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
@@ -4553,7 +4610,7 @@ impl LiteApp {
                                 for (label, snippet) in [
                                     ("B", "**жирный текст**"), ("I", "*курсив*"),
                                     ("S", "~~текст~~"), ("{}", "`код`"),
-                                    ("Список", "\n- пункт списка"),
+                                    ("•", "\n- пункт списка"), ("1.", "\n1. пункт списка"),
                                     ("Цитата", "\n> цитата"),
                                     ("Ссылка", "[ссылка](https://)")
                                 ] {
@@ -5136,11 +5193,12 @@ impl LiteApp {
                         ("I", "Вставить курсив", "*курсив*"),
                         ("S", "Вставить зачёркнутый текст", "~~текст~~"),
                         ("{}", "Вставить код", "`код`"),
-                        ("List", "Вставить список", "\n- пункт списка"),
-                        ("Quote", "Вставить цитату", "\n> цитата"),
-                        ("Link", "Вставить ссылку", "[ссылка](https://)"),
+                        ("•", "Маркированный список", "\n- пункт списка"),
+                        ("1.", "Нумерованный список", "\n1. пункт списка"),
+                        ("Цитата", "Оформить строки как цитату", "\n> цитата"),
+                        ("Ссылка", "Вставить ссылку", "[ссылка](https://)"),
                     ] {
-                        if ui.small_button(label).on_hover_text(tooltip).clicked() {
+                        if ui.add_enabled(!pending, egui::Button::new(label).small()).on_hover_text(tooltip).clicked() {
                             insert = Some(snippet);
                         }
                     }
@@ -5319,6 +5377,7 @@ impl LiteApp {
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
             format_editor_markdown(ui.ctx(), editor_id, draft, snippet);
+            self.persist_drafts(true);
         }
         if open_slash_picker {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -8062,10 +8121,11 @@ mod tests {
         let cursor = super::insert_markdown_at_selection(&mut text, 7, 7,
             "**жирный текст**").unwrap();
         assert_eq!(text, "Начало **жирный текст**конец");
-        assert_eq!(cursor, 23);
+        assert_eq!(cursor, 23..23);
         let mut text = "Привет мир".to_owned();
-        super::insert_markdown_at_selection(&mut text, 7, 10,
+        let url = super::insert_markdown_at_selection(&mut text, 7, 10,
             "[ссылка](https://)").unwrap();
+        assert_eq!(text.chars().skip(url.start).take(url.len()).collect::<String>(), "https://");
         assert_eq!(text, "Привет [мир](https://)");
         let mut text = "🚀первый\nвторой".to_owned();
         let len = text.chars().count();
@@ -8074,6 +8134,27 @@ mod tests {
         assert_eq!(text, "> 🚀первый\n> второй");
         let mut text = "А Б".to_owned();
         assert!(super::insert_markdown_at_selection(&mut text, 100, 101, "*x*").is_none());
+    }
+
+    #[test]
+    fn lists_toggle_whole_lines_and_preserve_unicode_selection() {
+        let mut text = "до\n  🚀раз\n  два\nпосле".to_owned();
+        let before = text.clone();
+        let selected = 6..16;
+        let formatted = super::insert_markdown_at_selection(&mut text, selected.start, selected.end,
+            "\n1. пункт списка").unwrap();
+        assert_eq!(text, "до\n  1. 🚀раз\n  2. два\nпосле");
+        let restored = super::insert_markdown_at_selection(&mut text, formatted.start, formatted.end,
+            "\n1. пункт списка").unwrap();
+        assert_eq!(text, before);
+        assert_eq!(restored, selected);
+
+        let mut text = "тест\n- один\n- два".to_string();
+        super::insert_markdown_at_selection(&mut text, 5, 17, "\n1. пункт списка").unwrap();
+        assert_eq!(text, "тест\n1. один\n2. два");
+        let mut text = String::new();
+        let caret = super::insert_markdown_at_selection(&mut text, 0, 0, "\n1. пункт списка").unwrap();
+        assert_eq!((text.as_str(), caret), ("1. ", 3..3));
     }
 
     #[test]
