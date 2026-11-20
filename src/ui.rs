@@ -4306,13 +4306,15 @@ impl LiteApp {
     /// Only safe, simple inline text with emoji gets a native color atlas;
     /// keeping bold/italic/code in the same line avoids split Markdown blocks.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
-        let message = render_standard_emoji_shortcodes_with_fallback(source,
-            |symbol| color_emoji::available(symbol)
-                || font_support::emoji_supported(ui.ctx(), symbol));
-        let message = readable_literal_emojis(&message,
-            |symbol| color_emoji::available(symbol)
-                || font_support::emoji_supported(ui.ctx(), symbol));
-        let message = crate::linkify::autolink_plain_urls(&message);
+        let message = crate::code_blocks::format_prose(source, |prose| {
+            let message = render_standard_emoji_shortcodes_with_fallback(prose,
+                |symbol| color_emoji::available(symbol)
+                    || font_support::emoji_supported(ui.ctx(), symbol));
+            let message = readable_literal_emojis(&message,
+                |symbol| color_emoji::available(symbol)
+                    || font_support::emoji_supported(ui.ctx(), symbol));
+            crate::linkify::autolink_plain_urls(&message)
+        });
         let Some(lines) = crate::inline_rich::parse_message(&message, &self.inline_emoji)
             else {
                 CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
@@ -5037,6 +5039,7 @@ impl LiteApp {
         let mut explicit_paste = false;
         let mut active = false;
         let mut edited = false;
+        let mut code_block = false;
         let mut insert: Option<&'static str> = None;
         egui::Frame::default().fill(self.theme_palette.editor)
             .stroke(egui::Stroke::new(2.0_f32, self.theme_palette.border))
@@ -5095,6 +5098,8 @@ impl LiteApp {
                             insert = Some(snippet);
                         }
                     }
+                    code_block = ui.add_enabled(!pending, egui::Button::new("Блок кода").small())
+                        .on_hover_text("Оформить выделение как многострочный код").clicked();
                     let shown = if thread { self.thread_preview } else { self.compose_preview };
                     if ui.small_button(if shown { "Скрыть превью" } else { "Предпросмотр" })
                         .on_hover_text("Показать отформатированное сообщение")
@@ -5248,6 +5253,22 @@ impl LiteApp {
                 }
                 if files.is_empty() { self.pending_attachments.remove(&context); }
             }
+        }
+        if code_block {
+            let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+            let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+            let range = state.cursor.char_range().map(|range| {
+                let a = range.primary.index;
+                let b = range.secondary.index;
+                a.min(b)..a.max(b)
+            });
+            let body = crate::code_blocks::insert(draft, range);
+            use egui::text::{CCursor, CCursorRange};
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(body.start), CCursor::new(body.end))));
+            state.store(ui.ctx(), editor_id);
+            ui.memory_mut(|memory| memory.request_focus(editor_id));
+            self.persist_drafts(true);
         }
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -8248,3 +8269,4 @@ mod tests {
         assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));
     }
 }
+

@@ -21,6 +21,7 @@ mod clipboard_image;
 mod inline_rich;
 mod message_presentation;
 mod composer_keys;
+mod code_blocks;
 mod message_actions;
 mod long_posts;
 mod slash_commands;
