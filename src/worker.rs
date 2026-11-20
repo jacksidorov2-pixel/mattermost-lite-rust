@@ -11,6 +11,7 @@ pub enum Command {
     SearchUsers(String),
     SearchEmoji(String),
     LoadCustomEmojis(usize),
+    PickerPage(usize),
     UploadCustomEmoji { name: String, path: PathBuf },
     DeleteCustomEmoji(String),
     LoadEmojiImage(String),
@@ -166,6 +167,8 @@ pub enum Event {
     ForwardFailed { source_post_id: String, message: String },
     FileName { file_id: String, name: String },
     UserStatuses(Vec<UserStatus>),
+    StatusProfiles(Vec<User>),
+    PickerPage { page: usize, result: Result<Vec<CustomEmoji>, String> },
     AvatarBytes { user_id: String, bytes: Vec<u8> },
     AvatarMissing(String),
     ThumbnailReady { file_id: String, image: crate::local_preview::PreviewPixels },
@@ -573,6 +576,12 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         let _ = events.send(Event::OperationDone(
                             "Достигнуто начало доступной истории канала".into()));
                     }
+                }
+            }
+            Ok(Command::PickerPage(page)) => {
+                if let Some(api) = api.as_ref() {
+                    let result = api.list_custom_emojis(page).map_err(|e| e.to_string());
+                    let _ = events.send(Event::PickerPage { page, result });
                 }
             }
             Ok(Command::LoadCustomEmojis(page)) => {
@@ -1682,6 +1691,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(api) = api.as_ref() {
                     if let Ok(statuses) = api.user_statuses(&ids) {
                         let _ = events.send(Event::UserStatuses(statuses));
+                    }
+                    if let Ok(users) = api.post_people_profiles(&ids) {
+                        let _ = events.send(Event::StatusProfiles(users));
                     }
                 }
             }

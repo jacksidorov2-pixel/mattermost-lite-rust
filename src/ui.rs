@@ -207,6 +207,7 @@ pub struct LiteApp {
     sending: bool, sending_thread: bool,
     broadcast_pending: Option<BroadcastConfirmation>,
     broadcast_approved: Option<BroadcastConfirmation>,
+    composer_expanded: [bool; 2],
     compose_priority: ComposePriority, priority_channel: String,
     ack_pending: HashSet<String>,
     people_request_id: u64, post_people_viewer: Option<PostPeopleViewer>,
@@ -261,6 +262,7 @@ pub struct LiteApp {
     tray_quitting: bool,
     last_alert_channel: Option<String>,
     user_statuses: HashMap<String, String>,
+    custom_statuses: HashMap<String, crate::model::CustomStatus>,
     last_presence_refresh: Instant,
     typing_users: HashMap<String, (String, String, Instant)>,
     last_typing_sent: Instant, last_typing_context: String,
@@ -269,7 +271,9 @@ pub struct LiteApp {
     one_click_reactions: bool,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
-    emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
+    picker_items: Vec<CustomEmoji>, picker_page: usize, picker_loading: bool,
+    picker_done: bool, picker_error: Option<String>,
+    emoji_tab: usize, emoji_category: usize, 
     custom_gallery_open: bool, custom_emoji_page: usize,
     custom_emojis: Vec<CustomEmoji>, emoji_creators: HashMap<String, String>,
     emoji_images: HashMap<String, egui::TextureHandle>, emoji_image_requested: HashSet<String>,
@@ -390,6 +394,7 @@ impl Default for LiteApp {
             forward_confirmed: false,
             sending: false, sending_thread: false,
             broadcast_pending: None, broadcast_approved: None,
+            composer_expanded: [false; 2],
             compose_priority: ComposePriority::default(), priority_channel: String::new(),
             ack_pending: HashSet::new(),
             people_request_id: 0, post_people_viewer: None,
@@ -436,7 +441,7 @@ impl Default for LiteApp {
             tray: None, tray_attempted: false, tray_hidden: false,
             close_to_tray: preferences.close_to_tray, start_hidden: false, tray_quitting: false,
             last_alert_channel: None,
-            user_statuses: HashMap::new(),
+            user_statuses: HashMap::new(), custom_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
             typing_users: HashMap::new(),
             last_typing_sent: Instant::now() - Duration::from_secs(30),
@@ -446,7 +451,8 @@ impl Default for LiteApp {
             one_click_reactions: preferences.one_click_reactions,
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
-            emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
+            picker_items: Vec::new(), picker_page: 0, picker_loading: false, picker_done: false, picker_error: None,
+            emoji_tab: 0, emoji_category: 0, 
             custom_gallery_open: false, custom_emoji_page: 0,
             custom_emojis: vec![], emoji_creators: HashMap::new(),
             emoji_images: HashMap::new(), emoji_image_requested: HashSet::new(),
@@ -1320,6 +1326,18 @@ fn direct_peer_ids(channels: &[Channel], my_id: &str, cap: usize) -> Vec<String>
     ids
 }
 
+fn presence_label(status: &str) -> &'static str {
+    match status {
+        "online" => "В сети", "away" => "Отошёл", "dnd" => "Не беспокоить",
+        "offline" => "Не в сети", _ => "Статус неизвестен",
+    }
+}
+
+fn custom_status_label(status: &crate::model::CustomStatus) -> String {
+    let icon = if status.emoji.is_empty() { String::new() } else { emoji_symbol(&status.emoji) };
+    format!("{icon} {}", status.text).trim().to_owned()
+}
+
 fn presence_color(status: &str) -> Color32 {
     match status {
         "online" => Color32::from_rgb(49, 178, 105),
@@ -1335,7 +1353,7 @@ fn paint_sidebar_identity(
     ui: &mut egui::Ui, ch: &Channel, my_id: &str,
     avatars: &HashMap<String, egui::TextureHandle>,
     users: &HashMap<String, String>,
-    statuses: &HashMap<String, String>, dark: bool
+    statuses: &HashMap<String, String>, custom: &HashMap<String, crate::model::CustomStatus>, dark: bool
 ) {
     let (rect, _response) = ui.allocate_exact_size(
         egui::vec2(21.0, 21.0), egui::Sense::hover());
@@ -1360,7 +1378,9 @@ fn paint_sidebar_identity(
                 users.get(peer).map(|name| initials(name)).unwrap_or_else(|| "?".into()),
                 egui::FontId::proportional(11.0), Color32::WHITE);
         }
-        let status = statuses.get(peer).map(String::as_str).unwrap_or("offline");
+        let status = statuses.get(peer).map(String::as_str).unwrap_or("");
+        let detail = custom.get(peer).filter(|s| s.active()).map(custom_status_label);
+        _response.on_hover_text(match detail { Some(text) => format!("{} · {text}", presence_label(status)), None => presence_label(status).to_owned() });
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 4.0,
             if dark { NAV } else { Color32::WHITE });
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 2.8,
@@ -1369,18 +1389,7 @@ fn paint_sidebar_identity(
         let center = rect.center();
         let stroke = egui::Stroke::new(1.5, foreground);
         match ch.kind.as_str() {
-            "P" => {
-                // A padlock signifies a private channel, not an arbitrary Latin L.
-                let body = egui::Rect::from_center_size(
-                    center + egui::vec2(0.0, 3.0), egui::vec2(10.0, 8.0));
-                p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Outside);
-                p.line_segment([center + egui::vec2(-3.5, -1.5),
-                    center + egui::vec2(-3.5, -4.0)], stroke);
-                p.line_segment([center + egui::vec2(3.5, -1.5),
-                    center + egui::vec2(3.5, -4.0)], stroke);
-                p.line_segment([center + egui::vec2(-3.5, -4.0),
-                    center + egui::vec2(3.5, -4.0)], stroke);
-            }
+            "P" => native_icons::paint(p, UiIcon::Lock, center, foreground),
             "G" => {
                 // Two participant silhouettes for group direct messages.
                 p.circle_stroke(center + egui::vec2(-3.5, -3.5), 3.0, stroke);
@@ -1619,6 +1628,20 @@ impl LiteApp {
                         else { "Новое сообщение".into() };
                         self.send_windows_notification(title, detail,
                             Some(ToastTarget { channel_id, post_id, root_id }), false);
+                    }
+                }
+                Event::PickerPage { page, result } => {
+                    if self.connected && self.picker_loading && self.picker_page == page {
+                        self.picker_loading = false;
+                        match result {
+                            Ok(items) => {
+                                self.picker_done = items.len() < 72 || page >= 100;
+                                let mut seen: HashSet<String> = self.picker_items.iter().map(|e| e.id.clone()).collect();
+                                self.picker_items.extend(items.into_iter().filter(|e| seen.insert(e.id.clone())));
+                                self.picker_page += 1;
+                            }
+                            Err(error) => self.picker_error = Some(error),
+                        }
                     }
                 }
                 Event::CustomEmojis { page, emojis, creators } => {
@@ -2098,13 +2121,12 @@ impl LiteApp {
                         }
                     }
                 }
+                Event::StatusProfiles(users) => {
+                    self.custom_statuses = users.into_iter().filter_map(|user|
+                        user.custom_status.map(|status| (user.id, status))).collect();
+                }
                 Event::UserStatuses(statuses) => {
-                    for status in statuses {
-                        if self.user_statuses.len() < 64
-                            || self.user_statuses.contains_key(&status.user_id) {
-                            self.user_statuses.insert(status.user_id, status.status);
-                        }
-                    }
+                    self.user_statuses = statuses.into_iter().map(|s| (s.user_id, s.status)).collect();
                 }
                 Event::AvatarBytes { user_id, bytes } => {
                     self.avatar_requests.remove(&user_id);
@@ -2462,6 +2484,12 @@ impl LiteApp {
                     self.editing_focus_pending = false; self.notice = message;
                 }
                 Event::Disconnected => {
+                    self.picker_items.clear();
+                    self.picker_page = 0;
+                    self.picker_loading = false;
+                    self.picker_done = false;
+                    self.picker_error = None;
+                    self.emoji_picker_post = None;
                     self.quick_reactions = Default::default();
                     self.persist_drafts(true);
                     self.editing_id.clear();
@@ -2500,7 +2528,7 @@ impl LiteApp {
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.recent_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
-                    self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.user_statuses.clear(); self.custom_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
                     self.avatar_failures.clear(); self.file_infos.clear(); self.file_requests.clear();
                     self.missing_files.clear(); self.preview_failures.clear();
                     self.typing_users.clear(); self.last_typing_context.clear();
@@ -3385,9 +3413,6 @@ impl LiteApp {
                 self.emoji_query.clear();
                 self.emoji_results.clear();
                 self.emoji_tab = 0;
-                self.emoji_visible = 120;
-                self.custom_emoji_page = 0;
-                self.command(Command::LoadCustomEmojis(0));
             },
             Action::Quote(message, thread) => {
                 let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -4219,7 +4244,7 @@ impl LiteApp {
                                 ui.horizontal(|ui| {
                                     let fg = if selected || mention > 0 || unread > 0 { self.theme_palette.sidebar_text } else { self.theme_palette.sidebar_muted };
                                     paint_sidebar_identity(ui, ch, &self.my_id,
-                                        &self.avatars, &self.users, &self.user_statuses, self.dark);
+                                        &self.avatars, &self.users, &self.user_statuses, &self.custom_statuses, self.dark);
                                     let text = RichText::new(label.clone())
                                         .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
@@ -4370,7 +4395,7 @@ impl LiteApp {
                             ui.horizontal(|ui| {
                                 let fg = if selected || mention > 0 || unread > 0 { self.theme_palette.sidebar_text } else { self.theme_palette.sidebar_muted };
                                 paint_sidebar_identity(ui, ch, &self.my_id,
-                                    &self.avatars, &self.users, &self.user_statuses, self.dark);
+                                    &self.avatars, &self.users, &self.user_statuses, &self.custom_statuses, self.dark);
                                 let label = RichText::new(text.clone())
                                     .color(fg).size(13.0);
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
@@ -4626,13 +4651,18 @@ impl LiteApp {
                         if !grouped {
                             ui.horizontal_wrapped(|ui| {
                                 if let Some(status) = self.user_statuses.get(&post.user_id) {
-                                    let (dot, _) = ui.allocate_exact_size(
+                                    let (dot, presence) = ui.allocate_exact_size(
                                         egui::vec2(9.0, 12.0), egui::Sense::hover());
+                                    presence.on_hover_text(presence_label(status));
                                     ui.painter().circle_filled(dot.center(), 3.6,
                                         presence_color(status));
                                 }
                                 if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                     action = Some(Action::Profile(post.user_id.clone()));
+                                }
+                                if let Some(status) = self.custom_statuses.get(&post.user_id).filter(|s| s.active()) {
+                                    let label = custom_status_label(status);
+                                    ui.add(egui::Label::new(RichText::new(&label).small()).truncate()).on_hover_text(label);
                                 }
                                 ui.weak(format_time(post.create_at, self.clock_24h));
                                 if post.edit_at > 0 { ui.weak("(изменено)"); }
@@ -4763,6 +4793,7 @@ impl LiteApp {
                                 let title = info.map(FileInfo::display_name)
                                     .unwrap_or_else(|| "Вложение (получаем имя…)".to_owned());
                                 ui.horizontal_wrapped(|ui| {
+                                    native_icons::inline(ui, UiIcon::Attach).on_hover_text("Вложение");
                                     ui.label(RichText::new("Файл").strong()
                                         .color(self.theme_palette.role(MUTED)));
                                     ui.label(RichText::new(title).strong());
@@ -5280,6 +5311,29 @@ impl LiteApp {
                     for (label, tooltip, snippet) in [
                         ("B", "Вставить жирный Markdown", "**жирный текст**"),
                         ("I", "Вставить курсив", "*курсив*"),
+                    ] {
+                        if ui.add_enabled(!pending, egui::Button::new(label).small()).on_hover_text(tooltip).clicked() {
+                            insert = Some(snippet);
+                        }
+                    }
+                    if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
+                        .on_hover_text("Вставить эмодзи в сообщение").clicked() {
+                        open_emoji = true;
+                    }
+                    code_block = ui.add_enabled(!pending, egui::Button::new("Блок кода").small())
+                        .on_hover_text("Оформить выделение как многострочный код").clicked();
+                    if ui.add_enabled_ui(!pending && attachments.len() < 5, |ui|
+                        native_icons::button(ui, UiIcon::Attach)
+                            .on_hover_text("Прикрепить файлы (Ctrl+U)").clicked()).inner {
+                        attach = true;
+                    }
+                    if ui.small_button(if self.composer_expanded[usize::from(thread)] { "Свернуть" } else { "Ещё…" }).clicked() {
+                        self.composer_expanded[usize::from(thread)] = !self.composer_expanded[usize::from(thread)];
+                    }
+                });
+                if self.composer_expanded[usize::from(thread)] {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, tooltip, snippet) in [
                         ("S", "Вставить зачёркнутый текст", "~~текст~~"),
                         ("{}", "Вставить код", "`код`"),
                         ("•", "Маркированный список", "\n- пункт списка"),
@@ -5292,25 +5346,14 @@ impl LiteApp {
                             insert = Some(snippet);
                         }
                     }
-                    code_block = ui.add_enabled(!pending, egui::Button::new("Блок кода").small())
-                        .on_hover_text("Оформить выделение как многострочный код").clicked();
                     let shown = if thread { self.thread_preview } else { self.compose_preview };
                     if ui.small_button(if shown { "Скрыть превью" } else { "Предпросмотр" })
                         .on_hover_text("Показать отформатированное сообщение")
                         .clicked() { toggle_preview = true; }
-                    if ui.add_enabled_ui(!pending && attachments.len() < 5, |ui|
-                        native_icons::button(ui, UiIcon::Attach)
-                            .on_hover_text("Прикрепить файлы (Ctrl+U)").clicked()).inner {
-                        attach = true;
-                    }
                     if ui.add_enabled(!pending, egui::Button::new("Скриншот"))
                         .on_hover_text("Вставить изображение из буфера обмена (Ctrl+V)").clicked() {
                         paste_image = true;
                         explicit_paste = true;
-                    }
-                    if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
-                        .on_hover_text("Вставить эмодзи в сообщение").clicked() {
-                        open_emoji = true;
                     }
                     if ui.add_enabled(!pending && draft.trim().is_empty(),
                         egui::Button::new("Команды /"))
@@ -5360,6 +5403,9 @@ impl LiteApp {
                             }
                         });
                     });
+                }
+                } else if !thread && self.compose_priority.level != PriorityLevel::Normal {
+                    ui.small(self.compose_priority.level.label());
                 }
                 if send_button(ui, !pending && (!draft.trim().is_empty() || has_files),
                     self.theme_palette.role(ACTIVE), self.enter_to_send).clicked() {
@@ -5646,6 +5692,10 @@ impl LiteApp {
                             else { "Добавить в Избранное" }).clicked() { favorite = true; }
                     let width = ui.available_width();
                     let visible_chars = if width < 350.0 { 19 } else { 45 };
+                    let title = if channel_kind == "P" {
+                        native_icons::inline(ui, UiIcon::Lock).on_hover_text("Закрытый канал");
+                        title.trim_start_matches("# ").to_owned()
+                    } else { title.clone() };
                     let short_title = if title.chars().count() > visible_chars {
                         format!("{}…", title.chars().take(visible_chars - 1).collect::<String>())
                     } else { title.clone() };
@@ -5746,7 +5796,8 @@ impl LiteApp {
                             let label: String = bookmark.display_name.chars().take(36).collect();
                             match bookmark.kind.as_str() {
                                 "file" if !bookmark.file_id.is_empty() => {
-                                    if ui.small_button(format!("📎 {label}")).clicked() {
+                                    native_icons::inline(ui, UiIcon::Attach);
+                                    if ui.small_button(label).clicked() {
                                         download = Some(bookmark.file_id.clone());
                                     }
                                 }
@@ -5906,7 +5957,7 @@ impl LiteApp {
             .open(&mut open).default_width(590.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Корпоративные эмодзи");
-                    if ui.button("↻").on_hover_text("Обновить").clicked() {
+                    if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить").clicked() {
                         self.command(Command::LoadCustomEmojis(self.custom_emoji_page));
                     }
                 });
@@ -7075,7 +7126,7 @@ impl LiteApp {
                 .open(&mut open).default_width(520.0).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading("Закладки");
-                        if ui.small_button("↻ Обновить").clicked() {
+                        if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить").clicked() {
                             self.command(Command::LoadBookmarks(self.channel_id.clone()));
                         }
                     });
@@ -7090,7 +7141,7 @@ impl LiteApp {
                         for (position, bookmark) in self.bookmarks.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
                                 let label = format!("{} {}", match bookmark.kind.as_str() {
-                                    "file" => "📎", "board" => "▦", _ => "🔗"
+                                    "file" => "Файл", "board" => "▦", _ => "🔗"
                                 }, bookmark.display_name);
                                 if bookmark.kind == "file" && !bookmark.file_id.is_empty() {
                                     if ui.link(label).clicked() {
@@ -7216,17 +7267,18 @@ impl LiteApp {
                             ("Символы", Some(emojis::Group::Symbols)),
                             ("Флаги", Some(emojis::Group::Flags))
                         ];
+                        let previous_category = self.emoji_category;
                         ui.horizontal_wrapped(|ui| {
                             for (i, (title, _)) in CATEGORIES.iter().enumerate() {
                                 if ui.selectable_label(self.emoji_category == i, *title).clicked() {
                                     self.emoji_category = i;
-                                    self.emoji_visible = 120;
+                                    
                                 }
                             }
                         });
-                        ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                        let changed = ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
                             .hint_text("Поиск по названию или shortcode")
-                            .desired_width(f32::INFINITY));
+                            .desired_width(f32::INFINITY)).changed();
                         let category = CATEGORIES[self.emoji_category.min(9)].1;
                         let needle = self.emoji_query.trim().to_ascii_lowercase();
                         // One Unicode metadata iterator; only a small visible window is rendered.
@@ -7236,10 +7288,15 @@ impl LiteApp {
                                 && (needle.is_empty()
                                     || emoji.name().to_ascii_lowercase().contains(&needle)
                                     || emoji.shortcode().is_some_and(|name| name.contains(&needle)))
-                        }).take(self.emoji_visible).collect();
-                        egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for emoji in &matches {
+                        }).collect();
+                        let step = 41.0 + ui.spacing().item_spacing.x;
+                        let columns = ((ui.available_width() - ui.spacing().scroll.bar_width) / step).floor().max(1.0) as usize;
+                        let mut scroll = egui::ScrollArea::vertical().id_salt("unicode_picker").max_height(330.0);
+                        if changed || previous_category != self.emoji_category { scroll = scroll.vertical_scroll_offset(0.0); }
+                        scroll.show_rows(ui, 39.0, matches.len().div_ceil(columns), |ui, rows| {
+                            for row in rows {
+                            ui.horizontal(|ui| {
+                                for emoji in matches.iter().skip(row * columns).take(columns) {
                                     let Some(shortcode) = emoji.shortcode() else { continue; };
                                     let icon = self.color_emojis.texture(ui.ctx(), emoji.as_str());
                                     let supported = font_support::emoji_supported(ui.ctx(), emoji.as_str());
@@ -7266,44 +7323,53 @@ impl LiteApp {
                                     }
                                 }
                             });
+                            }
                         });
-                        if matches.len() == self.emoji_visible && ui.small_button("Показать ещё").clicked() {
-                            self.emoji_visible = (self.emoji_visible + 120).min(2500);
-                        }
                     } else {
                         ui.label("Эмодзи, добавленные сотрудниками");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                            if ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
                                 .hint_text("Поиск корпоративных эмодзи")
-                                .desired_width(270.0));
+                                .desired_width(230.0)).changed() { self.emoji_results.clear(); }
                             if ui.button("Найти").clicked() {
                                 self.command(Command::SearchEmoji(self.emoji_query.clone()));
                             }
                         });
-                        let page_items: Vec<_> = if self.emoji_query.trim().chars().count() >= 2
-                            && !self.emoji_results.is_empty() {
-                            self.emoji_results.clone()
-                        } else { self.custom_emojis.clone() };
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for emoji in page_items.iter().take(60) {
+                        let searching = self.emoji_query.trim().chars().count() >= 2;
+                        let items = if searching { &self.emoji_results } else { &self.picker_items };
+                        let mut near_end = items.is_empty();
+                        egui::ScrollArea::vertical().id_salt(("custom_picker", searching)).max_height(300.0)
+                            .show_rows(ui, 32.0, items.len(), |ui, rows| {
+                            near_end |= rows.end.saturating_add(4) >= items.len();
+                            for emoji in &items[rows] {
                                 ui.horizontal(|ui| {
+                                    let size = egui::vec2(29.0, 29.0);
                                     if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
-                                        ui.image((texture.id(), egui::vec2(29.0, 29.0)));
-                                    } else if self.emoji_image_requested.len() + load_ids.len() < 32
-                                        && self.emoji_needs_asset(&emoji.id) {
-                                        load_ids.push(emoji.id.clone());
+                                        ui.image((texture.id(), size));
+                                    } else {
+                                        ui.allocate_space(size);
+                                        if self.emoji_image_requested.len() + load_ids.len() < 32
+                                            && self.emoji_needs_asset(&emoji.id) { load_ids.push(emoji.id.clone()); }
                                     }
                                     if ui.button(format!(":{}:", emoji.name)).clicked() {
                                         selected = Some(emoji.name.clone());
                                     }
-                                    if !emoji.creator_id.is_empty() {
-                                        let uploader = self.emoji_creators.get(&emoji.creator_id)
-                                            .map(String::as_str).unwrap_or(&emoji.creator_id);
-                                        ui.small(format!("Автор: {}", uploader));
+                                    if let Some(author) = self.emoji_creators.get(&emoji.creator_id) {
+                                        ui.small(author);
                                     }
                                 });
                             }
                         });
+                        if !searching {
+                            if let Some(error) = &self.picker_error {
+                                ui.label(error);
+                                if ui.small_button("Повторить загрузку").clicked() { self.picker_error = None; }
+                            }
+                            if near_end && !self.picker_done && !self.picker_loading && self.picker_error.is_none() {
+                                self.picker_loading = true;
+                                self.command(Command::PickerPage(self.picker_page));
+                            }
+                        }
                     }
                     for id in load_ids {
                         self.queue_emoji_asset(id);
@@ -7369,8 +7435,7 @@ impl LiteApp {
                         } else {
                             ui.label(format!("Загружено: {loaded}"));
                         }
-                        if ui.add_enabled(!self.followed_loading,
-                            egui::Button::new("↻ Обновить")).clicked() {
+                        if ui.add_enabled_ui(!self.followed_loading, |ui| native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить").clicked()).inner {
                             self.followed_loading = true;
                             self.command(Command::LoadFollowedThreads {
                                 team_id: self.followed_team.clone(), page: 0
@@ -7764,7 +7829,10 @@ impl LiteApp {
                             ui.ctx().copy_text(user.id.clone());
                         }
                     });
-                    ui.small(format!("Статус: {}", status));
+                    ui.colored_label(presence_color(&status), presence_label(&status));
+                    if let Some(custom) = user.custom_status.as_ref().filter(|s| s.active()) {
+                        ui.label(custom_status_label(custom));
+                    }
                     if !user.position.is_empty() {
                         ui.label(format!("Должность: {}", user.position));
                     }

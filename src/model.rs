@@ -20,6 +20,32 @@ pub struct User {
     /// user. Never persisted to the global local UI-preferences file.
     #[serde(default)]
     pub notify_props: HashMap<String, String>,
+    #[serde(default, rename = "props", deserialize_with = "read_custom_status")]
+    pub custom_status: Option<CustomStatus>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CustomStatus {
+    pub text: String,
+    pub emoji: String,
+    pub expires_at: String,
+}
+
+fn read_custom_status<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<CustomStatus>, D::Error> {
+    #[derive(Deserialize)]
+    struct Props { #[serde(default, rename = "customStatus")] status: Option<String> }
+    let props = Option::<Props>::deserialize(deserializer)?;
+    Ok(props.and_then(|p| p.status).and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+impl CustomStatus {
+    pub fn active(&self) -> bool {
+        if self.text.is_empty() && self.emoji.is_empty() { return false; }
+        self.expires_at.is_empty() || self.expires_at.starts_with("0001-01-01")
+            || chrono::DateTime::parse_from_rfc3339(&self.expires_at)
+                .is_ok_and(|expires| expires.timestamp() > chrono::Utc::now().timestamp())
+    }
 }
 
 impl User {
@@ -396,6 +422,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn custom_status_uses_mattermost_props_and_expiry() {
+        let parse = |props| serde_json::from_value::<User>(serde_json::json!({"id":"a","props":props})).unwrap();
+        let user = parse(serde_json::json!({"customStatus":r#"{"emoji":"coffee","text":"Перерыв","expires_at":"0001-01-01T00:00:00Z"}"#}));
+        let status = user.custom_status.unwrap();
+        assert_eq!(status.text, "Перерыв");
+        assert!(status.active());
+        assert!(!CustomStatus { expires_at: "2000-01-01T00:00:00Z".into(), ..status }.active());
+        assert!(parse(serde_json::json!({"customStatus":"invalid"})).custom_status.is_none());
+        assert!(parse(serde_json::Value::Null).custom_status.is_none());
+    }
+
+    #[test]
     fn raster_attachments_can_use_original_when_server_preview_missing() {
         let file: FileInfo = serde_json::from_str(
             r#"{"id":"abc","extension":"PNG","mime_type":"application/octet-stream","has_preview_image":false}"#).unwrap();
@@ -528,7 +566,7 @@ mod tests {
 
     #[test]
     fn user_display_name() {
-        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into(), nickname: String::new(), position: String::new(), email: String::new(), notify_props: HashMap::new() };
+        let u = User { id: "id".into(), username: "alice".into(), first_name: "Alice".into(), last_name: "A".into(), nickname: String::new(), position: String::new(), email: String::new(), notify_props: HashMap::new(), custom_status: None };
         assert_eq!(u.label(), "Alice A");
     }
 
