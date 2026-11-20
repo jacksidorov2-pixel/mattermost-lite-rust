@@ -74,6 +74,9 @@ pub enum Command {
         channel_id: String, direction: i8 },
     DropSidebarChannel { team_id: String, category_id: String,
         source_id: String, target_id: String, before: bool },
+    CrossDropSidebarChannel { team_id: String,
+        source_category: String, target_category: String,
+        channel_id: String, anchor_id: Option<String>, before: bool },
     SetSidebarSorting { team_id: String, category_id: String, sorting: String },
     Search(String),
     EditPost { post_id: String, message: String },
@@ -1419,6 +1422,28 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         Err(err) => {
                             let _ = events.send(Event::SidebarLayoutFailed {
                                 team_id, message: format!("Порядок каналов: {err}")
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(Command::CrossDropSidebarChannel { team_id, source_category,
+                target_category, channel_id, anchor_id, before }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.cross_drop_sidebar_channel(&team_id, &source_category,
+                        &target_category, &channel_id, anchor_id.as_deref(), before) {
+                        Ok(()) => {
+                            let _ = events.send(Event::SidebarLayoutSaved {
+                                team_id: team_id.clone(),
+                                description: "Канал перенесён в другую категорию".into()
+                            });
+                            if let Ok(categories) = api.sidebar_categories(&team_id) {
+                                let _ = events.send(Event::SidebarCategories { team_id, categories });
+                            }
+                        }
+                        Err(error) => {
+                            let _ = events.send(Event::SidebarLayoutFailed {
+                                team_id, message: format!("Перенос между категориями: {error}")
                             });
                         }
                     }
