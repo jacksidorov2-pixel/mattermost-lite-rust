@@ -231,6 +231,7 @@ pub struct LiteApp {
     avatars: HashMap<String, egui::TextureHandle>,
     previews: HashMap<String, egui::TextureHandle>,
     image_view_id: String, image_view_zoom: f32, image_view_loading: bool,
+    image_view_scope: Option<(String, String)>,
     image_view_texture: Option<(String, egui::TextureHandle)>, image_view_failed: bool,
     avatar_requests: HashSet<String>,
     avatar_failures: HashMap<String, Instant>,
@@ -412,6 +413,7 @@ impl Default for LiteApp {
             clock_24h: preferences.clock_24h,
             avatars: HashMap::new(), previews: HashMap::new(),
             image_view_id: String::new(), image_view_zoom: 1.0, image_view_loading: false,
+            image_view_scope: None,
             image_view_texture: None, image_view_failed: false,
             avatar_requests: HashSet::new(), avatar_failures: HashMap::new(),
             preview_requests: HashSet::new(), preview_failures: HashMap::new(),
@@ -2375,8 +2377,7 @@ impl LiteApp {
                     self.mention_users.clear(); self.mention_query.clear();
                     self.mention_active = false; self.mention_context.clear();
                     self.avatars.clear(); self.previews.clear();
-                    self.image_view_id.clear(); self.image_view_loading = false;
-                    self.image_view_texture = None; self.image_view_failed = false;
+                    self.close_image_viewer();
                     self.avatar_requests.clear(); self.avatar_failures.clear();
                     self.preview_requests.clear(); self.preview_failures.clear();
                     self.file_infos.clear(); self.file_requests.clear(); self.missing_files.clear();
@@ -3322,11 +3323,20 @@ impl LiteApp {
     fn open_image_viewer(&mut self, file_id: String) {
         if file_id.is_empty() { return; }
         self.image_view_id = file_id.clone();
+        self.image_view_scope = Some((self.channel_id.clone(), self.thread_id.clone()));
         self.image_view_loading = true;
         self.image_view_zoom = 1.0;
         self.image_view_failed = false;
         self.image_view_texture = None;
         self.command(Command::LoadImageViewer(file_id));
+    }
+
+    fn close_image_viewer(&mut self) {
+        self.image_view_id.clear();
+        self.image_view_scope = None;
+        self.image_view_texture = None;
+        self.image_view_loading = false;
+        self.image_view_failed = false;
     }
 
     fn login_screen(&mut self, ctx: &egui::Context) {
@@ -6313,6 +6323,12 @@ impl LiteApp {
         self.post_people_dialog(ctx);
         self.user_settings_dialog(ctx);
         self.draft_browser(ctx);
+        // An image from the previous conversation must not survive navigation.
+        if !self.image_view_id.is_empty() && self.image_view_scope.as_ref()
+            .is_none_or(|(channel, thread)|
+                channel != &self.channel_id || thread != &self.thread_id) {
+            self.close_image_viewer();
+        }
         if !self.image_view_id.is_empty() {
             let gallery_ids = crate::image_gallery::visible_images(
                 &self.channel_id, &self.thread_id, &self.posts,
@@ -6327,13 +6343,17 @@ impl LiteApp {
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if gallery_ids.len() > 1 {
-                            if ui.small_button("Назад").on_hover_text("Стрелка влево")
+                            if ui.add_enabled(!self.image_view_loading,
+                                egui::Button::new("Назад"))
+                                .on_hover_text("Стрелка влево")
                                 .clicked() { gallery_direction = -1; }
                             if let Some(index) = gallery_position {
                                 ui.weak(format!("{} / {} · загружено", index + 1,
                                     gallery_ids.len()));
                             }
-                            if ui.small_button("Далее").on_hover_text("Стрелка вправо")
+                            if ui.add_enabled(!self.image_view_loading,
+                                egui::Button::new("Далее"))
+                                .on_hover_text("Стрелка вправо")
                                 .clicked() { gallery_direction = 1; }
                             ui.separator();
                         }
@@ -6384,16 +6404,15 @@ impl LiteApp {
                 open = false;
             }
             if open {
-                if let Some(id) = crate::image_gallery::step(
-                    &gallery_ids, &self.image_view_id, gallery_direction) {
-                    self.open_image_viewer(id);
-                    ctx.request_repaint();
+                if !self.image_view_loading {
+                    if let Some(id) = crate::image_gallery::step(
+                        &gallery_ids, &self.image_view_id, gallery_direction) {
+                        self.open_image_viewer(id);
+                        ctx.request_repaint();
+                    }
                 }
             } else {
-                self.image_view_id.clear();
-                self.image_view_texture = None;
-                self.image_view_loading = false;
-                self.image_view_failed = false;
+                self.close_image_viewer();
             }
         }
         if !self.forward_source_id.is_empty() {
