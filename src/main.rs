@@ -33,6 +33,7 @@ mod post_people;
 mod broadcast_mentions;
 mod theme_parity;
 mod new_messages;
+mod image_gallery;
 
 fn main() -> eframe::Result<()> {
     let _ = windows_identity::register();
