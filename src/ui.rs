@@ -3780,36 +3780,63 @@ impl LiteApp {
                         ui.colored_label(Color32::from_rgb(235, 111, 94), mentions.to_string());
                     }
                 });
-                ui.add_space(5.0);
-                if ui.small_button("Отслеживаемые треды").clicked() {
-                    let team_id = if self.team_id.is_empty() {
-                        self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
-                    } else { self.team_id.clone() };
-                    if !team_id.is_empty() {
-                        self.followed_team = team_id.clone();
-                        self.followed_open = true;
-                        self.followed_threads.clear();
-                        self.followed_roots.clear();
-                        self.followed_page = 0;
-                        self.followed_total = 0;
-                        self.followed_has_more = false;
-                        self.followed_loading = true;
-                        self.command(Command::LoadFollowedThreads { team_id, page: 0 });
-                    } else { self.notice = "Сначала выбери команду".into(); }
-                }
-                if ui.small_button("Отложенные сообщения").on_hover_text("Отправка по расписанию на сервере").clicked() {
-                    self.open_scheduled_list();
-                }
+                // Official sidebar keeps secondary actions behind a compact
+                // action menu instead of eight rows above the channel list.
+                let draft_count = self.drafts.values().filter(|text| !text.trim().is_empty()).count()
+                    + self.thread_drafts.values().filter(|text| !text.trim().is_empty()).count()
+                    + usize::from(!self.channel_id.is_empty() && !self.draft.trim().is_empty()
+                        && !self.drafts.contains_key(&self.channel_id))
+                    + usize::from(!self.thread_id.is_empty() && !self.thread_draft.trim().is_empty()
+                        && !self.thread_drafts.contains_key(&self.thread_draft_key()));
                 ui.horizontal(|ui| {
-                    if ui.small_button("+ Новый диалог").clicked() {
+                    if ui.small_button("+ Сообщение")
+                        .on_hover_text("Создать личную или групповую беседу").clicked() {
                         self.new_dm = !self.new_dm;
                     }
-                    if ui.small_button("Сохранённые").clicked() {
-                        self.saved_view = true;
-                        self.search_open = true;
-                        self.search_loading = true;
-                        self.command(Command::LoadSaved);
-                    }
+                    ui.menu_button("⋯", |ui| {
+                        ui.set_min_width(192.0);
+                        if ui.button("Сохранённые сообщения").clicked() {
+                            self.saved_view = true;
+                            self.search_open = true;
+                            self.search_loading = true;
+                            self.command(Command::LoadSaved);
+                            ui.close_menu();
+                        }
+                        if ui.button(format!("Черновики ({draft_count})")).clicked() {
+                            self.draft_browser_open = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Отложенные сообщения").clicked() {
+                            self.open_scheduled_list();
+                            ui.close_menu();
+                        }
+                        if ui.button("Отслеживаемые треды").clicked() {
+                            let team_id = if self.team_id.is_empty() {
+                                self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+                            } else { self.team_id.clone() };
+                            if !team_id.is_empty() {
+                                self.followed_team = team_id.clone();
+                                self.followed_open = true;
+                                self.followed_threads.clear();
+                                self.followed_roots.clear();
+                                self.followed_page = 0;
+                                self.followed_total = 0;
+                                self.followed_has_more = false;
+                                self.followed_loading = true;
+                                self.command(Command::LoadFollowedThreads { team_id, page: 0 });
+                            } else { self.notice = "Сначала выбери команду".into(); }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.label("Показывать последних ЛС");
+                        for limit in [10, 20, 40, 100] {
+                            if ui.selectable_label(self.dm_sidebar_limit == limit,
+                                format!("{limit} диалогов")).clicked() {
+                                self.dm_sidebar_limit = limit;
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 });
                 if self.new_dm {
                     ui.separator();
@@ -3864,14 +3891,6 @@ impl LiteApp {
                 let allowed_dms = visible_dm_ids(&self.channels, &self.favorites,
                     &grouped_dm_ids, &unread_dm, &self.channel_id, self.dm_sidebar_limit,
                     chrono::Utc::now().timestamp_millis());
-                ui.horizontal(|ui| {
-                    ui.small("Последние ЛС:");
-                    for (limit, label) in [(10, "10"), (20, "20"), (40, "40"), (100, "100")] {
-                        if ui.selectable_label(self.dm_sidebar_limit == limit, label).clicked() {
-                            self.dm_sidebar_limit = limit;
-                        }
-                    }
-                });
                 if !self.sidebar_categories.is_empty()
                     && self.sidebar_team == self.team_id
                     && ui.small_button("+ Категория").on_hover_text(

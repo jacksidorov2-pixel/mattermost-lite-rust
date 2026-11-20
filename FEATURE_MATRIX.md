@@ -274,3 +274,6 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Compare against official `webapp/channels/src/components/sidebar/sidebar_category_header.tsx` and `sidebar/sidebar.tsx`.
 - Native drag-and-drop now supports editable categories within the same team, inserting before/after a channel or at the end via category header, including empty/closed categories; re-fetches server-side category assignment before committing.
 - Managed/Favorites categories and cross-team drops remain protected. Existing in-category ordering and mouse-free context-menu moves remain available.
+
+### v0.57 native sidebar density
+- Move saved posts, drafts, scheduled posts, followed threads and DM recency limit into a single keyboard-accessible overflow menu; simplify the fixed rows above the actual channel list. Existing API and shortcuts are unchanged.
