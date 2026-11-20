@@ -228,7 +228,7 @@ pub struct LiteApp {
     collapse_long_messages: bool, expanded_posts: crate::long_posts::ExpandedPosts,
     hovered_post_id: String,
     // Open menu belongs to an exact channel + panel/thread + post.
-    open_post_menu: Option<(String, String, String)>,
+    open_post_menu: Option<(String, String, String, crate::message_actions::PopupKind)>,
     show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -4437,7 +4437,7 @@ impl LiteApp {
                 let is_mine = post.user_id == self.my_id;
                 // Avoid allocating three Strings for each loaded post on every frame.
                 let menu_open_for_post = crate::message_actions::menu_matches(
-                    self.open_post_menu.as_ref().map(|(ch, root, id)|
+                    self.open_post_menu.as_ref().map(|(ch, root, id, _)|
                         (ch.as_str(), root.as_str(), id.as_str())),
                     &self.channel_id,
                     if thread { self.thread_id.as_str() } else { "" },
@@ -4745,8 +4745,10 @@ impl LiteApp {
                     });
                 });
                 // Floating post actions never add a row to message layout.
-                if extra_actions {
-                    let mut menu_shown = false;
+                if extra_actions && (self.open_post_menu.is_none() || menu_open_for_post) {
+                    let previous_popup = self.open_post_menu.as_ref()
+                        .filter(|_| menu_open_for_post).map(|owner| owner.3);
+                    let mut popup = previous_popup;
                     let position = egui::pos2(
                         row.response.rect.right() - if thread { 125.0 } else { 145.0 },
                         row.response.rect.top() + 1.0);
@@ -4758,7 +4760,7 @@ impl LiteApp {
                         if thread { self.thread_id.as_str() } else { "" },
                         post.id.as_str(),
                     )))
-                        .fixed_pos(position).order(egui::Order::Foreground)
+                        .fixed_pos(position).movable(false).order(egui::Order::Foreground)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::default().fill(self.theme_palette.role(SURFACE))
                                 .stroke(egui::Stroke::new(1.0, self.theme_palette.role(BORDER)))
@@ -4770,7 +4772,16 @@ impl LiteApp {
                                                 post.id.clone()
                                             } else { post.root_id.clone() }));
                                         }
-                                        let reactions = ui.menu_button("☺", |ui| {
+                                        let saved = self.saved_ids.contains(&post.id);
+                                        if native_icons::button(ui, UiIcon::Bookmark)
+                                            .on_hover_text(if saved { "Убрать из сохранённых" } else { "Сохранить сообщение" })
+                                            .clicked() {
+                                            action = Some(Action::Saved(post.id.clone(), !saved));
+                                        }
+                                        let reactions = native_icons::button(ui, UiIcon::Emoji)
+                                            .on_hover_text("Поставить реакцию");
+                                        crate::message_actions::popup_button(ui, &reactions,
+                                            crate::message_actions::PopupKind::Reactions, &mut popup, |ui| {
                                             for (symbol, id) in [
                                                 ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
                                                 ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
@@ -4780,7 +4791,7 @@ impl LiteApp {
                                                 } else { format!(":{id}:") };
                                                 if ui.button(displayed).clicked() {
                                                     action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             ui.separator();
@@ -4790,42 +4801,45 @@ impl LiteApp {
                                                 let emoji = self.reaction_input.trim().trim_matches(':').to_owned();
                                                 action = Some(Action::ReactEmoji(post.id.clone(), emoji));
                                                 self.reaction_input.clear();
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Каталог эмодзи…").clicked() {
                                                 action = Some(Action::EmojiPicker(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
+                                            false
                                         });
-                                        menu_shown |= reactions.inner.is_some();
-                                        let more = ui.menu_button("⋯", |ui| {
+                                        let more = native_icons::button(ui, UiIcon::More)
+                                            .on_hover_text("Дополнительные действия");
+                                        crate::message_actions::popup_button(ui, &more,
+                                            crate::message_actions::PopupKind::More, &mut popup, |ui| {
                                             let currently_saved = self.saved_ids.contains(&post.id);
                                             if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
                                                 action = Some(Action::Saved(post.id.clone(), !currently_saved));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button(if post.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
                                                 action = Some(Action::Pin(post.id.clone(), !post.is_pinned));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Скопировать ссылку").clicked() {
                                                 let link = format!("{}/_redirect/pl/{}", self.server.trim_end_matches('/'), post.id);
                                                 ui.ctx().copy_text(link);
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Пометить как непрочитанное").clicked() {
                                                 action = Some(Action::MarkUnread(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Напомнить позже…").clicked() {
                                                 action = Some(Action::Remind(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if !post.metadata.reactions.is_empty()
                                                 && ui.button("Кто поставил реакции…").clicked() {
                                                 action = Some(Action::ShowPostPeople(
                                                     post_people::from_post(post, PeopleKind::Reactions)));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if self.channels.iter().any(|ch|
                                                 crate::message_forward::forwardable_source(post, ch))
@@ -4835,12 +4849,12 @@ impl LiteApp {
                                                     source_channel: post.channel_id.clone(),
                                                     preview: crate::message_forward::snippet(&post.message),
                                                 });
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if !post.message.trim().is_empty() {
                                                 if ui.button("Цитировать в ответе").clicked() {
                                                     action = Some(Action::Quote(post.message.clone(), thread));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                                 if ui.button("Цитировать в обсуждении").clicked() {
                                                     action = Some(Action::QuoteInThread {
@@ -4849,12 +4863,12 @@ impl LiteApp {
                                                         } else { post.root_id.clone() },
                                                         message: post.message.clone(),
                                                     });
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             if ui.button("Копировать текст").clicked() {
                                                 ui.ctx().copy_text(post.message.clone());
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             // Keep all actions accessible without hover,
                                             // including for keyboard navigation and touch.
@@ -4862,40 +4876,36 @@ impl LiteApp {
                                                 ui.separator();
                                                 if ui.button("Изменить сообщение").clicked() {
                                                     action = Some(Action::Edit(post.id.clone(), post.message.clone()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                                 if ui.button("Удалить сообщение").clicked() {
                                                     action = Some(Action::Delete(post.id.clone()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             if !thread {
                                                 ui.separator();
                                                 if ui.button("Ответить в обсуждении").clicked() {
                                                     action = Some(Action::Thread(post.id.clone()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             if ui.button("Каталог эмодзи…").clicked() {
                                                 action = Some(Action::EmojiPicker(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
+                                            false
                                         });
-                                        menu_shown |= more.inner.is_some();
                                     });
             
                                 });
                         });
-                    // egui menus live outside the message rectangle. Keep their
-                    // toolbar rendered for every frame the popup is visible.
-                    if menu_shown {
-                        self.open_post_menu = Some((
+                    if popup != previous_popup {
+                        self.open_post_menu = popup.map(|kind| (
                             self.channel_id.clone(),
                             if thread { self.thread_id.clone() } else { String::new() },
-                            post.id.clone(),
+                            post.id.clone(), kind,
                         ));
-                    } else if menu_open_for_post {
-                        self.open_post_menu = None;
                     }
                     if pointer.is_some_and(|pos|
                         tools.response.rect.expand(5.0).contains(pos)) {
@@ -4929,7 +4939,7 @@ impl LiteApp {
         // retained to implement compact actions.
         // If a server refresh removed the menu's post, do not leave a stale
         // popup pin that suppresses hover for the remaining conversation.
-        let menu_post_missing = self.open_post_menu.as_ref().is_some_and(|(ch, root, id)| {
+        let menu_post_missing = self.open_post_menu.as_ref().is_some_and(|(ch, root, id, _)| {
             ch == &self.channel_id
                 && root.as_str() == if thread { self.thread_id.as_str() } else { "" }
                 && !posts.iter().any(|post| post.id == *id

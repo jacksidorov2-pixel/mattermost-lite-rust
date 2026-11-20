@@ -31,9 +31,102 @@ pub fn next_hovered<'a>(
     if pointer_in_scroll { pointed_post } else { None }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupKind { More, Reactions }
+
+/// Owned by the post and panel. Pointer motion never dismisses or switches it.
+pub fn popup_button(
+    ui: &eframe::egui::Ui,
+    button: &eframe::egui::Response,
+    kind: PopupKind,
+    open: &mut Option<PopupKind>,
+    contents: impl FnOnce(&mut eframe::egui::Ui) -> bool,
+) {
+    use eframe::egui::{self, Align, Frame, Layout, Order};
+    if button.clicked() {
+        *open = if *open == Some(kind) { None } else { Some(kind) };
+    }
+    if *open != Some(kind) { return; }
+    let id = button.id.with("post_action_popup");
+    let popup = egui::Area::new(id)
+        .order(Order::Foreground)
+        .movable(false)
+        .fixed_pos(button.rect.left_bottom())
+        .show(ui.ctx(), |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(205.0);
+                egui::ScrollArea::vertical()
+                    .max_height((ui.ctx().screen_rect().height() - 36.0).max(60.0))
+                    .show(ui, |ui| ui.with_layout(Layout::top_down_justified(Align::Min), contents).inner)
+                    .inner
+            }).inner
+        });
+    if popup.inner || ui.input(|input| input.key_pressed(egui::Key::Escape))
+        || (button.clicked_elsewhere() && popup.response.clicked_elsewhere())
+    {
+        *open = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pointer_can_cross_another_button_and_select_an_off_row_action() {
+        use eframe::egui::{self, pos2, vec2, Event, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        let mut open = None;
+        let mut frame = |events: Vec<Event>| {
+            let mut buttons = [Pos2::ZERO; 3];
+            let mut selected = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+                events, ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let in_row = ctx.pointer_hover_pos().is_some_and(|p| p.y < 90.0);
+                if !in_row && open.is_none() { return; }
+                egui::Area::new(egui::Id::new("toolbar")).fixed_pos(pos2(80.0, 50.0))
+                    .order(egui::Order::Foreground).movable(false).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let reactions = ui.button("reactions");
+                        buttons[0] = reactions.rect.center();
+                        popup_button(ui, &reactions, PopupKind::Reactions, &mut open, |_| false);
+                        let more = ui.button("more");
+                        buttons[1] = more.rect.center();
+                        popup_button(ui, &more, PopupKind::More, &mut open, |ui| {
+                            ui.add_space(75.0);
+                            let item = ui.button("choose");
+                            buttons[2] = item.rect.center();
+                            selected |= item.clicked();
+                            item.clicked()
+                        });
+                    });
+                });
+            });
+            (open, buttons, selected)
+        };
+        let motion = |pos| vec![Event::PointerMoved(pos)];
+        let click = |pos, pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Default::default(),
+        }];
+        frame(motion(pos2(90.0, 55.0)));
+        let (_, buttons, _) = frame(motion(pos2(90.0, 55.0)));
+        frame(motion(buttons[1]));
+        frame(click(buttons[1], true));
+        assert_eq!(frame(click(buttons[1], false)).0, Some(PopupKind::More));
+        assert_eq!(frame(motion(buttons[0])).0, Some(PopupKind::More));
+        let (state, buttons, _) = frame(motion(pos2(420.0, 210.0)));
+        assert_eq!(state, Some(PopupKind::More));
+        let item = buttons[2];
+        assert!(item.y > 90.0);
+        frame(motion(item));
+        frame(click(item, true));
+        let (state, _, selected) = frame(click(item, false));
+        assert!(selected);
+        assert_eq!(state, None);
+    }
+
     #[test]
     fn compact_mode_hides_extras_until_hover_edit_or_delete() {
         assert!(!show_inline_actions(true, false, false, false, false));
