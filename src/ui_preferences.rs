@@ -9,6 +9,8 @@ const MAX_SETTINGS_BYTES: u64 = 4096;
 #[serde(default)]
 pub struct UiPreferences {
     pub dark: bool,
+    /// server / classic / official Mattermost color preset.
+    pub theme_mode: String,
     pub dm_limit: usize,
     pub notifications_enabled: bool,
     pub notifications_show_previews: bool,
@@ -34,6 +36,7 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             dark: true,
+            theme_mode: "server".into(),
             dm_limit: 20,
             notifications_enabled: true,
             notifications_show_previews: true,
@@ -55,6 +58,10 @@ impl Default for UiPreferences {
 
 impl UiPreferences {
     pub fn normalized(mut self) -> Self {
+        if !matches!(self.theme_mode.as_str(),
+            "server" | "classic" | "denim" | "sapphire" | "quartz" | "indigo" | "onyx") {
+            self.theme_mode = "server".into();
+        }
         if !matches!(self.dm_limit, 10 | 20 | 40 | 100) { self.dm_limit = 20; }
         if !self.zoom_factor.is_finite() {
             self.zoom_factor = 1.15;
@@ -133,6 +140,7 @@ mod tests {
         assert!(!prefs.dark);
         assert_eq!(prefs.dm_limit, 40);
         assert!(prefs.notifications_enabled);
+        assert_eq!(prefs.theme_mode, "server");
         assert!(prefs.notifications_show_previews);
         assert_eq!(prefs.zoom_factor, 1.15);
         assert!(!prefs.compact_messages);
@@ -172,6 +180,14 @@ mod tests {
     }
 
     #[test]
+    fn theme_mode_preferences_roundtrip_and_validation() {
+        let pref = UiPreferences { theme_mode: "indigo".into(), ..UiPreferences::default() };
+        let data = serde_json::to_vec(&pref).unwrap();
+        assert_eq!(UiPreferences::from_bytes(&data).unwrap().theme_mode, "indigo");
+        let invalid = UiPreferences::from_bytes(br#"{"theme_mode":"arbitrary"}"#).unwrap();
+        assert_eq!(invalid.theme_mode, "server");
+    }
+    #[test]
     fn malicious_or_corrupt_preference_values_are_rejected_or_bounded() {
         let prefs = UiPreferences::from_bytes(br#"{"dm_limit":999999,"zoom_factor":100.0}"#).unwrap();
         assert_eq!(prefs.dm_limit, 20);
@@ -185,7 +201,7 @@ mod tests {
         let bytes = serde_json::to_string(&UiPreferences::default()).unwrap();
         assert!(!bytes.contains("token"));
         assert!(!bytes.contains("password"));
-        assert!(!bytes.contains("server"));
+        assert!(!bytes.contains(r#""server":"#));
         assert!(!bytes.contains(r#""message":"#));
         assert!(!bytes.contains(r#""content":"#));
         assert!(!bytes.contains("user_id"));

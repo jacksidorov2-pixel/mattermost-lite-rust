@@ -110,6 +110,7 @@ pub enum Event {
     SidebarLayoutSaved { team_id: String, description: String },
     SidebarLayoutFailed { team_id: String, message: String },
     Favorites(Vec<String>),
+    ThemePreferences(Vec<crate::model::Preference>),
     SavedIds(Vec<String>),
     UsersFound(Vec<User>),
     EmojiResults { query: String, results: Vec<CustomEmoji> },
@@ -321,6 +322,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         }
                         if let Ok(status) = connected.user_status(&connected.me.id) {
                             let _ = events.send(Event::MyStatus(status.status));
+                        }
+                        if let Ok(prefs) = connected.preferences("theme") {
+                            let _ = events.send(Event::ThemePreferences(prefs));
                         }
                         if let Ok(prefs) = connected.preferences("favorite_channel") {
                             let ids = prefs.into_iter().filter(|p| p.value == "true")
