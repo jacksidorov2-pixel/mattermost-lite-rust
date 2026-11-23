@@ -909,6 +909,17 @@ fn picker_target_thread(target: &str, current_channel: &str,
     Some(!root.is_empty())
 }
 
+fn emoji_search_term(query: &str) -> String {
+    query.trim().trim_matches(':').to_ascii_lowercase()
+}
+
+fn picker_emoji_matches(emoji: &emojis::Emoji, category: Option<emojis::Group>, term: &str) -> bool {
+    if emoji.shortcode().is_none() { return false; }
+    if term.is_empty() { return category.is_none_or(|group| emoji.group() == group); }
+    emoji.as_str() == term || emoji.shortcodes().any(|alias| alias.contains(term))
+        || emoji.name().to_ascii_lowercase().contains(term)
+}
+
 fn emoji_for_message(name: &str) -> String {
     emojis::get_by_shortcode(name).map(|emoji| emoji.as_str().to_owned())
         .unwrap_or_else(|| format!(":{name}:"))
@@ -7236,7 +7247,8 @@ impl LiteApp {
         }
         if let Some(post_id) = self.emoji_picker_post.clone() {
             let mut open = true;
-            egui::Window::new("Выбрать реакцию")
+            egui::Window::new(if post_id.starts_with("compose@") { "Вставить эмодзи" } else { "Выбрать реакцию" })
+                .id(egui::Id::new("emoji_picker_window"))
                 .open(&mut open).default_width(500.0).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.emoji_tab, 0, "Все эмодзи");
@@ -7273,18 +7285,15 @@ impl LiteApp {
                             }
                         });
                         let changed = ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
-                            .hint_text("Поиск по названию или shortcode")
+                            .hint_text("Название, :код: или эмодзи")
                             .desired_width(f32::INFINITY)).changed();
                         let category = CATEGORIES[self.emoji_category.min(9)].1;
-                        let needle = self.emoji_query.trim().to_ascii_lowercase();
+                        let needle = emoji_search_term(&self.emoji_query);
                         // One Unicode metadata iterator; only a small visible window is rendered.
                         let matches: Vec<_> = emojis::iter().filter(|emoji| {
-                            category.is_none_or(|cat| emoji.group() == cat)
-                                && emoji.shortcode().is_some()
-                                && (needle.is_empty()
-                                    || emoji.name().to_ascii_lowercase().contains(&needle)
-                                    || emoji.shortcode().is_some_and(|name| name.contains(&needle)))
+                            picker_emoji_matches(emoji, category, &needle)
                         }).collect();
+                        if matches.is_empty() { ui.label("Эмодзи не найдены"); }
                         let step = 41.0 + ui.spacing().item_spacing.x;
                         let columns = ((ui.available_width() - ui.spacing().scroll.bar_width) / step).floor().max(1.0) as usize;
                         let mut scroll = egui::ScrollArea::vertical().id_salt("unicode_picker").max_height(330.0);
@@ -7327,11 +7336,12 @@ impl LiteApp {
                             if ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
                                 .hint_text("Поиск корпоративных эмодзи")
                                 .desired_width(230.0)).changed() { self.emoji_results.clear(); }
-                            if ui.button("Найти").clicked() {
-                                self.command(Command::SearchEmoji(self.emoji_query.clone()));
+                            let term = emoji_search_term(&self.emoji_query);
+                            if ui.add_enabled(term.chars().count() >= 2, egui::Button::new("Найти")).clicked() {
+                                self.command(Command::SearchEmoji(term));
                             }
                         });
-                        let searching = self.emoji_query.trim().chars().count() >= 2;
+                        let searching = emoji_search_term(&self.emoji_query).chars().count() >= 2;
                         let items = if searching { &self.emoji_results } else { &self.picker_items };
                         let mut near_end = items.is_empty();
                         egui::ScrollArea::vertical().id_salt(("custom_picker", searching)).max_height(300.0)
@@ -8363,6 +8373,17 @@ mod tests {
         let mut range = CCursorRange::one(CCursor::new(5));
         assert!(!super::toggle_markdown_selection(&mut draft, &mut range, "*"));
         assert_eq!(draft, "hello");
+    }
+
+    #[test]
+    fn picker_search_uses_aliases_and_searches_across_categories() {
+        let thumb = emojis::get("👍").unwrap();
+        let flags = Some(emojis::Group::Flags);
+        for query in [" :Thumbsup: ", ":+1:", "👍"] {
+            assert!(super::picker_emoji_matches(thumb, flags, &super::emoji_search_term(query)));
+        }
+        assert!(!super::picker_emoji_matches(thumb, flags, ""));
+        assert!(!super::picker_emoji_matches(thumb, flags, "rocket"));
     }
 
     #[test]
