@@ -914,12 +914,8 @@ fn emoji_for_message(name: &str) -> String {
         .unwrap_or_else(|| format!(":{name}:"))
 }
 
-fn append_markdown_snippet(draft: &mut String, snippet: &str) {
-    if !draft.is_empty() && !snippet.starts_with('\n')
-        && draft.chars().last().is_some_and(|c| !c.is_whitespace()) {
-        draft.push(' ');
-    }
-    draft.push_str(snippet);
+fn composer_editor_id(thread: bool) -> egui::Id {
+    egui::Id::new(if thread { "thread_draft" } else { "channel_draft" })
 }
 
 /// A channel can override the user's default desktop notification level.
@@ -5187,12 +5183,12 @@ impl LiteApp {
         action
     }
 
-    fn insert_composer_emoji(&mut self, target: &str, name: &str) -> bool {
+    fn insert_composer_emoji(&mut self, ctx: &egui::Context, target: &str, name: &str) -> bool {
         let Some(thread) = picker_target_thread(target, &self.channel_id, &self.thread_id)
             else { return false };
         let symbol = emoji_for_message(name);
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-        append_markdown_snippet(draft, &symbol);
+        format_editor_markdown(ctx, composer_editor_id(thread), draft, &symbol);
         self.persist_drafts(true);
         true
     }
@@ -5235,7 +5231,7 @@ impl LiteApp {
             }
         }
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-        let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
+        let editor_id = composer_editor_id(thread);
         // Only capture the original text on the frame of a plain Enter.
         // egui's multiline editor may insert a newline before returning;
         // in Enter-to-send mode the original draft must be sent instead.
@@ -7376,7 +7372,7 @@ impl LiteApp {
                     }
                     if let Some(name) = selected {
                         if post_id.starts_with("compose@") {
-                            if !self.insert_composer_emoji(&post_id, &name) {
+                            if !self.insert_composer_emoji(ctx, &post_id, &name) {
                                 self.notice = "Переписка изменилась: выбери эмодзи заново".into();
                             }
                         } else {
@@ -8370,12 +8366,21 @@ mod tests {
     }
 
     #[test]
-    fn markdown_toolbar_inserts_snippets() {
-        let mut text = "Готово".to_string();
-        super::append_markdown_snippet(&mut text, "**важно**");
-        assert_eq!(text, "Готово **важно**");
-        super::append_markdown_snippet(&mut text, "\n- пункт");
-        assert!(text.ends_with("\n- пункт"));
+    fn picker_emoji_replaces_selection_and_keeps_typing_position() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let id = super::composer_editor_id(true);
+        let mut draft = String::from("Я🙂тут!");
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(5), CCursor::new(2))));
+        state.store(&ctx, id);
+        super::format_editor_markdown(&ctx, id, &mut draft, &super::emoji_for_message("rocket"));
+        assert_eq!(draft, "Я🙂🚀!");
+        super::format_editor_markdown(&ctx, id, &mut draft, &super::emoji_for_message("team_wave"));
+        assert_eq!(draft, "Я🙂🚀:team_wave:!");
+        let mut channel = String::from("Канал");
+        super::format_editor_markdown(&ctx, super::composer_editor_id(false), &mut channel, "🚀");
+        assert_eq!(channel, "Канал🚀");
     }
 
     #[test]
