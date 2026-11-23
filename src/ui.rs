@@ -6527,9 +6527,20 @@ impl LiteApp {
                     ui.weak("Совпадений среди доступных диалогов и каналов нет.");
                 } else {
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        let mut previous_section = "";
                         for (index, item) in candidates.iter().enumerate() {
+                            if self.quick_switch_query.trim().is_empty() {
+                                let section = if item.unread { "Непрочитанные" }
+                                    else if item.last_viewed_at > 0 { "Недавно открытые" }
+                                    else { "Другие каналы и диалоги" };
+                                if section != previous_section {
+                                    ui.strong(section);
+                                    previous_section = section;
+                                }
+                            }
                             let mut title = format!("{}   · {}", item.title, item.kind);
-                            if item.unread { title.push_str(" · новое"); }
+                            if item.mentions > 0 { title.push_str(&format!(" · @{}", item.mentions)); }
+                            else if item.unread { title.push_str(" · новое"); }
                             if item.favorite { title.push_str(" · избранное"); }
                             let response = ui.selectable_label(
                                 self.quick_switch_selected == index, title);
