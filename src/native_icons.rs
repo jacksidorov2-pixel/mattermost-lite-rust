@@ -3,7 +3,7 @@ use eframe::egui::{self, Pos2, Response, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    Search, Refresh, Add, Settings, Emoji, More, Attach,
+    Search, Lock, Refresh, Add, Settings, Emoji, More, Attach,
     Pin, Bookmark, Channels, Send, Bell, Muted, Close, Copy, Users,
 }
 
@@ -16,9 +16,18 @@ pub fn button(ui: &mut egui::Ui, icon: Icon) -> Response {
     } else {
         ui.visuals().widgets.inactive.fg_stroke.color
     };
+    paint(ui.painter(), icon, response.rect.center(), color);
+    response
+}
+
+pub fn inline(ui: &mut egui::Ui, icon: Icon) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+    paint(ui.painter(), icon, rect.center(), ui.visuals().text_color());
+    response
+}
+
+pub fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: egui::Color32) {
     let stroke = Stroke::new(1.65, color);
-    let painter = ui.painter();
-    let c = response.rect.center();
     let line = |a: (f32, f32), b: (f32, f32)| {
         painter.line_segment([p(c, a.0, a.1), p(c, b.0, b.1)], stroke);
     };
@@ -27,15 +36,24 @@ pub fn button(ui: &mut egui::Ui, icon: Icon) -> Response {
             painter.circle_stroke(p(c, -2.0, -2.0), 5.4, stroke);
             line((2.0, 2.0), (8.0, 8.0));
         }
+        Icon::Lock => {
+            let body = egui::Rect::from_center_size(p(c, 0., 3.), Vec2::new(12., 9.));
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
+            let arch = (0..=12).map(|i| {
+                let t = std::f32::consts::PI * i as f32 / 12.;
+                p(c, 3.8 * t.cos(), -3.0 - 4.0 * t.sin())
+            }).collect();
+            painter.add(egui::Shape::line(arch, stroke));
+            line((-3.8,-3.),(-3.8,-1.)); line((3.8,-3.),(3.8,-1.));
+            painter.circle_filled(p(c,0.,3.),1.1,color);
+        }
         Icon::Refresh => {
-            painter.add(egui::Shape::line(vec![
-                p(c, -6.0, 0.0), p(c, -4.0, -4.5), p(c, 0.5, -6.0), p(c, 5.0, -4.0)
-            ], stroke));
-            painter.add(egui::Shape::line(vec![
-                p(c, 6.0, 0.0), p(c, 4.0, 4.5), p(c, -0.5, 6.0), p(c, -5.0, 4.0)
-            ], stroke));
-            line((4.4, -7.0), (5.0, -4.0));
-            line((5.0, -4.0), (7.5, -5.0));
+            let arc = (0..=24).map(|i| {
+                let t = (-40.0 + i as f32 * 290.0 / 24.0).to_radians();
+                p(c, 6.8 * t.cos(), 6.8 * t.sin())
+            }).collect();
+            painter.add(egui::Shape::line(arc, stroke));
+            line((5.4,-8.),(5.4,-4.2)); line((5.4,-4.2),(1.4,-4.2));
         }
         Icon::Add => { line((-6.0, 0.0), (6.0, 0.0)); line((0.0, -6.0), (0.0, 6.0)); }
         Icon::Settings => {
@@ -56,12 +74,23 @@ pub fn button(ui: &mut egui::Ui, icon: Icon) -> Response {
             for x in [-5.0,0.0,5.0] { painter.circle_filled(p(c,x,0.0),1.7,color); }
         }
         Icon::Attach => {
-            painter.add(egui::Shape::line(vec![
-                p(c, -5., 1.), p(c, 1., -5.), p(c, 5., -5.),
-                p(c, 7., -2.), p(c, 6., 1.), p(c, -1., 8.),
-                p(c, -5., 8.), p(c, -7., 5.), p(c, -6., 2.),
-                p(c, -1., -3.)
-            ], stroke));
+            // Round hairpin bends in local coordinates, then rotate the clip.
+            let point = |x: f32, y: f32| p(c, (x-y)*0.7071, (x+y)*0.7071);
+            let mut path = vec![point(-4.5, -4.), point(-4.5, 3.)];
+            for i in 0..=12 {
+                let t = std::f32::consts::PI * i as f32 / 12.;
+                path.push(point(-4.5*t.cos(), 3.+4.5*t.sin()));
+            }
+            for i in 0..=12 {
+                let t = std::f32::consts::PI * i as f32 / 12.;
+                path.push(point(1.5+3.*t.cos(), -4.-3.*t.sin()));
+            }
+            for i in 0..=12 {
+                let t = std::f32::consts::PI * i as f32 / 12.;
+                path.push(point(-1.5*t.cos(), 3.+1.5*t.sin()));
+            }
+            path.push(point(1.5,-3.));
+            painter.add(egui::Shape::line(path, stroke));
         }
         Icon::Pin => {
             line((-4.,-7.), (4.,-7.)); line((-3.,-7.),(-3.,-1.));
@@ -103,7 +132,6 @@ pub fn button(ui: &mut egui::Ui, icon: Icon) -> Response {
             painter.circle_stroke(p(c,5.,-3.),2.3,stroke);
         }
     }
-    response
 }
 
 /// Small colored vector replacements for the most common Mattermost reactions.

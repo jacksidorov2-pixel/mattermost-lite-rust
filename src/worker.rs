@@ -11,6 +11,7 @@ pub enum Command {
     SearchUsers(String),
     SearchEmoji(String),
     LoadCustomEmojis(usize),
+    PickerPage(usize),
     UploadCustomEmoji { name: String, path: PathBuf },
     DeleteCustomEmoji(String),
     LoadEmojiImage(String),
@@ -156,6 +157,7 @@ pub enum Event {
     Memberships(Vec<ChannelMember>),
     SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
     Viewed(String),
+    ReactionChanged { post_id: String, emoji: String, added: bool },
     OperationDone(String),
     ReminderSaved(String),
     ReminderError { post_id: String, message: String },
@@ -165,6 +167,8 @@ pub enum Event {
     ForwardFailed { source_post_id: String, message: String },
     FileName { file_id: String, name: String },
     UserStatuses(Vec<UserStatus>),
+    StatusProfiles(Vec<User>),
+    PickerPage { page: usize, result: Result<Vec<CustomEmoji>, String> },
     AvatarBytes { user_id: String, bytes: Vec<u8> },
     AvatarMissing(String),
     ThumbnailReady { file_id: String, image: crate::local_preview::PreviewPixels },
@@ -572,6 +576,12 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                         let _ = events.send(Event::OperationDone(
                             "Достигнуто начало доступной истории канала".into()));
                     }
+                }
+            }
+            Ok(Command::PickerPage(page)) => {
+                if let Some(api) = api.as_ref() {
+                    let result = api.list_custom_emojis(page).map_err(|e| e.to_string());
+                    let _ = events.send(Event::PickerPage { page, result });
                 }
             }
             Ok(Command::LoadCustomEmojis(page)) => {
@@ -1628,16 +1638,17 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(api) = api.as_mut() {
                     let current = last_posts.iter().chain(last_thread.iter())
                         .find(|post| post.id == post_id);
-                    let outcome = if let Some(post) = current {
-                        api.toggle_reaction(post, &emoji)
-                    } else {
-                        api.react(&post_id, &emoji)
-                    };
-                    match outcome {
-                        Ok(()) => {
-                            let _ = events.send(Event::OperationDone(format!("Реакция :{emoji}: добавлена")));
-                            last_posts.clear();
+                    let refresh_thread = !thread_root.is_empty() &&
+                        last_thread.iter().any(|post| post.id == post_id);
+                    let emoji = emoji.trim().trim_matches(':');
+                    match api.toggle_reaction(&post_id, current, emoji) {
+                        Ok(added) => {
+                            for post in last_posts.iter_mut().chain(&mut last_thread).filter(|p| p.id == post_id) {
+                                post.set_reaction(&api.me.id, emoji, added);
+                            }
+                            let _ = events.send(Event::ReactionChanged { post_id, emoji: emoji.to_owned(), added });
                             if !channel.is_empty() { let _ = emit_posts(api, &channel, &events, &mut last_posts); }
+                            if refresh_thread { let _ = emit_thread(api, &thread_root, &events, &mut last_thread); }
                         }
                         Err(err) => { let _ = events.send(Event::Error(format!("Реакция: {err}"))); }
                     }
@@ -1680,6 +1691,9 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 if let Some(api) = api.as_ref() {
                     if let Ok(statuses) = api.user_statuses(&ids) {
                         let _ = events.send(Event::UserStatuses(statuses));
+                    }
+                    if let Ok(users) = api.post_people_profiles(&ids) {
+                        let _ = events.send(Event::StatusProfiles(users));
                     }
                 }
             }

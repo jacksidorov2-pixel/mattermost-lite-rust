@@ -20,6 +20,7 @@ pub struct UiPreferences {
     pub compact_messages: bool,
     /// Hide verbose per-post buttons until hover; menus remain visible.
     pub compact_post_actions: bool,
+    pub one_click_reactions: bool,
     /// Fold unusually long message bodies until explicitly expanded.
     pub collapse_long_messages: bool,
     /// Enter sends by default; Shift+Enter inserts newline.
@@ -45,6 +46,7 @@ impl Default for UiPreferences {
             zoom_factor: 1.15,
             compact_messages: false,
             compact_post_actions: true,
+            one_click_reactions: true,
             collapse_long_messages: true,
             enter_to_send: true,
             enter_behavior_v052: true,

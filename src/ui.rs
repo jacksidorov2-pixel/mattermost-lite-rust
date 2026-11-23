@@ -207,6 +207,7 @@ pub struct LiteApp {
     sending: bool, sending_thread: bool,
     broadcast_pending: Option<BroadcastConfirmation>,
     broadcast_approved: Option<BroadcastConfirmation>,
+    composer_expanded: [bool; 2],
     compose_priority: ComposePriority, priority_channel: String,
     ack_pending: HashSet<String>,
     people_request_id: u64, post_people_viewer: Option<PostPeopleViewer>,
@@ -226,9 +227,9 @@ pub struct LiteApp {
     account_nickname: String, account_position: String,
     compact_messages: bool, compact_post_actions: bool,
     collapse_long_messages: bool, expanded_posts: crate::long_posts::ExpandedPosts,
-    hovered_post_id: String,
+    hovered_post_id: [String; 2],
     // Open menu belongs to an exact channel + panel/thread + post.
-    open_post_menu: Option<(String, String, String)>,
+    open_post_menu: Option<(String, String, String, crate::message_actions::PopupKind)>,
     show_image_previews: bool,
     show_system_messages: bool, show_avatars: bool, clock_24h: bool,
     avatars: HashMap<String, egui::TextureHandle>,
@@ -261,13 +262,18 @@ pub struct LiteApp {
     tray_quitting: bool,
     last_alert_channel: Option<String>,
     user_statuses: HashMap<String, String>,
+    custom_statuses: HashMap<String, crate::model::CustomStatus>,
     last_presence_refresh: Instant,
     typing_users: HashMap<String, (String, String, Instant)>,
     last_typing_sent: Instant, last_typing_context: String,
     send_typing_enabled: bool,
+    quick_reactions: crate::message_actions::QuickReactions,
+    one_click_reactions: bool,
     reaction_input: String, emoji_picker_post: Option<String>,
     emoji_query: String, emoji_results: Vec<CustomEmoji>,
-    emoji_tab: usize, emoji_category: usize, emoji_visible: usize,
+    picker_items: Vec<CustomEmoji>, picker_page: usize, picker_loading: bool,
+    picker_done: bool, picker_error: Option<String>,
+    emoji_tab: usize, emoji_category: usize, 
     custom_gallery_open: bool, custom_emoji_page: usize,
     custom_emojis: Vec<CustomEmoji>, emoji_creators: HashMap<String, String>,
     emoji_images: HashMap<String, egui::TextureHandle>, emoji_image_requested: HashSet<String>,
@@ -388,6 +394,7 @@ impl Default for LiteApp {
             forward_confirmed: false,
             sending: false, sending_thread: false,
             broadcast_pending: None, broadcast_approved: None,
+            composer_expanded: [false; 2],
             compose_priority: ComposePriority::default(), priority_channel: String::new(),
             ack_pending: HashSet::new(),
             people_request_id: 0, post_people_viewer: None,
@@ -409,7 +416,7 @@ impl Default for LiteApp {
             compact_post_actions: preferences.compact_post_actions,
             collapse_long_messages: preferences.collapse_long_messages,
             expanded_posts: crate::long_posts::ExpandedPosts::default(),
-            hovered_post_id: String::new(),
+            hovered_post_id: Default::default(),
             open_post_menu: None,
             show_image_previews: preferences.show_image_previews,
             show_system_messages: preferences.show_system_messages,
@@ -434,15 +441,18 @@ impl Default for LiteApp {
             tray: None, tray_attempted: false, tray_hidden: false,
             close_to_tray: preferences.close_to_tray, start_hidden: false, tray_quitting: false,
             last_alert_channel: None,
-            user_statuses: HashMap::new(),
+            user_statuses: HashMap::new(), custom_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
             typing_users: HashMap::new(),
             last_typing_sent: Instant::now() - Duration::from_secs(30),
             last_typing_context: String::new(),
             send_typing_enabled: preferences.send_typing_enabled,
+            quick_reactions: Default::default(),
+            one_click_reactions: preferences.one_click_reactions,
             reaction_input: String::new(), emoji_picker_post: None,
             emoji_query: String::new(), emoji_results: vec![],
-            emoji_tab: 0, emoji_category: 0, emoji_visible: 120,
+            picker_items: Vec::new(), picker_page: 0, picker_loading: false, picker_done: false, picker_error: None,
+            emoji_tab: 0, emoji_category: 0, 
             custom_gallery_open: false, custom_emoji_page: 0,
             custom_emojis: vec![], emoji_creators: HashMap::new(),
             emoji_images: HashMap::new(), emoji_image_requested: HashSet::new(),
@@ -506,6 +516,17 @@ fn readable_reaction(name: &str, ctx: &egui::Context) -> String {
     } else {
         format!(":{name}:")
     }
+}
+
+fn adjacent_index(len: usize, current: Option<usize>, reverse: bool) -> Option<usize> {
+    if len == 0 { return None; }
+    Some(match current {
+        None if reverse => len - 1,
+        None => 0,
+        Some(0) if reverse => len - 1,
+        Some(index) if reverse => index - 1,
+        Some(index) => (index + 1) % len,
+    })
 }
 
 fn next_unread_id(order: &[String], current: &str,
@@ -632,6 +653,78 @@ fn texture_from_bytes(ctx: &egui::Context, bytes: &[u8], max_px: u32, name: &str
 }
 
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorShortcut { Format(&'static str), Preview }
+
+fn editor_binding(key: egui::Key, modifiers: egui::Modifiers) -> Option<EditorShortcut> {
+    use egui::{Key, Modifiers};
+    use EditorShortcut::{Format, Preview};
+    let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
+    let shift_alt = Modifiers::SHIFT | Modifiers::ALT;
+    [
+        (Modifiers::COMMAND, Key::B, Format("**жирный текст**")),
+        (Modifiers::COMMAND, Key::I, Format("*курсив*")),
+        (ctrl_alt, Key::K, Format("[ссылка](https://)")),
+        (ctrl_alt, Key::C, Format("`код`")),
+        (ctrl_alt, Key::P, Preview),
+        (shift_alt, Key::X, Format("~~текст~~")),
+        (shift_alt, Key::Num7, Format("\n1. пункт списка")),
+        (shift_alt, Key::Num8, Format("\n- пункт списка")),
+        (shift_alt, Key::Num9, Format("\n> цитата")),
+    ].into_iter().find_map(|(required, bound, action)|
+        (key == bound && modifiers.matches_exact(required)).then_some(action))
+}
+
+/// Dock below the history while laying the input, wrapped controls and Send top-to-bottom.
+fn composer_dock(ui: &mut egui::Ui, thread: bool, contents: impl FnOnce(&mut egui::Ui)) {
+    let limit = (ui.available_height() * 0.6).max(1.0);
+    let dock_id = if thread { "thread_composer_dock" } else { "channel_composer_dock" };
+    egui::TopBottomPanel::bottom(dock_id)
+        .frame(egui::Frame::NONE).show_separator_line(false)
+        .default_height(150.0).min_height(0.0).show_inside(ui, |ui| {
+            // Measure up to the limit even when the previous frame had fewer rows.
+            ui.set_max_height(limit);
+            egui::ScrollArea::vertical().id_salt(dock_id).max_height(limit)
+                .min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, contents);
+        });
+}
+
+fn send_button(ui: &mut egui::Ui, enabled: bool, fill: Color32, enter_sends: bool) -> egui::Response {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(egui::vec2(width, 29.0),
+        egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_enabled(enabled, egui::Button::new("Отправить")
+                .min_size(egui::vec2(width.min(112.0), 29.0)).fill(fill))
+                .on_hover_text(if enter_sends { "Отправить сообщение (Enter или Ctrl+Enter)" }
+                    else { "Отправить сообщение (Ctrl+Enter)" })
+        }).inner
+}
+
+fn editor_shortcut(ui: &egui::Ui, id: egui::Id) -> Option<EditorShortcut> {
+    if !ui.memory(|memory| memory.has_focus(id)) { return None; }
+    ui.input_mut(|input| {
+        let mut action = None;
+        let typing = input.events.iter().any(|e| matches!(e, egui::Event::Text(text) if !text.is_empty()));
+        input.events.retain(|event| {
+            if let egui::Event::Key { key, physical_key, pressed: true, modifiers, repeat, .. } = event {
+                // Preserve printable AltGr input on international Windows layouts.
+                if typing && modifiers.ctrl && modifiers.alt { return true; }
+                let key = match physical_key {
+                    Some(k @ (egui::Key::Num7 | egui::Key::Num8 | egui::Key::Num9))
+                        if modifiers.alt && modifiers.shift => *k,
+                    _ => *key,
+                };
+                if let Some(binding) = editor_binding(key, *modifiers) {
+                    if !repeat { action = Some(binding); }
+                    return false;
+                }
+            }
+            true
+        });
+        action
+    })
+}
+
 fn markdown_delimiter(snippet: &str) -> Option<&'static str> {
     match snippet {
         "**жирный текст**" => Some("**"),
@@ -676,59 +769,126 @@ fn toggle_markdown_selection(draft: &mut String, range: &mut egui::text::CCursor
 /// Insert the chosen Markdown formatting at the cursor instead of appending to
 /// the end of the post. Character offsets keep Cyrillic text and emoji intact.
 /// Selected text becomes the label/content of lists, quotes and hyperlinks.
-fn insert_markdown_at_selection(draft: &mut String,
-    start_char: usize, end_char: usize, snippet: &str) -> Option<usize> {
+fn insert_markdown_at_selection(draft: &mut String, start_char: usize, end_char: usize,
+    snippet: &str) -> Option<std::ops::Range<usize>> {
     if start_char > end_char || end_char > draft.chars().count() { return None; }
-    let byte = |text: &str, n: usize| text.char_indices().nth(n)
-        .map(|(i, _)| i).unwrap_or(text.len());
-    let start = byte(draft, start_char);
-    let end = byte(draft, end_char);
-    let selected = draft[start..end].to_owned();
-    let replacement = if selected.is_empty() { snippet.to_owned() }
-        else {
-            match snippet {
-                "[ссылка](https://)" => format!("[{selected}](https://)"),
-                "\n- пункт списка" => selected.split('\n')
-                    .map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n"),
-                "\n> цитата" => selected.split('\n')
-                    .map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
-                _ => snippet.to_owned(),
-            }
+    let byte = |n| draft.char_indices().nth(n).map_or(draft.len(), |(i, _)| i);
+    let start = byte(start_char);
+    let end = byte(end_char);
+    let style = match snippet {
+        "\n- пункт списка" => Some(LineStyle::Bullet),
+        "\n1. пункт списка" => Some(LineStyle::Numbered),
+        "\n> цитата" => Some(LineStyle::Quote),
+        "### " => Some(LineStyle::Heading),
+        _ => None,
+    };
+    if let Some(style) = style {
+        return Some(format_line_selection(draft, start..end, style));
+    }
+    if snippet == "[ссылка](https://)" {
+        let label = &draft[start..end];
+        let replacement = format!("[{label}](https://)");
+        let selection = if label.is_empty() {
+            start_char + 1..start_char + 1
+        } else {
+            end_char + 3..end_char + 3 + "https://".len()
         };
-    let new_index = start_char + replacement.chars().count();
-    draft.replace_range(start..end, &replacement);
-    Some(new_index)
-}
-
-
-/// Apply Markdown to the active caret/selection, preserving Unicode offsets.
-fn format_editor_markdown(ctx: &egui::Context, id: egui::Id, draft: &mut String,
-    snippet: &str) {
-    let mut applied = false;
-    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-        if let Some(mut selection) = state.cursor.char_range() {
-            let start = selection.primary.index.min(selection.secondary.index);
-            let end = selection.primary.index.max(selection.secondary.index);
-            if start != end {
-                if let Some(delimiter) = markdown_delimiter(snippet) {
-                    applied = toggle_markdown_selection(draft, &mut selection, delimiter);
-                }
-            }
-            if !applied {
-                if let Some(index) =
-                    insert_markdown_at_selection(draft, start, end, snippet) {
-                    selection.primary.index = index;
-                    selection.secondary.index = index;
-                    applied = true;
-                }
-            }
-            if applied {
-                state.cursor.set_char_range(Some(selection));
-                state.store(ctx, id);
-            }
+        draft.replace_range(start..end, &replacement);
+        return Some(selection);
+    }
+    if start == end {
+        if let Some(marker) = markdown_delimiter(snippet) {
+            let cursor = start_char + marker.len();
+            draft.insert_str(start, &marker.repeat(2));
+            return Some(cursor..cursor);
         }
     }
-    if !applied { append_markdown_snippet(draft, snippet); }
+    let cursor = start_char + snippet.chars().count();
+    draft.replace_range(start..end, snippet);
+    Some(cursor..cursor)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineStyle { Bullet, Numbered, Quote, Heading }
+
+fn marker_len(line: &str, style: LineStyle) -> usize {
+    match style {
+        LineStyle::Bullet if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") => 2,
+        LineStyle::Quote if line.starts_with("> ") => 2,
+        LineStyle::Heading if line.starts_with("### ") => 4,
+        LineStyle::Numbered => {
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits) && line[digits..].starts_with(". ") { digits + 2 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+/// The editor passes byte endpoints on character boundaries. Return egui character indices.
+fn format_line_selection(draft: &mut String, selected: std::ops::Range<usize>,
+    style: LineStyle) -> std::ops::Range<usize> {
+    let first = draft[..selected.start].rfind('\n').map_or(0, |n| n + 1);
+    let last = if !selected.is_empty() && draft[..selected.end].ends_with('\n') {
+        selected.end - 1
+    } else {
+        draft[selected.end..].find('\n').map_or(draft.len(), |n| selected.end + n)
+    };
+    let block = &draft[first..last];
+    let lines = || block.split('\n');
+    let remove = lines().all(|line| marker_len(line.trim_start_matches([' ', '\t']), style) > 0);
+    let mut replacement = String::new();
+    let mut offset = first;
+    let mut mapped = [selected.start, selected.end];
+    for (index, line) in lines().enumerate() {
+        if index > 0 { replacement.push('\n'); }
+        let body = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - body.len();
+        let at = offset + indent;
+        let old = match style {
+            LineStyle::Quote | LineStyle::Heading => if remove { marker_len(body, style) } else { 0 },
+            _ => marker_len(body, LineStyle::Bullet).max(marker_len(body, LineStyle::Numbered)),
+        };
+        let new = if remove { String::new() } else {
+            match style {
+                LineStyle::Bullet => "- ".into(),
+                LineStyle::Numbered => format!("{}. ", index + 1),
+                LineStyle::Heading => if marker_len(body, style) == 0 { "### ".into() } else { String::new() },
+                LineStyle::Quote => if marker_len(body, style) == 0 { "> ".into() } else { String::new() },
+            }
+        };
+        for (position, original) in mapped.iter_mut().zip([selected.start, selected.end]) {
+            if original >= at {
+                *position = *position - (original - at).min(old) + new.len();
+            }
+        }
+        replacement.push_str(&line[..indent]);
+        replacement.push_str(&new);
+        replacement.push_str(&body[old..]);
+        offset += line.len() + 1;
+    }
+    draft.replace_range(first..last, &replacement);
+    draft[..mapped[0]].chars().count()..draft[..mapped[1]].chars().count()
+}
+
+/// Apply the same editing operation to the timeline, thread and edit-post fields.
+fn format_editor_markdown(ctx: &egui::Context, id: egui::Id, draft: &mut String, snippet: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let length = draft.chars().count();
+    let mut range = state.cursor.char_range().filter(|r|
+        r.primary.index <= length && r.secondary.index <= length)
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(length)));
+    let a = range.primary.index;
+    let b = range.secondary.index;
+    let toggled = markdown_delimiter(snippet).is_some_and(|delimiter|
+        toggle_markdown_selection(draft, &mut range, delimiter));
+    if !toggled {
+        if let Some(result) = insert_markdown_at_selection(draft, a.min(b), a.max(b), snippet) {
+            range = CCursorRange::two(CCursor::new(result.start), CCursor::new(result.end));
+        }
+    }
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id);
     ctx.memory_mut(|memory| memory.request_focus(id));
 }
 
@@ -749,17 +909,24 @@ fn picker_target_thread(target: &str, current_channel: &str,
     Some(!root.is_empty())
 }
 
+fn emoji_search_term(query: &str) -> String {
+    query.trim().trim_matches(':').to_ascii_lowercase()
+}
+
+fn picker_emoji_matches(emoji: &emojis::Emoji, category: Option<emojis::Group>, term: &str) -> bool {
+    if emoji.shortcode().is_none() { return false; }
+    if term.is_empty() { return category.is_none_or(|group| emoji.group() == group); }
+    emoji.as_str() == term || emoji.shortcodes().any(|alias| alias.contains(term))
+        || emoji.name().to_ascii_lowercase().contains(term)
+}
+
 fn emoji_for_message(name: &str) -> String {
     emojis::get_by_shortcode(name).map(|emoji| emoji.as_str().to_owned())
         .unwrap_or_else(|| format!(":{name}:"))
 }
 
-fn append_markdown_snippet(draft: &mut String, snippet: &str) {
-    if !draft.is_empty() && !snippet.starts_with('\n')
-        && draft.chars().last().is_some_and(|c| !c.is_whitespace()) {
-        draft.push(' ');
-    }
-    draft.push_str(snippet);
+fn composer_editor_id(thread: bool) -> egui::Id {
+    egui::Id::new(if thread { "thread_draft" } else { "channel_draft" })
 }
 
 /// A channel can override the user's default desktop notification level.
@@ -1166,6 +1333,18 @@ fn direct_peer_ids(channels: &[Channel], my_id: &str, cap: usize) -> Vec<String>
     ids
 }
 
+fn presence_label(status: &str) -> &'static str {
+    match status {
+        "online" => "В сети", "away" => "Отошёл", "dnd" => "Не беспокоить",
+        "offline" => "Не в сети", _ => "Статус неизвестен",
+    }
+}
+
+fn custom_status_label(status: &crate::model::CustomStatus) -> String {
+    let icon = if status.emoji.is_empty() { String::new() } else { emoji_symbol(&status.emoji) };
+    format!("{icon} {}", status.text).trim().to_owned()
+}
+
 fn presence_color(status: &str) -> Color32 {
     match status {
         "online" => Color32::from_rgb(49, 178, 105),
@@ -1181,7 +1360,7 @@ fn paint_sidebar_identity(
     ui: &mut egui::Ui, ch: &Channel, my_id: &str,
     avatars: &HashMap<String, egui::TextureHandle>,
     users: &HashMap<String, String>,
-    statuses: &HashMap<String, String>, dark: bool
+    statuses: &HashMap<String, String>, custom: &HashMap<String, crate::model::CustomStatus>, dark: bool
 ) {
     let (rect, _response) = ui.allocate_exact_size(
         egui::vec2(21.0, 21.0), egui::Sense::hover());
@@ -1206,7 +1385,9 @@ fn paint_sidebar_identity(
                 users.get(peer).map(|name| initials(name)).unwrap_or_else(|| "?".into()),
                 egui::FontId::proportional(11.0), Color32::WHITE);
         }
-        let status = statuses.get(peer).map(String::as_str).unwrap_or("offline");
+        let status = statuses.get(peer).map(String::as_str).unwrap_or("");
+        let detail = custom.get(peer).filter(|s| s.active()).map(custom_status_label);
+        _response.on_hover_text(match detail { Some(text) => format!("{} · {text}", presence_label(status)), None => presence_label(status).to_owned() });
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 4.0,
             if dark { NAV } else { Color32::WHITE });
         p.circle_filled(rect.right_bottom() - egui::vec2(4.0, 4.0), 2.8,
@@ -1215,18 +1396,7 @@ fn paint_sidebar_identity(
         let center = rect.center();
         let stroke = egui::Stroke::new(1.5, foreground);
         match ch.kind.as_str() {
-            "P" => {
-                // A padlock signifies a private channel, not an arbitrary Latin L.
-                let body = egui::Rect::from_center_size(
-                    center + egui::vec2(0.0, 3.0), egui::vec2(10.0, 8.0));
-                p.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Outside);
-                p.line_segment([center + egui::vec2(-3.5, -1.5),
-                    center + egui::vec2(-3.5, -4.0)], stroke);
-                p.line_segment([center + egui::vec2(3.5, -1.5),
-                    center + egui::vec2(3.5, -4.0)], stroke);
-                p.line_segment([center + egui::vec2(-3.5, -4.0),
-                    center + egui::vec2(3.5, -4.0)], stroke);
-            }
+            "P" => native_icons::paint(p, UiIcon::Lock, center, foreground),
             "G" => {
                 // Two participant silhouettes for group direct messages.
                 p.circle_stroke(center + egui::vec2(-3.5, -3.5), 3.0, stroke);
@@ -1320,6 +1490,7 @@ impl LiteApp {
             zoom_factor: self.zoom_factor,
             compact_messages: self.compact_messages,
             compact_post_actions: self.compact_post_actions,
+            one_click_reactions: self.one_click_reactions,
             collapse_long_messages: self.collapse_long_messages,
             enter_to_send: self.enter_to_send,
             enter_behavior_v052: true,
@@ -1402,6 +1573,7 @@ impl LiteApp {
                     self.server_theme_preferences = preferences;
                 }
                 Event::Connected { username, user_id, handle } => {
+                    self.quick_reactions = Default::default();
                     self.server_theme_preferences.clear();
                     self.connected = true; self.connecting = false;
                     self.mfa_phase = false;
@@ -1463,6 +1635,20 @@ impl LiteApp {
                         else { "Новое сообщение".into() };
                         self.send_windows_notification(title, detail,
                             Some(ToastTarget { channel_id, post_id, root_id }), false);
+                    }
+                }
+                Event::PickerPage { page, result } => {
+                    if self.connected && self.picker_loading && self.picker_page == page {
+                        self.picker_loading = false;
+                        match result {
+                            Ok(items) => {
+                                self.picker_done = items.len() < 72 || page >= 100;
+                                let mut seen: HashSet<String> = self.picker_items.iter().map(|e| e.id.clone()).collect();
+                                self.picker_items.extend(items.into_iter().filter(|e| seen.insert(e.id.clone())));
+                                self.picker_page += 1;
+                            }
+                            Err(error) => self.picker_error = Some(error),
+                        }
                     }
                 }
                 Event::CustomEmojis { page, emojis, creators } => {
@@ -1942,13 +2128,12 @@ impl LiteApp {
                         }
                     }
                 }
+                Event::StatusProfiles(users) => {
+                    self.custom_statuses = users.into_iter().filter_map(|user|
+                        user.custom_status.map(|status| (user.id, status))).collect();
+                }
                 Event::UserStatuses(statuses) => {
-                    for status in statuses {
-                        if self.user_statuses.len() < 64
-                            || self.user_statuses.contains_key(&status.user_id) {
-                            self.user_statuses.insert(status.user_id, status.status);
-                        }
-                    }
+                    self.user_statuses = statuses.into_iter().map(|s| (s.user_id, s.status)).collect();
                 }
                 Event::AvatarBytes { user_id, bytes } => {
                     self.avatar_requests.remove(&user_id);
@@ -2293,16 +2478,31 @@ impl LiteApp {
                         self.reminder_error = message.chars().take(350).collect();
                     }
                 }
+                Event::ReactionChanged { post_id, emoji, added } => {
+                    for post in self.posts.iter_mut().chain(&mut self.thread_posts)
+                        .chain(&mut self.search_posts).filter(|p| p.id == post_id) {
+                        post.set_reaction(&self.my_id, &emoji, added);
+                    }
+                    self.notice = format!("Реакция :{emoji}: {}", if added { "добавлена" } else { "снята" });
+                    if added { self.quick_reactions.added(emoji); }
+                }
                 Event::OperationDone(message) => {
                     self.editing_id.clear(); self.delete_id.clear();
                     self.editing_focus_pending = false; self.notice = message;
                 }
                 Event::Disconnected => {
+                    self.picker_items.clear();
+                    self.picker_page = 0;
+                    self.picker_loading = false;
+                    self.picker_done = false;
+                    self.picker_error = None;
+                    self.emoji_picker_post = None;
+                    self.quick_reactions = Default::default();
                     self.persist_drafts(true);
                     self.editing_id.clear();
                     self.editing_text.clear();
                     self.editing_focus_pending = false;
-                    self.hovered_post_id.clear();
+                    self.hovered_post_id = Default::default();
                     self.open_post_menu = None;
                     self.expanded_posts.clear();
                     self.slash_catalog_team.clear();
@@ -2335,7 +2535,7 @@ impl LiteApp {
                     self.channels.clear(); self.posts.clear(); self.thread_posts.clear();
                     self.recent_posts.clear();
                     self.teams.clear(); self.membership.clear(); self.users.clear();
-                    self.user_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
+                    self.user_statuses.clear(); self.custom_statuses.clear(); self.avatars.clear(); self.avatar_requests.clear();
                     self.avatar_failures.clear(); self.file_infos.clear(); self.file_requests.clear();
                     self.missing_files.clear(); self.preview_failures.clear();
                     self.typing_users.clear(); self.last_typing_context.clear();
@@ -2605,7 +2805,7 @@ impl LiteApp {
             self.editing_id.clear();
             self.editing_text.clear();
             self.editing_focus_pending = false;
-            self.hovered_post_id.clear();
+            self.hovered_post_id = Default::default();
             self.open_post_menu = None;
             self.expanded_posts.clear();
         }
@@ -2763,31 +2963,16 @@ impl LiteApp {
         }
     }
 
-    fn cycle_channel(&mut self, reverse: bool) {
-        let mut ordered = Vec::<String>::new();
-        if self.sidebar_team == self.team_id && !self.sidebar_categories.is_empty() {
-            for category in &self.sidebar_categories {
-                if self.category_collapsed.get(&category.id)
-                    .copied().unwrap_or(category.collapsed) { continue; }
-                for id in &category.channel_ids {
-                    if self.channels.iter().any(|ch| &ch.id == id)
-                        && !ordered.contains(id) { ordered.push(id.clone()); }
-                }
-            }
-        } else {
-            for ch in &self.channels {
-                if !ordered.contains(&ch.id) { ordered.push(ch.id.clone()); }
-            }
-        }
-        if ordered.is_empty() { return; }
-        let current = ordered.iter().position(|id| id == &self.channel_id)
-            .unwrap_or(0);
-        let next = if reverse { (current + ordered.len() - 1) % ordered.len() }
-            else { (current + 1) % ordered.len() };
-        if ordered[next] != self.channel_id {
-            self.open_channel(ordered[next].clone());
+    fn select_sidebar_team(&mut self, team: String) {
+        if self.team_id == team { return; }
+        self.team_id.clone_from(&team);
+        self.sidebar_categories.clear();
+        self.sidebar_team.clear();
+        if !team.is_empty() {
+            self.command(Command::LoadSidebarCategories(team));
         }
     }
+
 
     fn jump_unread_channel(&mut self, reverse: bool) {
         let mut order = Vec::new();
@@ -2868,7 +3053,7 @@ impl LiteApp {
         self.editing_id.clear();
         self.editing_text.clear();
         self.editing_focus_pending = false;
-        self.hovered_post_id.clear();
+        self.hovered_post_id = Default::default();
         self.open_post_menu = None;
         self.expanded_posts.clear();
         self.slash_ephemeral = None;
@@ -3235,9 +3420,6 @@ impl LiteApp {
                 self.emoji_query.clear();
                 self.emoji_results.clear();
                 self.emoji_tab = 0;
-                self.emoji_visible = 120;
-                self.custom_emoji_page = 0;
-                self.command(Command::LoadCustomEmojis(0));
             },
             Action::Quote(message, thread) => {
                 let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -3645,12 +3827,7 @@ impl LiteApp {
                     });
                 });
                 if let Some(team) = switch_team {
-                    self.team_id = team.clone();
-                    self.sidebar_categories.clear();
-                    self.sidebar_team.clear();
-                    if !team.is_empty() {
-                        self.command(Command::LoadSidebarCategories(team));
-                    }
+                    self.select_sidebar_team(team);
                 }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
@@ -3782,7 +3959,7 @@ impl LiteApp {
             });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
+    fn sidebar(&mut self, ctx: &egui::Context, cycle_reverse: Option<bool>) {
         egui::SidePanel::left("channel_sidebar")
             .resizable(true).default_width(264.0).min_width(200.0).max_width(350.0)
             .frame(egui::Frame::default().fill(self.theme_palette.role(NAV)).inner_margin(egui::Margin::symmetric(8, 8)))
@@ -3950,6 +4127,7 @@ impl LiteApp {
                 } else { Vec::new() };
                 let mut move_action: Option<(String, String)> = None;
                 let mut open_channel = None;
+                let mut navigation_order = Vec::new();
                 let mut sections = self.sections;
                 let mut toggle_category: Option<(String, bool)> = None;
                 let mut rename_category: Option<(String, String)> = None;
@@ -4062,7 +4240,7 @@ impl LiteApp {
                                     unread > 0 || mention > 0, &self.users, &self.my_id) {
                                     continue;
                                 }
-                                /* status and channel icon rendered separately */
+                                if cycle_reverse.is_some() { navigation_order.push(ch.id.clone()); }
                                 let mut label = ch.label(&self.users, &self.my_id);
                                 if let Some(rest) = label.strip_prefix("# ") { label = rest.to_string(); }
                                 if ch.kind == "D" { label = label.trim_start_matches('@').to_owned(); }
@@ -4073,7 +4251,7 @@ impl LiteApp {
                                 ui.horizontal(|ui| {
                                     let fg = if selected || mention > 0 || unread > 0 { self.theme_palette.sidebar_text } else { self.theme_palette.sidebar_muted };
                                     paint_sidebar_identity(ui, ch, &self.my_id,
-                                        &self.avatars, &self.users, &self.user_statuses, self.dark);
+                                        &self.avatars, &self.users, &self.user_statuses, &self.custom_statuses, self.dark);
                                     let text = RichText::new(label.clone())
                                         .color(fg).size(13.0);
                                     let btn = egui::Button::new(if unread > 0 { text.strong() } else { text })
@@ -4213,7 +4391,7 @@ impl LiteApp {
                                 .unwrap_or((0, 0));
                             if !is_visible(ch, &self.team_id, &filter, self.unread_only,
                                 unread > 0 || mention > 0, &self.users, &self.my_id) { continue; }
-                            /* status and channel icon rendered separately */
+                            if cycle_reverse.is_some() { navigation_order.push(ch.id.clone()); }
                             let mut text = ch.label(&self.users, &self.my_id);
                             if let Some(s) = text.strip_prefix("# ") { text = s.to_string(); }
                             if ch.kind == "D" { text = text.trim_start_matches('@').to_owned(); }
@@ -4224,7 +4402,7 @@ impl LiteApp {
                             ui.horizontal(|ui| {
                                 let fg = if selected || mention > 0 || unread > 0 { self.theme_palette.sidebar_text } else { self.theme_palette.sidebar_muted };
                                 paint_sidebar_identity(ui, ch, &self.my_id,
-                                    &self.avatars, &self.users, &self.user_statuses, self.dark);
+                                    &self.avatars, &self.users, &self.user_statuses, &self.custom_statuses, self.dark);
                                 let label = RichText::new(text.clone())
                                     .color(fg).size(13.0);
                                 let button = egui::Button::new(if unread > 0 { label.strong() } else { label })
@@ -4242,6 +4420,12 @@ impl LiteApp {
                     }
                     }
                 });
+                if let Some(reverse) = cycle_reverse {
+                    if let Some(index) = adjacent_index(navigation_order.len(),
+                        navigation_order.iter().position(|id| id == &self.channel_id), reverse) {
+                        open_channel = Some(navigation_order.swap_remove(index));
+                    }
+                }
                 self.sections = sections;
                 if let Some((id, direction)) = reorder_category {
                     self.command(Command::ReorderSidebarCategory {
@@ -4306,13 +4490,15 @@ impl LiteApp {
     /// Only safe, simple inline text with emoji gets a native color atlas;
     /// keeping bold/italic/code in the same line avoids split Markdown blocks.
     fn show_post_markdown(&mut self, ui: &mut egui::Ui, source: &str) {
-        let message = render_standard_emoji_shortcodes_with_fallback(source,
-            |symbol| color_emoji::available(symbol)
-                || font_support::emoji_supported(ui.ctx(), symbol));
-        let message = readable_literal_emojis(&message,
-            |symbol| color_emoji::available(symbol)
-                || font_support::emoji_supported(ui.ctx(), symbol));
-        let message = crate::linkify::autolink_plain_urls(&message);
+        let message = crate::code_blocks::format_prose(source, |prose| {
+            let message = render_standard_emoji_shortcodes_with_fallback(prose,
+                |symbol| color_emoji::available(symbol)
+                    || font_support::emoji_supported(ui.ctx(), symbol));
+            let message = readable_literal_emojis(&message,
+                |symbol| color_emoji::available(symbol)
+                    || font_support::emoji_supported(ui.ctx(), symbol));
+            crate::linkify::autolink_plain_urls(&message)
+        });
         let Some(lines) = crate::inline_rich::parse_message(&message, &self.inline_emoji)
             else {
                 CommonMarkViewer::new().show(ui, &mut self.markdown_cache, &message);
@@ -4435,7 +4621,7 @@ impl LiteApp {
                 let is_mine = post.user_id == self.my_id;
                 // Avoid allocating three Strings for each loaded post on every frame.
                 let menu_open_for_post = crate::message_actions::menu_matches(
-                    self.open_post_menu.as_ref().map(|(ch, root, id)|
+                    self.open_post_menu.as_ref().map(|(ch, root, id, _)|
                         (ch.as_str(), root.as_str(), id.as_str())),
                     &self.channel_id,
                     if thread { self.thread_id.as_str() } else { "" },
@@ -4443,7 +4629,7 @@ impl LiteApp {
                 );
                 let extra_actions = crate::message_actions::show_inline_actions(
                     self.compact_post_actions,
-                    self.hovered_post_id == post.id,
+                    self.hovered_post_id[usize::from(thread)] == post.id,
                     self.editing_id == post.id,
                     self.delete_id == post.id,
                     menu_open_for_post,
@@ -4472,13 +4658,18 @@ impl LiteApp {
                         if !grouped {
                             ui.horizontal_wrapped(|ui| {
                                 if let Some(status) = self.user_statuses.get(&post.user_id) {
-                                    let (dot, _) = ui.allocate_exact_size(
+                                    let (dot, presence) = ui.allocate_exact_size(
                                         egui::vec2(9.0, 12.0), egui::Sense::hover());
+                                    presence.on_hover_text(presence_label(status));
                                     ui.painter().circle_filled(dot.center(), 3.6,
                                         presence_color(status));
                                 }
                                 if ui.link(user.as_str()).on_hover_text("Открыть профиль пользователя").clicked() {
                                     action = Some(Action::Profile(post.user_id.clone()));
+                                }
+                                if let Some(status) = self.custom_statuses.get(&post.user_id).filter(|s| s.active()) {
+                                    let label = custom_status_label(status);
+                                    ui.add(egui::Label::new(RichText::new(&label).small()).truncate()).on_hover_text(label);
                                 }
                                 ui.weak(format_time(post.create_at, self.clock_24h));
                                 if post.edit_at > 0 { ui.weak("(изменено)"); }
@@ -4510,6 +4701,14 @@ impl LiteApp {
                                     } if !modifiers.ctrl && !modifiers.shift
                                         && !modifiers.alt && !modifiers.command)));
                             let original_edit = plain_enter.then(|| self.editing_text.clone());
+                            let mut edit_snippet = match editor_shortcut(ui, edit_id) {
+                                Some(EditorShortcut::Format(snippet)) => Some(snippet),
+                                Some(EditorShortcut::Preview) => {
+                                    self.editing_preview = !self.editing_preview;
+                                    None
+                                }
+                                None => None,
+                            };
                             let edit = ui.add(egui::TextEdit::multiline(&mut self.editing_text)
                                 .id(edit_id).desired_rows(3));
                             if self.editing_focus_pending {
@@ -4533,13 +4732,12 @@ impl LiteApp {
                                 i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
                                 action = Some(Action::Save(post.id.clone()));
                             }
-                            let mut edit_snippet = None;
                             ui.horizontal_wrapped(|ui| {
                                 for (label, snippet) in [
                                     ("B", "**жирный текст**"), ("I", "*курсив*"),
                                     ("S", "~~текст~~"), ("{}", "`код`"),
-                                    ("Список", "\n- пункт списка"),
-                                    ("Цитата", "\n> цитата"),
+                                    ("•", "\n- пункт списка"), ("1.", "\n1. пункт списка"),
+                                    ("H3", "### "), ("Цитата", "\n> цитата"),
                                     ("Ссылка", "[ссылка](https://)")
                                 ] {
                                     if ui.small_button(label).clicked() {
@@ -4602,6 +4800,7 @@ impl LiteApp {
                                 let title = info.map(FileInfo::display_name)
                                     .unwrap_or_else(|| "Вложение (получаем имя…)".to_owned());
                                 ui.horizontal_wrapped(|ui| {
+                                    native_icons::inline(ui, UiIcon::Attach).on_hover_text("Вложение");
                                     ui.label(RichText::new("Файл").strong()
                                         .color(self.theme_palette.role(MUTED)));
                                     ui.label(RichText::new(title).strong());
@@ -4743,11 +4942,14 @@ impl LiteApp {
                     });
                 });
                 // Floating post actions never add a row to message layout.
-                if extra_actions {
-                    let mut menu_shown = false;
-                    let position = egui::pos2(
-                        row.response.rect.right() - if thread { 125.0 } else { 145.0 },
-                        row.response.rect.top() + 1.0);
+                if extra_actions && (self.open_post_menu.is_none() || menu_open_for_post) {
+                    let previous_popup = self.open_post_menu.as_ref()
+                        .filter(|_| menu_open_for_post).map(|owner| owner.3);
+                    let mut popup = previous_popup;
+                    let panel = ui.clip_rect();
+                    let show_quick = self.one_click_reactions && panel.width() >= 260.0
+                        && post.kind != "system_ephemeral" && post.kind != "ephemeral";
+                    let position = egui::pos2(panel.right() - 4.0, row.response.rect.top() + 1.0);
                     // The root post may appear in both the timeline and the
                     // right-side thread; the two toolbars need separate egui IDs.
                     let tools = egui::Area::new(egui::Id::new((
@@ -4756,7 +4958,7 @@ impl LiteApp {
                         if thread { self.thread_id.as_str() } else { "" },
                         post.id.as_str(),
                     )))
-                        .fixed_pos(position).order(egui::Order::Foreground)
+                        .pivot(egui::Align2::RIGHT_TOP).fixed_pos(position).movable(false).order(egui::Order::Foreground)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::default().fill(self.theme_palette.role(SURFACE))
                                 .stroke(egui::Stroke::new(1.0, self.theme_palette.role(BORDER)))
@@ -4768,7 +4970,37 @@ impl LiteApp {
                                                 post.id.clone()
                                             } else { post.root_id.clone() }));
                                         }
-                                        let reactions = ui.menu_button("☺", |ui| {
+                                        if show_quick {
+                                            for name in self.quick_reactions.names() {
+                                                let mine = post.metadata.reactions.iter().any(|reaction|
+                                                    reaction.user_id == self.my_id && reaction.emoji_name == *name);
+                                                let symbol = emoji_symbol(name);
+                                                let texture = self.inline_emoji.get(name)
+                                                    .and_then(|id| self.emoji_texture(id, ui.ctx()))
+                                                    .map(|texture| texture.id())
+                                                    .or_else(|| self.color_emojis.texture(ui.ctx(), &symbol));
+                                                let button = if let Some(id) = texture {
+                                                    egui::Button::image(egui::Image::new((id, egui::vec2(18.0, 18.0))))
+                                                } else {
+                                                    egui::Button::new(name.chars().take(3).collect::<String>())
+                                                };
+                                                let verb = if mine { "Снять" } else { "Поставить" };
+                                                if ui.add(button.selected(mine))
+                                                    .on_hover_text(format!("{verb} реакцию :{name}:")).clicked() {
+                                                    action = Some(Action::ReactEmoji(post.id.clone(), name.clone()));
+                                                }
+                                            }
+                                        }
+                                        let saved = self.saved_ids.contains(&post.id);
+                                        if native_icons::button(ui, UiIcon::Bookmark)
+                                            .on_hover_text(if saved { "Убрать из сохранённых" } else { "Сохранить сообщение" })
+                                            .clicked() {
+                                            action = Some(Action::Saved(post.id.clone(), !saved));
+                                        }
+                                        let reactions = native_icons::button(ui, UiIcon::Emoji)
+                                            .on_hover_text("Поставить реакцию");
+                                        crate::message_actions::popup_button(ui, &reactions,
+                                            crate::message_actions::PopupKind::Reactions, &mut popup, |ui| {
                                             for (symbol, id) in [
                                                 ("👍", "thumbsup"), ("👀", "eyes"), ("✅", "white_check_mark"),
                                                 ("❤️", "heart"), ("🎉", "tada"), ("😄", "smile")
@@ -4778,7 +5010,7 @@ impl LiteApp {
                                                 } else { format!(":{id}:") };
                                                 if ui.button(displayed).clicked() {
                                                     action = Some(Action::ReactEmoji(post.id.clone(), id.to_owned()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             ui.separator();
@@ -4788,42 +5020,45 @@ impl LiteApp {
                                                 let emoji = self.reaction_input.trim().trim_matches(':').to_owned();
                                                 action = Some(Action::ReactEmoji(post.id.clone(), emoji));
                                                 self.reaction_input.clear();
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Каталог эмодзи…").clicked() {
                                                 action = Some(Action::EmojiPicker(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
+                                            false
                                         });
-                                        menu_shown |= reactions.inner.is_some();
-                                        let more = ui.menu_button("⋯", |ui| {
+                                        let more = native_icons::button(ui, UiIcon::More)
+                                            .on_hover_text("Дополнительные действия");
+                                        crate::message_actions::popup_button(ui, &more,
+                                            crate::message_actions::PopupKind::More, &mut popup, |ui| {
                                             let currently_saved = self.saved_ids.contains(&post.id);
                                             if ui.button(if currently_saved { "Убрать из сохранённых" } else { "Сохранить сообщение" }).clicked() {
                                                 action = Some(Action::Saved(post.id.clone(), !currently_saved));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button(if post.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
                                                 action = Some(Action::Pin(post.id.clone(), !post.is_pinned));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Скопировать ссылку").clicked() {
                                                 let link = format!("{}/_redirect/pl/{}", self.server.trim_end_matches('/'), post.id);
                                                 ui.ctx().copy_text(link);
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Пометить как непрочитанное").clicked() {
                                                 action = Some(Action::MarkUnread(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if ui.button("Напомнить позже…").clicked() {
                                                 action = Some(Action::Remind(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if !post.metadata.reactions.is_empty()
                                                 && ui.button("Кто поставил реакции…").clicked() {
                                                 action = Some(Action::ShowPostPeople(
                                                     post_people::from_post(post, PeopleKind::Reactions)));
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if self.channels.iter().any(|ch|
                                                 crate::message_forward::forwardable_source(post, ch))
@@ -4833,12 +5068,12 @@ impl LiteApp {
                                                     source_channel: post.channel_id.clone(),
                                                     preview: crate::message_forward::snippet(&post.message),
                                                 });
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             if !post.message.trim().is_empty() {
                                                 if ui.button("Цитировать в ответе").clicked() {
                                                     action = Some(Action::Quote(post.message.clone(), thread));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                                 if ui.button("Цитировать в обсуждении").clicked() {
                                                     action = Some(Action::QuoteInThread {
@@ -4847,12 +5082,12 @@ impl LiteApp {
                                                         } else { post.root_id.clone() },
                                                         message: post.message.clone(),
                                                     });
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             if ui.button("Копировать текст").clicked() {
                                                 ui.ctx().copy_text(post.message.clone());
-                                                ui.close_menu();
+                                                return true;
                                             }
                                             // Keep all actions accessible without hover,
                                             // including for keyboard navigation and touch.
@@ -4860,40 +5095,36 @@ impl LiteApp {
                                                 ui.separator();
                                                 if ui.button("Изменить сообщение").clicked() {
                                                     action = Some(Action::Edit(post.id.clone(), post.message.clone()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                                 if ui.button("Удалить сообщение").clicked() {
                                                     action = Some(Action::Delete(post.id.clone()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             if !thread {
                                                 ui.separator();
                                                 if ui.button("Ответить в обсуждении").clicked() {
                                                     action = Some(Action::Thread(post.id.clone()));
-                                                    ui.close_menu();
+                                                    return true;
                                                 }
                                             }
                                             if ui.button("Каталог эмодзи…").clicked() {
                                                 action = Some(Action::EmojiPicker(post.id.clone()));
-                                                ui.close_menu();
+                                                return true;
                                             }
+                                            false
                                         });
-                                        menu_shown |= more.inner.is_some();
                                     });
             
                                 });
                         });
-                    // egui menus live outside the message rectangle. Keep their
-                    // toolbar rendered for every frame the popup is visible.
-                    if menu_shown {
-                        self.open_post_menu = Some((
+                    if popup != previous_popup {
+                        self.open_post_menu = popup.map(|kind| (
                             self.channel_id.clone(),
                             if thread { self.thread_id.clone() } else { String::new() },
-                            post.id.clone(),
+                            post.id.clone(), kind,
                         ));
-                    } else if menu_open_for_post {
-                        self.open_post_menu = None;
                     }
                     if pointer.is_some_and(|pos|
                         tools.response.rect.expand(5.0).contains(pos)) {
@@ -4913,7 +5144,8 @@ impl LiteApp {
                     ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
                     self.jump_target = None;
                 }
-                if pointer.is_some_and(|pos| row.response.rect.contains(pos)) {
+                if pointer.is_some_and(|pos| crate::message_actions::row_hover_rect(
+                    row.response.rect, ui.clip_rect()).contains(pos)) {
                     pointed_post = Some(post.id.as_str());
                 }
                 // Messages from the same author form a compact visual group.
@@ -4927,7 +5159,7 @@ impl LiteApp {
         // retained to implement compact actions.
         // If a server refresh removed the menu's post, do not leave a stale
         // popup pin that suppresses hover for the remaining conversation.
-        let menu_post_missing = self.open_post_menu.as_ref().is_some_and(|(ch, root, id)| {
+        let menu_post_missing = self.open_post_menu.as_ref().is_some_and(|(ch, root, id, _)| {
             ch == &self.channel_id
                 && root.as_str() == if thread { self.thread_id.as_str() } else { "" }
                 && !posts.iter().any(|post| post.id == *id
@@ -4944,11 +5176,11 @@ impl LiteApp {
                 pointer_in_scroll || hovered_toolbar_post.is_some(),
                 hovered_toolbar_post.or(pointed_post)).unwrap_or_default()
         };
-        if pointer_in_scroll || posts.iter().any(|p| p.id == self.hovered_post_id) {
-            if self.hovered_post_id != next_hover {
-                self.hovered_post_id = next_hover.to_owned();
-                ui.ctx().request_repaint();
-            }
+        let hovered = &mut self.hovered_post_id[usize::from(thread)];
+        if hovered.as_str() != next_hover {
+            hovered.clear();
+            hovered.push_str(next_hover);
+            ui.ctx().request_repaint();
         }
         if !thread {
             let wheel_y = ui.input(|input| input.raw_scroll_delta.y);
@@ -4962,12 +5194,12 @@ impl LiteApp {
         action
     }
 
-    fn insert_composer_emoji(&mut self, target: &str, name: &str) -> bool {
+    fn insert_composer_emoji(&mut self, ctx: &egui::Context, target: &str, name: &str) -> bool {
         let Some(thread) = picker_target_thread(target, &self.channel_id, &self.thread_id)
             else { return false };
         let symbol = emoji_for_message(name);
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-        append_markdown_snippet(draft, &symbol);
+        format_editor_markdown(ctx, composer_editor_id(thread), draft, &symbol);
         self.persist_drafts(true);
         true
     }
@@ -5010,7 +5242,7 @@ impl LiteApp {
             }
         }
         let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
-        let editor_id = egui::Id::new(if thread { "thread_draft" } else { "channel_draft" });
+        let editor_id = composer_editor_id(thread);
         // Only capture the original text on the frame of a plain Enter.
         // egui's multiline editor may insert a newline before returning;
         // in Enter-to-send mode the original draft must be sent instead.
@@ -5029,7 +5261,9 @@ impl LiteApp {
         let mut send = plain_enter_send;
         let mut edit_last = false;
         let mut schedule = false;
-        let mut attach = false;
+        let mut attach = !pending && attachments.len() < 5 && ui.memory(|m| m.has_focus(editor_id))
+            && ui.input_mut(|input| input.modifiers.matches_exact(egui::Modifiers::CTRL)
+                && input.consume_key(egui::Modifiers::CTRL, egui::Key::U));
         let mut open_emoji = false;
         let mut open_slash_picker = false;
         let mut toggle_preview = false;
@@ -5037,11 +5271,19 @@ impl LiteApp {
         let mut explicit_paste = false;
         let mut active = false;
         let mut edited = false;
+        let mut code_block = false;
         let mut insert: Option<&'static str> = None;
         egui::Frame::default().fill(self.theme_palette.editor)
             .stroke(egui::Stroke::new(2.0_f32, self.theme_palette.border))
             .inner_margin(egui::Margin::symmetric(9, 7))
             .show(ui, |ui| {
+                if !pending {
+                    match editor_shortcut(ui, editor_id) {
+                        Some(EditorShortcut::Format(snippet)) => insert = Some(snippet),
+                        Some(EditorShortcut::Preview) => toggle_preview = true,
+                        None => {}
+                    }
+                }
                 let editor = egui::TextEdit::multiline(draft)
                     .id(editor_id)
                     .desired_rows(2).frame(false).desired_width(f32::INFINITY)
@@ -5071,27 +5313,43 @@ impl LiteApp {
                         matches!(event, egui::Event::Key {
                             key: egui::Key::V, pressed: true, modifiers, ..
                         } if modifiers.ctrl && !modifiers.alt && !modifiers.shift)));
-                    for (key, snippet) in [
-                        (egui::Key::B, "**жирный текст**"),
-                        (egui::Key::I, "*курсив*"),
-                    ] {
-                        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
-                        if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
-                            insert = Some(snippet);
-                        }
-                    }
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (label, tooltip, snippet) in [
                         ("B", "Вставить жирный Markdown", "**жирный текст**"),
                         ("I", "Вставить курсив", "*курсив*"),
+                    ] {
+                        if ui.add_enabled(!pending, egui::Button::new(label).small()).on_hover_text(tooltip).clicked() {
+                            insert = Some(snippet);
+                        }
+                    }
+                    if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
+                        .on_hover_text("Вставить эмодзи в сообщение").clicked() {
+                        open_emoji = true;
+                    }
+                    code_block = ui.add_enabled(!pending, egui::Button::new("Блок кода").small())
+                        .on_hover_text("Оформить выделение как многострочный код").clicked();
+                    if ui.add_enabled_ui(!pending && attachments.len() < 5, |ui|
+                        native_icons::button(ui, UiIcon::Attach)
+                            .on_hover_text("Прикрепить файлы (Ctrl+U)").clicked()).inner {
+                        attach = true;
+                    }
+                    if ui.small_button(if self.composer_expanded[usize::from(thread)] { "Свернуть" } else { "Ещё…" }).clicked() {
+                        self.composer_expanded[usize::from(thread)] = !self.composer_expanded[usize::from(thread)];
+                    }
+                });
+                if self.composer_expanded[usize::from(thread)] {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, tooltip, snippet) in [
                         ("S", "Вставить зачёркнутый текст", "~~текст~~"),
                         ("{}", "Вставить код", "`код`"),
-                        ("List", "Вставить список", "\n- пункт списка"),
-                        ("Quote", "Вставить цитату", "\n> цитата"),
-                        ("Link", "Вставить ссылку", "[ссылка](https://)"),
+                        ("•", "Маркированный список", "\n- пункт списка"),
+                        ("1.", "Нумерованный список", "\n1. пункт списка"),
+                        ("H3", "Заголовок третьего уровня", "### "),
+                        ("Цитата", "Оформить строки как цитату", "\n> цитата"),
+                        ("Ссылка", "Вставить ссылку", "[ссылка](https://)"),
                     ] {
-                        if ui.small_button(label).on_hover_text(tooltip).clicked() {
+                        if ui.add_enabled(!pending, egui::Button::new(label).small()).on_hover_text(tooltip).clicked() {
                             insert = Some(snippet);
                         }
                     }
@@ -5099,15 +5357,10 @@ impl LiteApp {
                     if ui.small_button(if shown { "Скрыть превью" } else { "Предпросмотр" })
                         .on_hover_text("Показать отформатированное сообщение")
                         .clicked() { toggle_preview = true; }
-                    if native_icons::button(ui, UiIcon::Attach).on_hover_text("Прикрепить файл").clicked() { attach = true; }
                     if ui.add_enabled(!pending, egui::Button::new("Скриншот"))
                         .on_hover_text("Вставить изображение из буфера обмена (Ctrl+V)").clicked() {
                         paste_image = true;
                         explicit_paste = true;
-                    }
-                    if ui.add_enabled(!pending, egui::Button::new("Эмодзи"))
-                        .on_hover_text("Вставить эмодзи в сообщение").clicked() {
-                        open_emoji = true;
                     }
                     if ui.add_enabled(!pending && draft.trim().is_empty(),
                         egui::Button::new("Команды /"))
@@ -5158,23 +5411,13 @@ impl LiteApp {
                         });
                     });
                 }
-                // Keep the primary action outside the wrapping formatting row.
-                // A narrow split-pane never pushes Send beyond the right edge.
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let available = ui.available_width().max(78.0);
-                        if ui.add_enabled(!pending && (!draft.trim().is_empty() || has_files),
-                            egui::Button::new("Отправить")
-                                .min_size(egui::vec2(available.min(112.0), 29.0))
-                                .fill(self.theme_palette.role(ACTIVE)))
-                            .on_hover_text(if self.enter_to_send {
-                                "Отправить сообщение (Enter или Ctrl+Enter)"
-                            } else { "Отправить сообщение (Ctrl+Enter)" })
-                            .clicked() {
-                            send = true;
-                        }
-                    });
-                });
+                } else if !thread && self.compose_priority.level != PriorityLevel::Normal {
+                    ui.small(self.compose_priority.level.label());
+                }
+                if send_button(ui, !pending && (!draft.trim().is_empty() || has_files),
+                    self.theme_palette.role(ACTIVE), self.enter_to_send).clicked() {
+                    send = true;
+                }
             });
         if toggle_preview {
             if thread { self.thread_preview = !self.thread_preview; }
@@ -5249,9 +5492,26 @@ impl LiteApp {
                 if files.is_empty() { self.pending_attachments.remove(&context); }
             }
         }
+        if code_block {
+            let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
+            let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+            let range = state.cursor.char_range().map(|range| {
+                let a = range.primary.index;
+                let b = range.secondary.index;
+                a.min(b)..a.max(b)
+            });
+            let body = crate::code_blocks::insert(draft, range);
+            use egui::text::{CCursor, CCursorRange};
+            state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(body.start), CCursor::new(body.end))));
+            state.store(ui.ctx(), editor_id);
+            ui.memory_mut(|memory| memory.request_focus(editor_id));
+            self.persist_drafts(true);
+        }
         if let Some(snippet) = insert {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
             format_editor_markdown(ui.ctx(), editor_id, draft, snippet);
+            self.persist_drafts(true);
         }
         if open_slash_picker {
             let draft = if thread { &mut self.thread_draft } else { &mut self.draft };
@@ -5439,6 +5699,10 @@ impl LiteApp {
                             else { "Добавить в Избранное" }).clicked() { favorite = true; }
                     let width = ui.available_width();
                     let visible_chars = if width < 350.0 { 19 } else { 45 };
+                    let title = if channel_kind == "P" {
+                        native_icons::inline(ui, UiIcon::Lock).on_hover_text("Закрытый канал");
+                        title.trim_start_matches("# ").to_owned()
+                    } else { title.clone() };
                     let short_title = if title.chars().count() > visible_chars {
                         format!("{}…", title.chars().take(visible_chars - 1).collect::<String>())
                     } else { title.clone() };
@@ -5539,7 +5803,8 @@ impl LiteApp {
                             let label: String = bookmark.display_name.chars().take(36).collect();
                             match bookmark.kind.as_str() {
                                 "file" if !bookmark.file_id.is_empty() => {
-                                    if ui.small_button(format!("📎 {label}")).clicked() {
+                                    native_icons::inline(ui, UiIcon::Attach);
+                                    if ui.small_button(label).clicked() {
                                         download = Some(bookmark.file_id.clone());
                                     }
                                 }
@@ -5578,19 +5843,13 @@ impl LiteApp {
                     }
                 });
                 let posts = std::mem::take(&mut self.posts);
-                let mut action = None;
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                composer_dock(ui, false, |ui| {
                     self.composer(ui, false);
                     if let Some(text) = self.typing_label("") {
-                        ui.label(RichText::new(text).size(11.0)
-                            .color(self.theme_palette.role(MUTED)));
+                        ui.label(RichText::new(text).size(11.0).color(self.theme_palette.role(MUTED)));
                     }
-                    let remaining = ui.available_size();
-                    ui.allocate_ui_with_layout(remaining,
-                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                            action = self.posts_view(ui, &posts, false);
-                        });
                 });
+                let action = self.posts_view(ui, &posts, false);
                 self.posts = posts;
                 if let Some(action) = action { self.act(action); }
             });
@@ -5686,19 +5945,13 @@ impl LiteApp {
                     ui.label(RichText::new(reply_count_label(replies))
                         .color(self.theme_palette.role(MUTED)).size(11.5));
                     let posts = std::mem::take(&mut self.thread_posts);
-                    let mut action = None;
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    composer_dock(ui, true, |ui| {
                         self.composer(ui, true);
                         if let Some(text) = self.typing_label(&self.thread_id) {
-                            ui.label(RichText::new(text).size(11.0)
-                                .color(self.theme_palette.role(MUTED)));
+                            ui.label(RichText::new(text).size(11.0).color(self.theme_palette.role(MUTED)));
                         }
-                        let remaining = ui.available_size();
-                        ui.allocate_ui_with_layout(remaining,
-                            egui::Layout::top_down(egui::Align::Min), |ui| {
-                                action = self.posts_view(ui, &posts, true);
-                            });
                     });
+                    let action = self.posts_view(ui, &posts, true);
                     self.thread_posts = posts;
                     if let Some(action) = action { self.act(action); }
                 }
@@ -5711,7 +5964,7 @@ impl LiteApp {
             .open(&mut open).default_width(590.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Корпоративные эмодзи");
-                    if ui.button("↻").on_hover_text("Обновить").clicked() {
+                    if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить").clicked() {
                         self.command(Command::LoadCustomEmojis(self.custom_emoji_page));
                     }
                 });
@@ -6128,6 +6381,8 @@ impl LiteApp {
                                 "Компактное отображение сообщений");
                             ui.checkbox(&mut self.compact_post_actions,
                                 "Скрывать дополнительные действия до наведения на сообщение");
+                            ui.checkbox(&mut self.one_click_reactions,
+                                "Показывать быстрые реакции на сообщениях");
                             ui.checkbox(&mut self.collapse_long_messages,
                                 "Сворачивать длинные сообщения");
                             ui.weak("Длинные сообщения показываются кратко до раскрытия; "
@@ -6845,16 +7100,23 @@ impl LiteApp {
                         ("Ctrl+F", "Поиск сообщений"),
                         ("Alt+← / Alt+→", "Назад / вперёд по каналам"),
                         ("Alt+Shift+↓ / ↑", "Следующий / предыдущий непрочитанный канал"),
-                        ("Ctrl+Tab", "Следующий канал"),
-                        ("Ctrl+Shift+Tab", "Предыдущий канал"),
+                        ("Alt+↓ / Ctrl+Tab", "Следующий канал в боковой панели"),
+                        ("Alt+↑ / Ctrl+Shift+Tab", "Предыдущий канал в боковой панели"),
+                        ("Ctrl+Alt+↑ / ↓", "Предыдущая / следующая команда"),
+                        ("Ctrl+Shift+U", "Переключить фильтр непрочитанных"),
+                        ("Ctrl+Shift+A", "Открыть настройки пользователя"),
                         ("Ctrl+J", "Открыть черновики"),
                         ("Ctrl+Shift+D", "Новое личное сообщение"),
                         ("Ctrl+Enter", "Отправить сообщение (всегда)"),
                         ("Enter / Shift+Enter", "Отправка по настройке / новая строка"),
                         ("↑ в пустом редакторе", "Редактировать последнее своё сообщение"),
                         ("Ctrl+B / Ctrl+I", "Жирный / курсив"),
+                        ("Ctrl+U", "Прикрепить файлы к сообщению или ответу"),
+                        ("Ctrl+Alt+K / C / P", "Ссылка / встроенный код / предпросмотр"),
+                        ("Shift+Alt+X", "Зачёркнутый текст"),
+                        ("Shift+Alt+7 / 8 / 9", "Нумерованный список / маркеры / цитата"),
                         ("Ctrl+R", "Обновить сообщения"),
-                        ("F1", "Показать горячие клавиши"),
+                        ("Ctrl+/ или F1", "Показать горячие клавиши"),
                         ("Esc", "Закрыть текущую панель")
                     ] {
                         ui.horizontal(|ui| {
@@ -6871,7 +7133,7 @@ impl LiteApp {
                 .open(&mut open).default_width(520.0).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.heading("Закладки");
-                        if ui.small_button("↻ Обновить").clicked() {
+                        if native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить").clicked() {
                             self.command(Command::LoadBookmarks(self.channel_id.clone()));
                         }
                     });
@@ -6886,7 +7148,7 @@ impl LiteApp {
                         for (position, bookmark) in self.bookmarks.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
                                 let label = format!("{} {}", match bookmark.kind.as_str() {
-                                    "file" => "📎", "board" => "▦", _ => "🔗"
+                                    "file" => "Файл", "board" => "▦", _ => "🔗"
                                 }, bookmark.display_name);
                                 if bookmark.kind == "file" && !bookmark.file_id.is_empty() {
                                     if ui.link(label).clicked() {
@@ -6985,7 +7247,8 @@ impl LiteApp {
         }
         if let Some(post_id) = self.emoji_picker_post.clone() {
             let mut open = true;
-            egui::Window::new("Выбрать реакцию")
+            egui::Window::new(if post_id.starts_with("compose@") { "Вставить эмодзи" } else { "Выбрать реакцию" })
+                .id(egui::Id::new("emoji_picker_window"))
                 .open(&mut open).default_width(500.0).show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.emoji_tab, 0, "Все эмодзи");
@@ -7012,30 +7275,33 @@ impl LiteApp {
                             ("Символы", Some(emojis::Group::Symbols)),
                             ("Флаги", Some(emojis::Group::Flags))
                         ];
+                        let previous_category = self.emoji_category;
                         ui.horizontal_wrapped(|ui| {
                             for (i, (title, _)) in CATEGORIES.iter().enumerate() {
                                 if ui.selectable_label(self.emoji_category == i, *title).clicked() {
                                     self.emoji_category = i;
-                                    self.emoji_visible = 120;
+                                    
                                 }
                             }
                         });
-                        ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
-                            .hint_text("Поиск по названию или shortcode")
-                            .desired_width(f32::INFINITY));
+                        let changed = ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                            .hint_text("Название, :код: или эмодзи")
+                            .desired_width(f32::INFINITY)).changed();
                         let category = CATEGORIES[self.emoji_category.min(9)].1;
-                        let needle = self.emoji_query.trim().to_ascii_lowercase();
+                        let needle = emoji_search_term(&self.emoji_query);
                         // One Unicode metadata iterator; only a small visible window is rendered.
                         let matches: Vec<_> = emojis::iter().filter(|emoji| {
-                            category.is_none_or(|cat| emoji.group() == cat)
-                                && emoji.shortcode().is_some()
-                                && (needle.is_empty()
-                                    || emoji.name().to_ascii_lowercase().contains(&needle)
-                                    || emoji.shortcode().is_some_and(|name| name.contains(&needle)))
-                        }).take(self.emoji_visible).collect();
-                        egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                for emoji in &matches {
+                            picker_emoji_matches(emoji, category, &needle)
+                        }).collect();
+                        if matches.is_empty() { ui.label("Эмодзи не найдены"); }
+                        let step = 41.0 + ui.spacing().item_spacing.x;
+                        let columns = ((ui.available_width() - ui.spacing().scroll.bar_width) / step).floor().max(1.0) as usize;
+                        let mut scroll = egui::ScrollArea::vertical().id_salt("unicode_picker").max_height(330.0);
+                        if changed || previous_category != self.emoji_category { scroll = scroll.vertical_scroll_offset(0.0); }
+                        scroll.show_rows(ui, 39.0, matches.len().div_ceil(columns), |ui, rows| {
+                            for row in rows {
+                            ui.horizontal(|ui| {
+                                for emoji in matches.iter().skip(row * columns).take(columns) {
                                     let Some(shortcode) = emoji.shortcode() else { continue; };
                                     let icon = self.color_emojis.texture(ui.ctx(), emoji.as_str());
                                     let supported = font_support::emoji_supported(ui.ctx(), emoji.as_str());
@@ -7062,51 +7328,61 @@ impl LiteApp {
                                     }
                                 }
                             });
+                            }
                         });
-                        if matches.len() == self.emoji_visible && ui.small_button("Показать ещё").clicked() {
-                            self.emoji_visible = (self.emoji_visible + 120).min(2500);
-                        }
                     } else {
                         ui.label("Эмодзи, добавленные сотрудниками");
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
+                            if ui.add(egui::TextEdit::singleline(&mut self.emoji_query)
                                 .hint_text("Поиск корпоративных эмодзи")
-                                .desired_width(270.0));
-                            if ui.button("Найти").clicked() {
-                                self.command(Command::SearchEmoji(self.emoji_query.clone()));
+                                .desired_width(230.0)).changed() { self.emoji_results.clear(); }
+                            let term = emoji_search_term(&self.emoji_query);
+                            if ui.add_enabled(term.chars().count() >= 2, egui::Button::new("Найти")).clicked() {
+                                self.command(Command::SearchEmoji(term));
                             }
                         });
-                        let page_items: Vec<_> = if self.emoji_query.trim().chars().count() >= 2
-                            && !self.emoji_results.is_empty() {
-                            self.emoji_results.clone()
-                        } else { self.custom_emojis.clone() };
-                        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for emoji in page_items.iter().take(60) {
+                        let searching = emoji_search_term(&self.emoji_query).chars().count() >= 2;
+                        let items = if searching { &self.emoji_results } else { &self.picker_items };
+                        let mut near_end = items.is_empty();
+                        egui::ScrollArea::vertical().id_salt(("custom_picker", searching)).max_height(300.0)
+                            .show_rows(ui, 32.0, items.len(), |ui, rows| {
+                            near_end |= rows.end.saturating_add(4) >= items.len();
+                            for emoji in &items[rows] {
                                 ui.horizontal(|ui| {
+                                    let size = egui::vec2(29.0, 29.0);
                                     if let Some(texture) = self.emoji_texture(&emoji.id, ui.ctx()) {
-                                        ui.image((texture.id(), egui::vec2(29.0, 29.0)));
-                                    } else if self.emoji_image_requested.len() + load_ids.len() < 32
-                                        && self.emoji_needs_asset(&emoji.id) {
-                                        load_ids.push(emoji.id.clone());
+                                        ui.image((texture.id(), size));
+                                    } else {
+                                        ui.allocate_space(size);
+                                        if self.emoji_image_requested.len() + load_ids.len() < 32
+                                            && self.emoji_needs_asset(&emoji.id) { load_ids.push(emoji.id.clone()); }
                                     }
                                     if ui.button(format!(":{}:", emoji.name)).clicked() {
                                         selected = Some(emoji.name.clone());
                                     }
-                                    if !emoji.creator_id.is_empty() {
-                                        let uploader = self.emoji_creators.get(&emoji.creator_id)
-                                            .map(String::as_str).unwrap_or(&emoji.creator_id);
-                                        ui.small(format!("Автор: {}", uploader));
+                                    if let Some(author) = self.emoji_creators.get(&emoji.creator_id) {
+                                        ui.small(author);
                                     }
                                 });
                             }
                         });
+                        if !searching {
+                            if let Some(error) = &self.picker_error {
+                                ui.label(error);
+                                if ui.small_button("Повторить загрузку").clicked() { self.picker_error = None; }
+                            }
+                            if near_end && !self.picker_done && !self.picker_loading && self.picker_error.is_none() {
+                                self.picker_loading = true;
+                                self.command(Command::PickerPage(self.picker_page));
+                            }
+                        }
                     }
                     for id in load_ids {
                         self.queue_emoji_asset(id);
                     }
                     if let Some(name) = selected {
                         if post_id.starts_with("compose@") {
-                            if !self.insert_composer_emoji(&post_id, &name) {
+                            if !self.insert_composer_emoji(ctx, &post_id, &name) {
                                 self.notice = "Переписка изменилась: выбери эмодзи заново".into();
                             }
                         } else {
@@ -7165,8 +7441,7 @@ impl LiteApp {
                         } else {
                             ui.label(format!("Загружено: {loaded}"));
                         }
-                        if ui.add_enabled(!self.followed_loading,
-                            egui::Button::new("↻ Обновить")).clicked() {
+                        if ui.add_enabled_ui(!self.followed_loading, |ui| native_icons::button(ui, UiIcon::Refresh).on_hover_text("Обновить").clicked()).inner {
                             self.followed_loading = true;
                             self.command(Command::LoadFollowedThreads {
                                 team_id: self.followed_team.clone(), page: 0
@@ -7560,7 +7835,10 @@ impl LiteApp {
                             ui.ctx().copy_text(user.id.clone());
                         }
                     });
-                    ui.small(format!("Статус: {}", status));
+                    ui.colored_label(presence_color(&status), presence_label(&status));
+                    if let Some(custom) = user.custom_status.as_ref().filter(|s| s.active()) {
+                        ui.label(custom_status_label(custom));
+                    }
                     if !user.position.is_empty() {
                         ui.label(format!("Должность: {}", user.position));
                     }
@@ -7635,17 +7913,16 @@ impl eframe::App for LiteApp {
             });
             if !dropped.is_empty() { self.queue_attachments(false, dropped); }
         }
+        let mut cycle_reverse = None;
         if self.connected {
-            let (channels, search, dm, reload, escape, next, prev, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
+            let (channels, search, dm, reload, escape, drafts, help, back, forward, unread_next, unread_prev) = ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
                 (
-                    ctrl && i.key_pressed(egui::Key::K),
+                    i.modifiers.matches_exact(egui::Modifiers::CTRL) && i.key_pressed(egui::Key::K),
                     ctrl && i.key_pressed(egui::Key::F),
                     ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
                     ctrl && i.key_pressed(egui::Key::R),
                     i.key_pressed(egui::Key::Escape),
-                    ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab),
-                    ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab),
                     ctrl && i.key_pressed(egui::Key::J),
                     i.key_pressed(egui::Key::F1),
                     i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
@@ -7658,8 +7935,43 @@ impl eframe::App for LiteApp {
             if forward { self.go_forward(); }
             if unread_next { self.jump_unread_channel(false); }
             if unread_prev { self.jump_unread_channel(true); }
-            if next { self.cycle_channel(false); }
-            if prev { self.cycle_channel(true); }
+            if !self.quick_switch_open && !self.user_settings_open && self.open_post_menu.is_none() {
+                use egui::{Key, Modifiers};
+                // Consume these before TextEdit and the quick switcher see the same keys.
+                let pressed = |mods: Modifiers, key| ctx.input_mut(|i| {
+                    let mut pressed = false;
+                    i.events.retain(|event| {
+                        if let egui::Event::Key { key: actual, pressed: true, repeat, modifiers, .. } = event {
+                            if *actual == key && modifiers.matches_exact(mods) {
+                                pressed |= !*repeat;
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    pressed
+                });
+                if pressed(Modifiers::ALT, Key::ArrowDown) || pressed(Modifiers::CTRL, Key::Tab) {
+                    cycle_reverse = Some(false);
+                } else if pressed(Modifiers::ALT, Key::ArrowUp)
+                    || pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                    cycle_reverse = Some(true);
+                }
+                let team_keys = Modifiers::CTRL | Modifiers::ALT;
+                let team_reverse = if pressed(team_keys, Key::ArrowUp) { Some(true) }
+                    else if pressed(team_keys, Key::ArrowDown) { Some(false) } else { None };
+                if let Some(reverse) = team_reverse {
+                    let current = self.teams.iter().position(|t| t.id == self.team_id);
+                    if let Some(index) = adjacent_index(self.teams.len(), current, reverse) {
+                        self.select_sidebar_team(self.teams[index].id.clone());
+                    }
+                }
+                if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::U) {
+                    self.unread_only = !self.unread_only;
+                }
+                if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::A) { self.open_user_settings(); }
+                if pressed(Modifiers::CTRL, Key::Slash) { self.shortcuts_open = !self.shortcuts_open; }
+            }
             if drafts { self.draft_browser_open = true; }
             if help { self.shortcuts_open = !self.shortcuts_open; }
             if channels {
@@ -7772,7 +8084,7 @@ impl eframe::App for LiteApp {
         }
         if self.connected {
             self.top_bar(ctx);
-            self.sidebar(ctx);
+            self.sidebar(ctx, cycle_reverse);
             self.right(ctx);
             self.center(ctx);
             self.overlays(ctx);
@@ -7955,11 +8267,12 @@ mod tests {
         let mut text = "Начало конец".to_owned();
         let cursor = super::insert_markdown_at_selection(&mut text, 7, 7,
             "**жирный текст**").unwrap();
-        assert_eq!(text, "Начало **жирный текст**конец");
-        assert_eq!(cursor, 23);
+        assert_eq!(text, "Начало ****конец");
+        assert_eq!(cursor, 9..9);
         let mut text = "Привет мир".to_owned();
-        super::insert_markdown_at_selection(&mut text, 7, 10,
+        let url = super::insert_markdown_at_selection(&mut text, 7, 10,
             "[ссылка](https://)").unwrap();
+        assert_eq!(text.chars().skip(url.start).take(url.len()).collect::<String>(), "https://");
         assert_eq!(text, "Привет [мир](https://)");
         let mut text = "🚀первый\nвторой".to_owned();
         let len = text.chars().count();
@@ -7968,6 +8281,79 @@ mod tests {
         assert_eq!(text, "> 🚀первый\n> второй");
         let mut text = "А Б".to_owned();
         assert!(super::insert_markdown_at_selection(&mut text, 100, 101, "*x*").is_none());
+    }
+
+    #[test]
+    fn heading_toggles_and_editor_shortcuts_require_exact_modifiers() {
+        use eframe::egui::{Key, Modifiers};
+        use super::{editor_binding, EditorShortcut};
+        let mut text = "до\n🚀тема\nпункт".to_owned();
+        let end = text.chars().count();
+        let range = super::insert_markdown_at_selection(&mut text, 3, end, "### ").unwrap();
+        assert_eq!(text, "до\n### 🚀тема\n### пункт");
+        super::insert_markdown_at_selection(&mut text, range.start, range.end, "### ").unwrap();
+        assert_eq!(text, "до\n🚀тема\nпункт");
+        assert_eq!(editor_binding(Key::K, Modifiers::CTRL), None);
+        assert_eq!(editor_binding(Key::K, Modifiers::CTRL | Modifiers::ALT),
+            Some(EditorShortcut::Format("[ссылка](https://)")));
+        assert_eq!(editor_binding(Key::P, Modifiers::CTRL | Modifiers::ALT), Some(EditorShortcut::Preview));
+        assert_eq!(editor_binding(Key::Num7, Modifiers::SHIFT | Modifiers::ALT),
+            Some(EditorShortcut::Format("\n1. пункт списка")));
+    }
+
+    #[test]
+    fn composer_keeps_send_below_wrapped_controls_in_both_panes() {
+        use eframe::egui::{self, pos2, vec2};
+        for (width, thread) in [(230.0, true), (320.0, true), (630.0, false)] {
+            let ctx = egui::Context::default();
+            let mut rects = None;
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let panel = ui.available_rect_before_wrap();
+                        super::composer_dock(ui, thread, |ui| {
+                            let editor = ui.text_edit_multiline(&mut String::new()).rect;
+                            let tools = ui.horizontal_wrapped(|ui| {
+                                for label in ["B", "I", "S", "{}", "1.", "Цитата", "Ссылка",
+                                    "Блок кода", "Предпросмотр", "Скриншот", "Эмодзи"] {
+                                    let _ = ui.small_button(label);
+                                }
+                            }).response.rect;
+                            let send = super::send_button(ui, true, egui::Color32::GRAY, true).rect;
+                            rects = Some((panel, editor, tools, send));
+                        });
+                    });
+                });
+            }
+            let (panel, editor, tools, send) = rects.unwrap();
+            assert!(editor.bottom() <= tools.top() && tools.bottom() <= send.top());
+            assert!(panel.contains_rect(send), "{width}: {send:?} outside {panel:?}");
+        }
+    }
+
+    #[test]
+    fn lists_toggle_whole_lines_and_preserve_unicode_selection() {
+        let mut text = "до\n  🚀раз\n  два\nпосле".to_owned();
+        let before = text.clone();
+        let selected = 6..16;
+        let formatted = super::insert_markdown_at_selection(&mut text, selected.start, selected.end,
+            "\n1. пункт списка").unwrap();
+        assert_eq!(text, "до\n  1. 🚀раз\n  2. два\nпосле");
+        let restored = super::insert_markdown_at_selection(&mut text, formatted.start, formatted.end,
+            "\n1. пункт списка").unwrap();
+        assert_eq!(text, before);
+        assert_eq!(restored, selected);
+
+        let mut text = "тест\n- один\n- два".to_string();
+        super::insert_markdown_at_selection(&mut text, 5, 17, "\n1. пункт списка").unwrap();
+        assert_eq!(text, "тест\n1. один\n2. два");
+        let mut text = String::new();
+        let caret = super::insert_markdown_at_selection(&mut text, 0, 0, "\n1. пункт списка").unwrap();
+        assert_eq!((text.as_str(), caret), ("1. ", 3..3));
     }
 
     #[test]
@@ -7990,12 +8376,32 @@ mod tests {
     }
 
     #[test]
-    fn markdown_toolbar_inserts_snippets() {
-        let mut text = "Готово".to_string();
-        super::append_markdown_snippet(&mut text, "**важно**");
-        assert_eq!(text, "Готово **важно**");
-        super::append_markdown_snippet(&mut text, "\n- пункт");
-        assert!(text.ends_with("\n- пункт"));
+    fn picker_search_uses_aliases_and_searches_across_categories() {
+        let thumb = emojis::get("👍").unwrap();
+        let flags = Some(emojis::Group::Flags);
+        for query in [" :Thumbsup: ", ":+1:", "👍"] {
+            assert!(super::picker_emoji_matches(thumb, flags, &super::emoji_search_term(query)));
+        }
+        assert!(!super::picker_emoji_matches(thumb, flags, ""));
+        assert!(!super::picker_emoji_matches(thumb, flags, "rocket"));
+    }
+
+    #[test]
+    fn picker_emoji_replaces_selection_and_keeps_typing_position() {
+        use egui::text::{CCursor, CCursorRange};
+        let ctx = egui::Context::default();
+        let id = super::composer_editor_id(true);
+        let mut draft = String::from("Я🙂тут!");
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(5), CCursor::new(2))));
+        state.store(&ctx, id);
+        super::format_editor_markdown(&ctx, id, &mut draft, &super::emoji_for_message("rocket"));
+        assert_eq!(draft, "Я🙂🚀!");
+        super::format_editor_markdown(&ctx, id, &mut draft, &super::emoji_for_message("team_wave"));
+        assert_eq!(draft, "Я🙂🚀:team_wave:!");
+        let mut channel = String::from("Канал");
+        super::format_editor_markdown(&ctx, super::composer_editor_id(false), &mut channel, "🚀");
+        assert_eq!(channel, "Канал🚀");
     }
 
     #[test]
@@ -8191,6 +8597,18 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_navigation_wraps_and_handles_a_hidden_selection() {
+        use super::adjacent_index;
+        assert_eq!(adjacent_index(0, None, false), None);
+        assert_eq!(adjacent_index(3, None, false), Some(0));
+        assert_eq!(adjacent_index(3, None, true), Some(2));
+        assert_eq!(adjacent_index(3, Some(2), false), Some(0));
+        assert_eq!(adjacent_index(3, Some(0), true), Some(2));
+        assert_eq!(adjacent_index(3, Some(2), true), Some(1));
+        assert_eq!(adjacent_index(1, Some(0), false), Some(0));
+    }
+
+    #[test]
     fn unread_channel_navigation_wraps_and_skips_read_channels() {
         let order = vec!["alpha".to_string(), "bravo".to_string(),
             "charlie".to_string(), "delta".to_string()];
@@ -8248,3 +8666,4 @@ mod tests {
         assert!(is_visible(&ch, "a", "gen", false, false, &HashMap::new(), "me"));
     }
 }
+
