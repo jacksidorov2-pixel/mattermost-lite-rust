@@ -1433,9 +1433,10 @@ impl LiteApp {
         let clicks = self.notification_click_tx.clone();
         let listeners = Arc::clone(&self.notification_listeners);
         std::thread::spawn(move || {
-            let outcome = notify_rust::Notification::new()
-                .app_id(crate::windows_identity::APP_ID)
-                .summary(&title).body(&message)
+            let mut notification = notify_rust::Notification::new();
+            #[cfg(windows)]
+            notification.app_id(crate::windows_identity::APP_ID);
+            let outcome = notification.summary(&title).body(&message)
                 .show();
             match outcome {
                 Ok(handle) => {
@@ -8399,6 +8400,7 @@ mod tests {
 
     #[test]
     fn picker_emoji_replaces_selection_and_keeps_typing_position() {
+        use eframe::egui;
         use egui::text::{CCursor, CCursorRange};
         let ctx = egui::Context::default();
         let id = super::composer_editor_id(true);
