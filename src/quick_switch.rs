@@ -10,18 +10,25 @@ pub struct SwitchResult {
     pub kind: &'static str,
     pub unread: bool,
     pub favorite: bool,
+    pub mentions: i64,
+    pub last_viewed_at: i64,
     score: i32,
     last_post_at: i64,
 }
 
 fn match_score(candidate: &str, query: &str) -> Option<i32> {
     if query.is_empty() { return Some(0); }
-    let candidate = candidate.to_lowercase();
+    let candidate = candidate.trim_start_matches(['#', '@']).trim_start().to_lowercase();
     if candidate == query { return Some(1_000); }
     if candidate.starts_with(query) { return Some(850); }
     if let Some(position) = candidate.find(query) {
         return Some(if candidate[..position].chars().last()
             .is_none_or(|ch| !ch.is_alphanumeric()) { 720 } else { 600 });
+    }
+    let mut terms = query.split(|ch: char| ch.is_whitespace() || ch == ',').filter(|s| !s.is_empty());
+    if let (Some(first), Some(second)) = (terms.next(), terms.next()) {
+        return (candidate.contains(first) && candidate.contains(second)
+            && terms.all(|term| candidate.contains(term))).then_some(500);
     }
     // Subsequence matching helps with abbreviations such as "secops".
     let mut remaining = candidate.chars();
@@ -44,8 +51,12 @@ pub fn search(channels: &[Channel], users: &HashMap<String, String>,
         let title = channel.label(users, my_id);
         let Some(score) = match_score(&title, &query)
             .max(match_score(&channel.name, &query)) else { continue };
-        let unread = membership.get(&channel.id).is_some_and(|member|
-            member.mention_count > 0 || channel.total_msg_count > member.msg_count);
+        let member = membership.get(&channel.id);
+        let mentions = member.map_or(0, |m| m.mention_count.max(0));
+        let unread = member.is_some_and(|m| mentions > 0 ||
+            (channel.total_msg_count > m.msg_count &&
+             !m.notify_props.get("mark_unread").is_some_and(|mode| mode == "mention")));
+        let last_viewed_at = member.map_or(0, |m| m.last_viewed_at);
         let kind = match channel.kind.as_str() {
             "D" => "Личное сообщение",
             "G" => "Групповой диалог",
@@ -53,7 +64,7 @@ pub fn search(channels: &[Channel], users: &HashMap<String, String>,
             _ => "Канал",
         };
         results.push(SwitchResult {
-            id: channel.id.clone(), title, kind, unread,
+            id: channel.id.clone(), title, kind, unread, mentions, last_viewed_at,
             favorite: favorites.contains(&channel.id),
             score, last_post_at: channel.last_post_at,
         });
@@ -61,6 +72,7 @@ pub fn search(channels: &[Channel], users: &HashMap<String, String>,
     // Relevance first, then unread/favorites/recency. No extra server calls.
     results.sort_by(|a, b| b.score.cmp(&a.score)
         .then_with(|| b.unread.cmp(&a.unread))
+        .then_with(|| b.last_viewed_at.cmp(&a.last_viewed_at))
         .then_with(|| b.favorite.cmp(&a.favorite))
         .then_with(|| b.last_post_at.cmp(&a.last_post_at))
         .then_with(|| a.title.cmp(&b.title)));
@@ -95,6 +107,25 @@ mod tests {
         assert_eq!(lookup("@алиса")[0].id, "dm");
         assert!(lookup("archive").is_empty());
         assert!(lookup("xyz").is_empty());
+    }
+
+    #[test]
+    fn switcher_matches_reordered_group_members_and_ranks_recent_visits() {
+        assert!(match_score("# Алиса, Борис", "борис алиса").is_some());
+        assert!(match_score("# Алиса, Борис", "борис иван").is_none());
+        let mut channels = vec![channel("recent", "recent", "O", "t"),
+            channel("active", "active", "O", "t")];
+        channels[1].last_post_at = 999;
+        channels[1].total_msg_count = 42;
+        let member = |id: &str, viewed| ChannelMember {
+            channel_id: id.into(), user_id: "me".into(), msg_count: 0, mention_count: 0,
+            last_viewed_at: viewed, notify_props: HashMap::from([("mark_unread".into(), "mention".into())]),
+        };
+        let members = HashMap::from([("recent".into(), member("recent", 2)),
+            ("active".into(), member("active", 1))]);
+        let result = search(&channels, &HashMap::new(), "me", "t", "", &HashSet::new(), &members, 12);
+        assert_eq!(result[0].id, "recent");
+        assert!(!result[1].unread);
     }
 
     #[test]
