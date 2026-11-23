@@ -3,6 +3,21 @@
 use std::collections::{HashMap, HashSet};
 use crate::model::{Channel, ChannelMember};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchScope { All, Conversations, Channels }
+
+fn scoped_query(raw: &str) -> (SwitchScope, String) {
+    let raw = raw.trim();
+    let (scope, query) = if let Some(query) = raw.strip_prefix('@') {
+        (SwitchScope::Conversations, query)
+    } else if let Some(query) = raw.strip_prefix('#') {
+        (SwitchScope::Channels, query)
+    } else {
+        (SwitchScope::All, raw)
+    };
+    (scope, query.trim().to_lowercase().chars().take(120).collect())
+}
+
 #[derive(Clone, Debug)]
 pub struct SwitchResult {
     pub id: String,
@@ -40,10 +55,16 @@ pub fn search(channels: &[Channel], users: &HashMap<String, String>,
     my_id: &str, team_id: &str, query: &str,
     favorites: &HashSet<String>, membership: &HashMap<String, ChannelMember>,
     limit: usize) -> Vec<SwitchResult> {
-    let query = query.trim().trim_start_matches(|ch: char| ch == '#' || ch == '@').trim()
-        .to_lowercase().chars().take(120).collect::<String>();
+    // Match the official quick-switch mental model: @ limits to DMs/group DMs,
+    // # limits to channels. Unprefixed queries search both without extra API calls.
+    let (scope, query) = scoped_query(query);
     let mut results = Vec::new();
     for channel in channels {
+        match scope {
+            SwitchScope::Conversations if !matches!(channel.kind.as_str(), "D" | "G") => continue,
+            SwitchScope::Channels if !matches!(channel.kind.as_str(), "O" | "P") => continue,
+            _ => {}
+        }
         if !team_id.is_empty() && channel.team_id != team_id
             && !matches!(channel.kind.as_str(), "D" | "G") {
             continue;
@@ -126,6 +147,36 @@ mod tests {
         let result = search(&channels, &HashMap::new(), "me", "t", "", &HashSet::new(), &members, 12);
         assert_eq!(result[0].id, "recent");
         assert!(!result[1].unread);
+    }
+
+    #[test]
+    fn typed_prefixes_keep_channels_and_conversations_separate() {
+        let channels = vec![
+            channel("alice-channel", "alice", "O", "current"),
+            channel("alice-private", "alice-private", "P", "current"),
+            channel("alice-dm", "me__alice", "D", ""),
+            channel("group", "project-alice", "G", ""),
+            channel("other-team", "archive", "O", "other"),
+        ];
+        let users = HashMap::from([("alice".into(), "Алиса".into())]);
+        let favorites = HashSet::new();
+        let members = HashMap::new();
+        let lookup = |query| search(&channels, &users, "me", "current", query,
+            &favorites, &members, 20);
+
+        let channels_only = lookup(" #alice ");
+        assert_eq!(channels_only.len(), 2);
+        assert!(channels_only.iter().all(|result| result.kind.contains("канал")));
+        let conversations_only = lookup("@alice");
+        assert_eq!(conversations_only.len(), 2);
+        assert!(conversations_only.iter().all(|result|
+            matches!(result.kind, "Личное сообщение" | "Групповой диалог")));
+        assert_eq!(lookup("@").len(), 2);
+        assert_eq!(lookup("#").len(), 2);
+        assert!(lookup("#archive").is_empty());
+        assert_eq!(scoped_query(" @ АЛИСА "),
+            (SwitchScope::Conversations, "алиса".to_owned()));
+        assert_eq!(lookup("alice").len(), 4);
     }
 
     #[test]
