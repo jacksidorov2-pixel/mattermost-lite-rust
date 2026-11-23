@@ -6494,7 +6494,7 @@ impl LiteApp {
                 ui.add(egui::TextEdit::singleline(&mut self.quick_switch_query)
                     .id(egui::Id::new("quick_switch_query"))
                     .desired_width(f32::INFINITY)
-                    .hint_text("Канал, имя участника или часть названия…"));
+                    .hint_text("# — канал, @ — личный диалог, либо название…"));
                 if before != self.quick_switch_query { self.quick_switch_selected = 0; }
                 let candidates = crate::quick_switch::search(&self.channels, &self.users,
                     &self.my_id, &self.team_id, &self.quick_switch_query,
@@ -6525,7 +6525,13 @@ impl LiteApp {
                 }
                 ui.add_space(4.0);
                 if candidates.is_empty() {
-                    ui.weak("Совпадений среди доступных диалогов и каналов нет.");
+                    ui.weak(if self.quick_switch_query.trim().starts_with('@') {
+                        "Личных и групповых диалогов с таким именем не найдено."
+                    } else if self.quick_switch_query.trim().starts_with('#') {
+                        "Каналов с таким названием не найдено."
+                    } else {
+                        "Совпадений среди доступных диалогов и каналов нет."
+                    });
                 } else {
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         let mut previous_section = "";
@@ -6553,7 +6559,7 @@ impl LiteApp {
                     });
                 }
                 ui.add_space(6.0);
-                ui.small("↑/↓ — выбрать   ·   Enter — перейти   ·   Esc — закрыть");
+                ui.small("# каналы · @ диалоги · ↑/↓ выбрать · Enter перейти · Esc закрыть");
             });
         self.quick_switch_open = open;
         if let Some(channel_id) = navigate_to {
