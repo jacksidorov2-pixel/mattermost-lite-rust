@@ -166,7 +166,8 @@ mod tests {
 
         let channels_only = lookup(" #alice ");
         assert_eq!(channels_only.len(), 2);
-        assert!(channels_only.iter().all(|result| result.kind.contains("канал")));
+        assert!(channels_only.iter().all(|result|
+            matches!(result.kind, "Канал" | "Приватный канал")));
         let conversations_only = lookup("@alice");
         assert_eq!(conversations_only.len(), 2);
         assert!(conversations_only.iter().all(|result|
