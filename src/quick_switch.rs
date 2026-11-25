@@ -31,6 +31,12 @@ pub struct SwitchResult {
     last_post_at: i64,
 }
 
+pub fn threads_match(query: &str) -> bool {
+    let term = query.trim().to_lowercase();
+    !term.is_empty() && ["отслеживаемые обсуждения", "треды", "threads"]
+        .iter().any(|name| name.starts_with(&term) || name.split_whitespace().any(|word| word.starts_with(&term)))
+}
+
 fn match_score(candidate: &str, query: &str) -> Option<i32> {
     if query.is_empty() { return Some(0); }
     let candidate = candidate.trim_start_matches(['#', '@']).trim_start().to_lowercase();
@@ -104,6 +110,12 @@ pub fn search(channels: &[Channel], users: &HashMap<String, String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn threads_are_searchable_without_shadowing_channel_filters() {
+        for query in [" Обсуж ", "Тре", "threads"] { assert!(threads_match(query)); }
+        for query in ["", "@threads", "#обсуждения", "security"] { assert!(!threads_match(query)); }
+    }
+
     fn channel(id: &str, title: &str, kind: &str, team: &str) -> Channel {
         Channel {
             id: id.into(), name: title.into(), display_name: title.into(),

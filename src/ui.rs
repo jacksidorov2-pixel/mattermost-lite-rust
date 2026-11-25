@@ -4029,20 +4029,7 @@ impl LiteApp {
                             ui.close_menu();
                         }
                         if ui.button("Отслеживаемые треды").clicked() {
-                            let team_id = if self.team_id.is_empty() {
-                                self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
-                            } else { self.team_id.clone() };
-                            if !team_id.is_empty() {
-                                self.followed_team = team_id.clone();
-                                self.followed_open = true;
-                                self.followed_threads.clear();
-                                self.followed_roots.clear();
-                                self.followed_page = 0;
-                                self.followed_total = 0;
-                                self.followed_has_more = false;
-                                self.followed_loading = true;
-                                self.command(Command::LoadFollowedThreads { team_id, page: 0 });
-                            } else { self.notice = "Сначала выбери команду".into(); }
+                            self.open_followed_threads();
                             ui.close_menu();
                         }
                         ui.separator();
@@ -6479,9 +6466,27 @@ impl LiteApp {
         self.user_settings_open &= opened;
     }
 
+    fn open_followed_threads(&mut self) {
+        let team_id = if self.team_id.is_empty() {
+            self.teams.first().map(|t| t.id.clone()).unwrap_or_default()
+        } else { self.team_id.clone() };
+        if !team_id.is_empty() {
+            self.followed_team = team_id.clone();
+            self.followed_open = true;
+            self.followed_threads.clear();
+            self.followed_roots.clear();
+            self.followed_page = 0;
+            self.followed_total = 0;
+            self.followed_has_more = false;
+            self.followed_loading = true;
+            self.command(Command::LoadFollowedThreads { team_id, page: 0 });
+        } else { self.notice = "Сначала выбери команду".into(); }
+    }
+
     fn quick_switch_dialog(&mut self, ctx: &egui::Context) {
         if !self.quick_switch_open { return; }
         let mut open = true;
+        let mut open_threads = false;
         let mut navigate_to: Option<String> = None;
         egui::Window::new("Быстрый переход · Ctrl+K")
             .id(egui::Id::new("quick_switch_window"))
@@ -6499,8 +6504,11 @@ impl LiteApp {
                 let candidates = crate::quick_switch::search(&self.channels, &self.users,
                     &self.my_id, &self.team_id, &self.quick_switch_query,
                     &self.favorites, &self.membership, 12);
+                let show_threads = (!self.team_id.is_empty() || !self.teams.is_empty())
+                    && crate::quick_switch::threads_match(&self.quick_switch_query);
+                let count = candidates.len() + usize::from(show_threads);
                 self.quick_switch_selected = self.quick_switch_selected
-                    .min(candidates.len().saturating_sub(1));
+                    .min(count.saturating_sub(1));
                 // The focused text field may consume arrows/Enter in processed input.
                 let (up, down, enter) = ui.input(|input| {
                     let pressed = |key| input.raw.events.iter().any(|event|
@@ -6511,20 +6519,24 @@ impl LiteApp {
                      pressed(egui::Key::ArrowDown),
                      pressed(egui::Key::Enter))
                 });
-                if !candidates.is_empty() {
+                if count > 0 {
                     if down {
                         self.quick_switch_selected =
-                            (self.quick_switch_selected + 1) % candidates.len();
+                            (self.quick_switch_selected + 1) % count;
                     } else if up {
                         self.quick_switch_selected =
-                            (self.quick_switch_selected + candidates.len() - 1) % candidates.len();
+                            (self.quick_switch_selected + count - 1) % count;
                     }
                     if enter {
-                        navigate_to = Some(candidates[self.quick_switch_selected].id.clone());
+                        if show_threads && self.quick_switch_selected == 0 {
+                            open_threads = true;
+                        } else {
+                            navigate_to = Some(candidates[self.quick_switch_selected - usize::from(show_threads)].id.clone());
+                        }
                     }
                 }
                 ui.add_space(4.0);
-                if candidates.is_empty() {
+                if count == 0 {
                     ui.weak(if self.quick_switch_query.trim().starts_with('@') {
                         "Личных и групповых диалогов с таким именем не найдено."
                     } else if self.quick_switch_query.trim().starts_with('#') {
@@ -6534,8 +6546,16 @@ impl LiteApp {
                     });
                 } else {
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        if show_threads {
+                            let row = ui.selectable_label(self.quick_switch_selected == 0, "Отслеживаемые обсуждения");
+                            if row.clicked() { open_threads = true; }
+                            if (up || down) && self.quick_switch_selected == 0 {
+                                row.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
                         let mut previous_section = "";
                         for (index, item) in candidates.iter().enumerate() {
+                            let index = index + usize::from(show_threads);
                             if self.quick_switch_query.trim().is_empty() {
                                 let section = if item.unread { "Непрочитанные" }
                                     else if item.last_viewed_at > 0 { "Недавно открытые" }
@@ -6562,11 +6582,12 @@ impl LiteApp {
                 ui.small("# каналы · @ диалоги · ↑/↓ выбрать · Enter перейти · Esc закрыть");
             });
         self.quick_switch_open = open;
-        if let Some(channel_id) = navigate_to {
+        if open_threads || navigate_to.is_some() {
             self.quick_switch_open = false;
             self.quick_switch_query.clear();
             self.quick_switch_selected = 0;
-            self.open_channel(channel_id);
+            if open_threads { self.open_followed_threads(); }
+            else if let Some(channel_id) = navigate_to { self.open_channel(channel_id); }
         }
     }
 
