@@ -24,5 +24,10 @@ No SSO requirement, no server administrator access, no Electron, preserve sessio
 ### v0.57
 Native cross-category drag/drop in editable categories supports row-relative positioning and category-header drop (append); status is refreshed from the server after successful PUT. Favorites, managed categories and cross-team drops are not writable drag targets. Sidebar compact-menu layout aligned with upstream category/action affordances. This remains a Rust implementation and not a React/CSS copy.
 
+### v0.72
+- Быстрый переход `Ctrl+K` понимает префиксы: `#` показывает только доступные каналы текущей команды, `@` — только доступные личные и групповые диалоги. Без префикса поиск по-прежнему общий.
+- Фильтрация выполняется в памяти по уже загруженным каналам, без дополнительного API, хранения текста поисков и раскрытия других команд. Добавлены регрессионные тесты Unicode, обоих типов каналов, ЛС/групповых чатов и ограничения по командам.
+- Полноценный поиск пользователей вне существующих диалогов и глобальный поиск каналов не входят в этот этап. CI Windows должен подтвердить компиляцию до слияния PR.
+
 ### v0.59
 Native post action toolbar is pinned while an emoji or More menu is open, even after pointer leaves message hitbox; pins clear on outside-click/menu-close, channel/thread navigation and logout. Hovering the toolbar itself is supported. Added bounded **Quote in thread** action with thread draft preservation using the existing private draft store, no new REST APIs.

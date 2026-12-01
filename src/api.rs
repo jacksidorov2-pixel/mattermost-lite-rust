@@ -843,6 +843,7 @@ impl Api {
         if !crate::message_forward::forwardable_target(&source, &target) {
             bail!("Недоступный или совпадающий с исходным канал назначения");
         }
+        self.channel_my_member(target_channel_id)?;
         let author = if safe_file_id(&post.user_id).is_ok() {
             self.get::<User>(&format!("/users/{}", post.user_id))
                 .ok().map(|user| user.label())
