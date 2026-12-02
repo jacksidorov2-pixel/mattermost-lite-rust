@@ -3103,6 +3103,12 @@ impl LiteApp {
         let author = if self.search_only_me {
             self.my_handle.as_str()
         } else { self.search_from_user.trim() };
+        if (self.search_only_channel && current_channel.is_empty())
+            || (self.search_only_me && author.is_empty()) {
+            self.search_filter_error = "Выбранный фильтр недоступен: открой канал или дождись загрузки профиля.".into();
+            self.search_filters_open = true;
+            return;
+        }
         let facets = crate::advanced_search::SearchFacets {
             author: (!author.is_empty()).then_some(author),
             channel: (!current_channel.is_empty()).then_some(current_channel),
@@ -3124,6 +3130,8 @@ impl LiteApp {
             }
         };
         self.active_search_query = terms.clone();
+        self.saved_view = false; self.pinned_view = false;
+        self.search_posts.clear();
         self.search_open = true; self.search_loading = true;
         self.switch_thread(String::new());
         self.command(Command::Search(terms));
@@ -5860,10 +5868,17 @@ impl LiteApp {
                         ui.label(RichText::new(format!("Запрос: {}", self.active_search_query)).color(self.theme_palette.role(MUTED)));
                     }
                     ui.separator();
-                    if self.search_loading { ui.spinner(); }
+                    if self.search_loading {
+                        ui.spinner();
+                    } else if self.search_posts.is_empty() {
+                        ui.weak("Нет результатов");
+                    } else {
+                        ui.weak(format!("Сообщений: {}", self.search_posts.len()));
+                    }
                     let mut action = None;
+                    let mut requested_files = Vec::<String>::new();
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for p in &self.search_posts {
+                        for p in self.search_posts.iter().filter(|_| !self.search_loading) {
                             let author = self.users.get(&p.user_id)
                                 .map(String::as_str).unwrap_or("Участник");
                             let channel = self.channels.iter().find(|ch| ch.id == p.channel_id)
@@ -5874,6 +5889,38 @@ impl LiteApp {
                                 "" 
                             } else { &self.search_text };
                             ui.label(highlighted_snippet(&p.message, query));
+                            if p.delete_at == 0 {
+                                for id in crate::advanced_search::result_attachment_ids(&p.file_ids) {
+                                    let card = ui.push_id((p.id.as_str(), id), |ui| {
+                                        ui.group(|ui| {
+                                            if let Some(info) = self.file_infos.get(id) {
+                                                ui.label(RichText::new(info.display_name()).strong());
+                                                ui.weak(info.display_size());
+                                            } else if self.missing_files.get(id)
+                                                .is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+                                                ui.weak("Сведения о вложении недоступны");
+                                            } else {
+                                                ui.weak("Вложение · загрузка сведений");
+                                            }
+                                            if ui.small_button("Скачать файл").clicked() {
+                                                action = Some(Action::File(id.to_owned()));
+                                            }
+                                        });
+                                    });
+                                    if ui.is_rect_visible(card.response.rect)
+                                        && requested_files.len() < 24
+                                        && !self.file_infos.contains_key(id)
+                                        && !self.file_requests.contains(id)
+                                        && !self.missing_files.get(id)
+                                            .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+                                        && !requested_files.iter().any(|queued| queued == id) {
+                                        requested_files.push(id.to_owned());
+                                    }
+                                }
+                                if p.file_ids.len() > 8 {
+                                    ui.weak("Остальные вложения доступны в исходном сообщении.");
+                                }
+                            }
                             if ui.small_button("Перейти к сообщению").clicked() {
                                 action = Some(if p.root_id.is_empty() {
                                     Action::Jump(p.channel_id.clone(), p.id.clone())
@@ -5888,6 +5935,12 @@ impl LiteApp {
                             ui.separator();
                         }
                     });
+                    for id in requested_files {
+                        if self.file_requests.len() >= 24 { break; }
+                        if self.file_requests.insert(id.clone()) {
+                            self.command(Command::LoadFileInfo(id));
+                        }
+                    }
                     if let Some(action) = action { self.act(action); }
                 } else {
                     let mut follow_action = None;

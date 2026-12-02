@@ -35,6 +35,18 @@ fn safe_date(input: &str) -> Result<Option<NaiveDate>, String> {
     Ok(Some(date))
 }
 
+/// Show a bounded set of unique attachments in each search result.
+pub fn result_attachment_ids(file_ids: &[String]) -> Vec<&str> {
+    let mut ids = Vec::new();
+    for id in file_ids {
+        let id = id.as_str();
+        if id.is_empty() || ids.contains(&id) { continue; }
+        ids.push(id);
+        if ids.len() == 8 { break; }
+    }
+    ids
+}
+
 /// Invalid user-controlled facets fail closed rather than being appended raw
 /// (which could inject extra operators into an unrelated author/channel).
 /// Manually typed advanced search syntax in text is still supported.
@@ -79,6 +91,16 @@ pub fn build_search_query(text: &str, facets: SearchFacets<'_>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_result_attachments_are_unique_and_bounded() {
+        let mut files = vec![String::new(), "first".into(), "first".into()];
+        files.extend((0..12).map(|i| format!("file-{i}")));
+        let ids = result_attachment_ids(&files);
+        assert_eq!(ids.len(), 8);
+        assert_eq!(ids[0], "first");
+        assert_eq!(ids[7], "file-6");
+        assert!(result_attachment_ids(&[]).is_empty());
+    }
     #[test]
     fn preserves_exact_phrases_and_combines_supported_filters() {
         let query = build_search_query(

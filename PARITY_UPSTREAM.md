@@ -12,7 +12,7 @@ Official reference: https://github.com/mattermost/mattermost — relevant UI sou
 | `components/post_view/interactive_messages` | Slash commands and ephemeral replies | Button/selection actions, signed callbacks, plugin dialogs |
 | `components/forward_post_modal` | Text forward to different channels/DMs | Rich destination UX, attachments, inline forwarded presentation |
 | `components/user_settings` | Local appearance and notification settings, profile | Full remote advanced, sidebar, push and security preferences |
-| `components/post_view/file_attachment` | File cards, image preview, upload and downloads | Audio/video, galleries, file search and richer previews |
+| `components/post_view/file_attachment` | File cards, image preview, upload and downloads; file metadata and download actions in search results (v0.73) | Dedicated filename/content search, audio/video, galleries and richer previews |
 | `components/post_view/new_message_separator` | v0.56 server-last-view unread divider and initial scroll | Additional actions and exact animation |
 | `components/post_view/post_list_virtualized` | Bounded incremental pagination | Native virtualized row layout with stable scroll anchors |
 | `components/emoji_picker` | Standard/custom emoji and reactions | Complete variants, GIF timing, exact baseline and grid parity |
@@ -31,3 +31,9 @@ Native cross-category drag/drop in editable categories supports row-relative pos
 
 ### v0.59
 Native post action toolbar is pinned while an emoji or More menu is open, even after pointer leaves message hitbox; pins clear on outside-click/menu-close, channel/thread navigation and logout. Hovering the toolbar itself is supported. Added bounded **Quote in thread** action with thread draft preservation using the existing private draft store, no new REST APIs.
+
+### v0.73 — вложения в результатах поиска
+- Для результатов обычного поиска, сохранённых и закреплённых сообщений отображаются до восьми уникальных вложений на сообщение: имя, размер, скачивание по действующему авторизованному API. Остальные доступны в исходном сообщении.
+- Метаданные запрашиваются асинхронно только для видимых карточек, с существующим общим лимитом 24 запросов, кешем на 100 файлов и паузой повторов при ошибке. Нет новых зависимостей или автоматического скачивания файла.
+- Поиск не оставляет прежние результаты при запуске нового запроса и не сбрасывает молча выбранный фильтр, если канал/профиль ещё не загружен.
+- Добавлен тест дедупликации и ограничения вложений. Это поиск сообщений с файлами, не отдельный серверный поиск по имени/содержимому файла. Windows CI для этой ревизии ещё не запущен.

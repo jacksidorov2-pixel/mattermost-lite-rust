@@ -280,3 +280,10 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 
 ### v0.57 channel header layout
 - Compare against upstream `components/channel_header/channel_header.tsx`: keep title/favorite left, tools aligned right, hide wide-only pin/bookmark icons in narrow split pane while keeping them in overflow. No loss of functionality or extra network calls.
+
+## v0.73 — Search result attachments (implementation; Windows validation pending)
+
+- Search, saved and pinned message results display file name, size and an explicit authenticated download action using existing file metadata and download commands.
+- Per-message display cap: eight unique file IDs; visible cards request metadata within the existing shared 24-request limit and 100-entry cache. No new dependencies, persistent file index, automatic full-file download or additional poller.
+- New search clears previous result cards; unavailable selected current-channel/author scopes fail closed rather than silently broadening the query.
+- Dedicated filename/content search is not implemented. Unit regression test added; manual Windows and live-server verification pending.
