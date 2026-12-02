@@ -79,7 +79,9 @@ pub enum Command {
         source_category: String, target_category: String,
         channel_id: String, anchor_id: Option<String>, before: bool },
     SetSidebarSorting { team_id: String, category_id: String, sorting: String },
-    Search(String),
+    Search { request_id: u64, terms: String },
+    SearchFiles { request_id: u64, team_id: Option<String>, terms: String },
+    JumpToFilePost { file_id: String, post_id: String },
     EditPost { post_id: String, message: String },
     MarkPostUnread(String),
     SetPostReminder { post_id: String, at: i64 },
@@ -155,7 +157,9 @@ pub enum Event {
     PostPeopleFailed { request_id: u64, message: String },
     SavedPosts { posts: Vec<Post>, users: HashMap<String, String> },
     Memberships(Vec<ChannelMember>),
-    SearchResults { posts: Vec<Post>, users: HashMap<String, String> },
+    SearchResults { request_id: u64, posts: Vec<Post>, users: HashMap<String, String> },
+    FileSearchResults { request_id: u64, hits: Vec<crate::model::FileSearchHit> },
+    SearchFailed { request_id: u64, message: String },
     Viewed(String),
     ReactionChanged { post_id: String, emoji: String, added: bool },
     OperationDone(String),
@@ -1519,11 +1523,70 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                     }
                 }
             }
-            Ok(Command::Search(terms)) => {
+            Ok(Command::Search { request_id, terms }) => {
                 if let Some(api) = api.as_mut() {
                     match api.search_posts(&terms) {
-                        Ok(posts) => { let _ = events.send(Event::SearchResults { posts, users: api.user_labels() }); }
-                        Err(err) => { let _ = events.send(Event::Error(format!("Поиск: {err}"))); }
+                        Ok(posts) => { let _ = events.send(Event::SearchResults { request_id, posts, users: api.user_labels() }); }
+                        Err(err) => { let _ = events.send(Event::SearchFailed { request_id, message: format!("Поиск: {err}") }); }
+                    }
+                } else {
+                    let _ = events.send(Event::SearchFailed { request_id, message: "Нет активного подключения к серверу".into() });
+                }
+            }
+            Ok(Command::SearchFiles { request_id, team_id, terms }) => {
+                if let Some(api) = api.as_ref() {
+                    match api.search_files(team_id.as_deref(), &terms) {
+                        Ok(hits) => { let _ = events.send(Event::FileSearchResults { request_id, hits }); }
+                        Err(err) => { let _ = events.send(Event::SearchFailed { request_id, message: format!("Поиск файлов: {err}") }); }
+                    }
+                } else {
+                    let _ = events.send(Event::SearchFailed { request_id, message: "Нет активного подключения к серверу".into() });
+                }
+            }
+            Ok(Command::JumpToFilePost { file_id, post_id }) => {
+                if let Some(api) = api.as_mut() {
+                    let result = (|| -> anyhow::Result<Event> {
+                        let post = api.file_source_post(&file_id, &post_id)?;
+                        let channel_id = post.channel_id;
+                        let root_id = post.root_id;
+                        if root_id.is_empty() {
+                            let posts = api.posts_around(&channel_id, &post_id)?;
+                            if !posts.iter().any(|p| p.id == post_id && p.channel_id == channel_id && p.delete_at == 0) {
+                                anyhow::bail!("Исходное сообщение недоступно");
+                            }
+                            Ok(Event::Jumped { channel_id, post_id: post_id.clone(), posts, users: api.user_labels() })
+                        } else {
+                            let roots = api.posts_around(&channel_id, &root_id)?;
+                            let replies = api.thread(&root_id)?;
+                            if !replies.iter().any(|p| p.id == post_id && p.channel_id == channel_id
+                                && p.root_id == root_id && p.delete_at == 0) {
+                                anyhow::bail!("Ответ отсутствует в загруженной части обсуждения");
+                            }
+                            Ok(Event::JumpedThread { channel_id, root_id, target_id: post_id.clone(),
+                                roots, replies, users: api.user_labels() })
+                        }
+                    })();
+                    match result {
+                        Ok(event) => {
+                            match &event {
+                                Event::Jumped { channel_id, posts, .. } => {
+                                    channel = channel_id.clone();
+                                    thread_root.clear();
+                                    last_posts = posts.clone();
+                                    last_thread.clear();
+                                }
+                                Event::JumpedThread { channel_id, root_id, roots, replies, .. } => {
+                                    channel = channel_id.clone();
+                                    thread_root = root_id.clone();
+                                    last_posts = roots.clone();
+                                    last_thread = replies.clone();
+                                }
+                                _ => unreachable!("file jump only returns post navigation events"),
+                            }
+                            older_page = 0;
+                            let _ = events.send(event);
+                        }
+                        Err(err) => { let _ = events.send(Event::Error(format!("Переход к файлу: {err}"))); }
                     }
                 }
             }

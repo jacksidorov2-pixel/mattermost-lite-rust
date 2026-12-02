@@ -172,6 +172,9 @@ pub struct LiteApp {
     search_open: bool, search_loading: bool, search_posts: Vec<Post>,
     search_filters_open: bool, search_only_me: bool, search_only_channel: bool,
     search_has_files: bool, active_search_query: String,
+    search_mode_files: bool, search_result_files: bool, search_extension: String,
+    file_search_hits: Vec<crate::model::FileSearchHit>, search_request_id: u64,
+    search_result_scope: String, search_result_error: String, active_search_text: String,
     search_from_user: String, search_in_channel: String,
     search_after_date: String, search_before_date: String, search_on_date: String,
     search_filter_error: String,
@@ -358,6 +361,10 @@ impl Default for LiteApp {
             search_open: false, search_loading: false, search_posts: vec![],
             search_filters_open: false, search_only_me: false, search_only_channel: false,
             search_has_files: false, active_search_query: String::new(),
+            search_mode_files: false, search_result_files: false, search_extension: String::new(),
+            file_search_hits: Vec::new(), search_request_id: 0,
+            search_result_scope: String::new(), search_result_error: String::new(),
+            active_search_text: String::new(),
             search_from_user: String::new(), search_in_channel: String::new(),
             search_after_date: String::new(), search_before_date: String::new(),
             search_on_date: String::new(), search_filter_error: String::new(),
@@ -1946,7 +1953,7 @@ impl LiteApp {
                     self.users.extend(users);
                     self.jump_target = Some(target_id);
                     self.jump_mode = true;
-                    self.search_open = false;
+                    self.close_search_results();
                 }
                 Event::Jumped { channel_id, post_id, posts, users } => {
                     self.reset_history_state();
@@ -1964,10 +1971,10 @@ impl LiteApp {
                     self.jump_mode = true;
                     self.switch_thread(String::new());
                     self.thread_posts.clear();
-                    self.search_open = false;
+                    self.close_search_results();
                 }
                 Event::PinnedPosts { channel_id, posts, users } => {
-                    if channel_id == self.channel_id {
+                    if self.search_open && self.pinned_view && channel_id == self.channel_id {
                         self.pinned_view = true;
                         self.saved_view = false;
                         self.search_posts = posts;
@@ -1994,12 +2001,12 @@ impl LiteApp {
                     self.open_channel(ch.id);
                 }
                 Event::SavedPosts { posts, users } => {
-                    self.search_posts = posts;
-                    self.users.extend(users);
-                    self.search_loading = false;
-                    self.saved_view = true;
-                    self.pinned_view = false;
-                    self.search_open = true;
+                    if self.search_open && self.saved_view {
+                        self.search_posts = posts;
+                        self.users.extend(users);
+                        self.search_loading = false;
+                        self.pinned_view = false;
+                    }
                 }
                 Event::SidebarCategories { team_id, categories } => {
                     if self.sidebar_team != team_id {
@@ -2112,12 +2119,24 @@ impl LiteApp {
                     }
                     self.users.extend(users);
                 }
-                Event::SearchResults { posts, users } => {
-                    self.saved_view = false;
-                    self.pinned_view = false;
-                    self.search_posts = posts;
-                    self.users.extend(users);
-                    self.search_loading = false; self.search_open = true;
+                Event::SearchResults { request_id, posts, users } => {
+                    if self.accept_search_result(request_id) && !self.search_result_files {
+                        self.search_posts = posts;
+                        self.users.extend(users);
+                        self.search_loading = false;
+                    }
+                }
+                Event::FileSearchResults { request_id, hits } => {
+                    if self.accept_search_result(request_id) && self.search_result_files {
+                        self.file_search_hits = hits;
+                        self.search_loading = false;
+                    }
+                }
+                Event::SearchFailed { request_id, message } => {
+                    if self.accept_search_result(request_id) {
+                        self.search_loading = false;
+                        self.search_result_error = message;
+                    }
                 }
                 Event::Typing { channel_id, user_id, root_id } => {
                     if channel_id == self.channel_id && user_id != self.my_id {
@@ -2574,8 +2593,15 @@ impl LiteApp {
                     self.emoji_creators.clear(); self.emoji_upload_name.clear();
                     self.emoji_delete_confirm = None;
                     self.dm_users.clear(); self.dm_selected.clear(); self.new_dm = false;
-                    self.search_posts.clear(); self.search_open = false;
-                    self.saved_view = false; self.pinned_view = false;
+                    self.close_search_results();
+                    self.search_mode_files = false;
+                    self.search_text.clear(); self.search_extension.clear();
+                    self.active_search_query.clear(); self.active_search_text.clear();
+                    self.search_result_scope.clear(); self.search_filter_error.clear();
+                    self.search_only_me = false; self.search_only_channel = false;
+                    self.search_has_files = false; self.search_from_user.clear();
+                    self.search_in_channel.clear(); self.search_on_date.clear();
+                    self.search_after_date.clear(); self.search_before_date.clear();
                     self.directory_open = false; self.directory.clear();
                     self.create_open = false; self.invite_users.clear();
                     self.members_open = false; self.member_users.clear();
@@ -2601,8 +2627,9 @@ impl LiteApp {
                 }
                 Event::Error(e) => {
                     self.notice = e; self.connecting = false;
-                    // Unrelated refresh/preview errors must not unlock an active send.
-                    self.search_loading = false;
+                    // Search requests have their own correlated failure event.
+                    // Do not let unrelated background errors clear their spinner.
+                    if self.saved_view || self.pinned_view { self.search_loading = false; }
                 }
             }
         }
@@ -3081,7 +3108,7 @@ impl LiteApp {
         self.reset_history_state();
         self.thread_id.clear(); self.thread_posts.clear();
         self.posts = self.recent_posts.get(&id).cloned().unwrap_or_default();
-        self.search_open = false; self.saved_view = false; self.pinned_view = false;
+        self.close_search_results();
         self.members_open = false; self.leave_confirm = false;
         self.bookmarks.clear(); self.bookmarks_channel.clear();
         self.bookmarks_open = false; self.bookmarks_error.clear();
@@ -3091,6 +3118,26 @@ impl LiteApp {
         self.draft = restore; self.thread_draft.clear();
         self.command(Command::SelectChannel(id.clone()));
         self.command(Command::LoadBookmarks(id));
+    }
+
+    fn close_search_results(&mut self) {
+        self.search_request_id = self.search_request_id.wrapping_add(1);
+        self.search_open = false;
+        self.search_loading = false;
+        self.search_posts.clear();
+        self.file_search_hits.clear();
+        self.search_result_files = false;
+        self.search_result_error.clear();
+        self.active_search_query.clear();
+        self.active_search_text.clear();
+        self.search_result_scope.clear();
+        self.saved_view = false;
+        self.pinned_view = false;
+    }
+
+    fn accept_search_result(&self, request_id: u64) -> bool {
+        crate::advanced_search::accept_response(self.search_request_id, request_id,
+            self.connected && self.search_open && !self.saved_view && !self.pinned_view)
     }
 
     fn search(&mut self) {
@@ -3117,8 +3164,10 @@ impl LiteApp {
             on: &self.search_on_date,
             files: self.search_has_files,
         };
-        let terms = match crate::advanced_search::build_search_query(
-            &self.search_text, facets) {
+        let query = if self.search_mode_files {
+            crate::advanced_search::build_file_search_query(&self.search_text, facets, &self.search_extension)
+        } else { crate::advanced_search::build_search_query(&self.search_text, facets) };
+        let terms = match query {
             Ok(terms) => {
                 self.search_filter_error.clear();
                 terms
@@ -3129,12 +3178,30 @@ impl LiteApp {
                 return;
             }
         };
+        // A selected current channel pins file search to its actual team
+        // rather than accidentally matching a same-named channel elsewhere.
+        let team_id = if self.search_only_channel {
+            self.channels.iter().find(|ch| ch.id == self.channel_id)
+                .map(|ch| ch.team_id.clone()).filter(|id| !id.is_empty())
+        } else {
+            (!self.team_id.is_empty()).then(|| self.team_id.clone())
+        };
+        let scope = team_id.as_ref().map(|id| self.teams.iter().find(|team| &team.id == id)
+            .map(|team| team.label().to_owned()).unwrap_or_else(|| "Выбранная команда".into()))
+            .unwrap_or_else(|| "Все доступные команды".into());
+        self.close_search_results();
         self.active_search_query = terms.clone();
-        self.saved_view = false; self.pinned_view = false;
-        self.search_posts.clear();
+        self.active_search_text = self.search_text.clone();
+        self.search_result_files = self.search_mode_files;
+        self.search_result_scope = scope;
         self.search_open = true; self.search_loading = true;
         self.switch_thread(String::new());
-        self.command(Command::Search(terms));
+        let request_id = self.search_request_id;
+        if self.search_result_files {
+            self.command(Command::SearchFiles { request_id, team_id, terms });
+        } else {
+            self.command(Command::Search { request_id, terms });
+        }
     }
 
     fn open_schedule_composer(&mut self, thread: bool) {
@@ -3420,7 +3487,7 @@ impl LiteApp {
         match action {
             Action::Thread(id) => {
                 self.switch_thread(id.clone()); self.thread_posts.clear();
-                self.search_open = false; self.command(Command::OpenThread(id));
+                self.close_search_results(); self.command(Command::OpenThread(id));
             }
             Action::React(id) => self.command(Command::React { post_id: id, emoji: "thumbsup".into() }),
             Action::ReactEmoji(id, emoji) => self.command(Command::React { post_id: id, emoji }),
@@ -3439,7 +3506,7 @@ impl LiteApp {
                 if self.thread_id != root_id {
                     self.switch_thread(root_id.clone());
                     self.thread_posts.clear();
-                    self.search_open = false;
+                    self.close_search_results();
                     self.command(Command::OpenThread(root_id));
                 }
                 append_quoted_reply(&mut self.thread_draft, &message);
@@ -3841,7 +3908,7 @@ impl LiteApp {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     if ui.small_button("Каналы").clicked() {
-                        self.search_open = false;
+                        self.close_search_results();
                     }
                     ui.add_space(8.0);
                     if native_icons::button(ui, UiIcon::Add).on_hover_text("Каталог публичных каналов").clicked() {
@@ -3858,17 +3925,25 @@ impl LiteApp {
                         self.command(Command::RefreshChannels);
                     }
                     ui.add_space(8.0);
-                    let available = (ui.available_width() - 205.0).clamp(150.0, 490.0);
+                    let available = (ui.available_width() - 255.0).clamp(100.0, 490.0);
                     let response = ui.add_sized([available, 23.0],
                         egui::TextEdit::singleline(&mut self.search_text)
                             .id(egui::Id::new("global_search"))
-                            .hint_text("Найти сообщение или канал…"));
+                            .hint_text(if self.search_mode_files { "Найти файл…" } else { "Найти сообщение…" }));
                     let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if native_icons::button(ui, UiIcon::Search).on_hover_text("Поиск сообщений").clicked() || enter { self.search(); }
+                    if native_icons::button(ui, UiIcon::Search)
+                        .on_hover_text(if self.search_mode_files { "Поиск файлов" } else { "Поиск сообщений" })
+                        .clicked() || enter { self.search(); }
+                    if ui.selectable_label(self.search_mode_files, "Файлы")
+                        .on_hover_text("Переключить поиск сообщений / файлов").clicked() {
+                        self.search_mode_files = !self.search_mode_files;
+                        if self.search_mode_files { self.search_filters_open = true; }
+                    }
                     if native_icons::button(ui, UiIcon::Settings).on_hover_text("Фильтры поиска").clicked() {
                         self.search_filters_open = !self.search_filters_open;
                     }
                     if ui.small_button("@").on_hover_text("Поиск упоминаний").clicked() {
+                        self.search_mode_files = false;
                         self.search_text = "@" .to_owned() + &self.me;
                         self.search();
                     }
@@ -3895,12 +3970,19 @@ impl LiteApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.search_only_me, "От меня");
                         ui.checkbox(&mut self.search_only_channel, "В текущем канале");
-                        ui.checkbox(&mut self.search_has_files, "С вложениями");
+                        if self.search_mode_files {
+                            ui.label("Расширение:");
+                            ui.add(egui::TextEdit::singleline(&mut self.search_extension)
+                                .desired_width(80.0).hint_text("pdf"));
+                        } else {
+                            ui.checkbox(&mut self.search_has_files, "С вложениями");
+                        }
                         if ui.small_button("Найти").clicked() { self.search(); }
                         if ui.small_button("Сбросить").clicked() {
                             self.search_only_me = false;
                             self.search_only_channel = false;
                             self.search_has_files = false;
+                            self.search_extension.clear();
                             self.search_from_user.clear();
                             self.search_in_channel.clear();
                             self.search_after_date.clear();
@@ -3932,6 +4014,9 @@ impl LiteApp {
                         ui.add(egui::TextEdit::singleline(&mut self.search_before_date)
                             .desired_width(105.0).hint_text("ГГГГ-ММ-ДД"));
                         ui.weak("На дату либо период; оператор можно также написать вручную.");
+                        if self.search_mode_files {
+                            ui.weak("Поиск файлов: в выбранной команде или во всех командах при отсутствии выбора. Содержимое — если индексируется сервером.");
+                        }
                     });
                     if !self.search_filter_error.is_empty() {
                         ui.colored_label(Color32::from_rgb(223, 100, 88),
@@ -4022,6 +4107,7 @@ impl LiteApp {
                     ui.menu_button("⋯", |ui| {
                         ui.set_min_width(192.0);
                         if ui.button("Сохранённые сообщения").clicked() {
+                            self.close_search_results();
                             self.saved_view = true;
                             self.search_open = true;
                             self.search_loading = true;
@@ -5732,7 +5818,10 @@ impl LiteApp {
                         });
                         if native_icons::button(ui, UiIcon::Search)
                             .on_hover_text("Поиск по этому каналу").clicked() {
-                            self.search_text = format!("in:{}", title.trim_start_matches('#').trim());
+                            self.search_mode_files = false;
+                            self.search_only_channel = true;
+                            self.search_filters_open = true;
+                            self.search_text.clear();
                             self.search();
                         }
                         if width > 380.0 {
@@ -5778,6 +5867,7 @@ impl LiteApp {
                     self.command(Command::LoadBookmarks(self.channel_id.clone()));
                 }
                 if open_pinned {
+                    self.close_search_results();
                     self.pinned_view = true;
                     self.saved_view = false;
                     self.search_loading = true;
@@ -5851,6 +5941,56 @@ impl LiteApp {
             });
     }
 
+    fn file_search_panel(&mut self, ui: &mut egui::Ui) {
+        ui.weak(&self.search_result_scope);
+        ui.separator();
+        if self.search_loading {
+            ui.spinner();
+            return;
+        }
+        if !self.search_result_error.is_empty() {
+            ui.colored_label(Color32::from_rgb(223, 100, 88), &self.search_result_error);
+            return;
+        }
+        if self.file_search_hits.is_empty() {
+            ui.weak("Файлы не найдены");
+            return;
+        }
+        ui.weak(format!("Файлов на странице: {}", self.file_search_hits.len()));
+        if self.file_search_hits.len() == crate::model::FILE_SEARCH_LIMIT {
+            ui.weak("Показано до 60 файлов; уточни запрос для остальных.");
+        }
+        let mut download = None;
+        let mut jump = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for hit in &self.file_search_hits {
+                ui.push_id(&hit.info.id, |ui| {
+                    ui.group(|ui| {
+                        ui.strong(hit.info.display_name());
+                        ui.weak(format!("{} · {}", hit.info.display_size(),
+                            hit.info.extension.chars().take(16).collect::<String>().to_uppercase()));
+                        if let Some(ch) = self.channels.iter().find(|ch| ch.id == hit.channel_id) {
+                            ui.small(ch.label(&self.users, &self.my_id));
+                        }
+                        if hit.create_at > 0 { ui.small(format_time(hit.create_at, self.clock_24h)); }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("Скачать").clicked() {
+                                download = Some(hit.info.id.clone());
+                            }
+                            if !hit.post_id.is_empty() && ui.small_button("К сообщению").clicked() {
+                                jump = Some((hit.info.id.clone(), hit.post_id.clone()));
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        if let Some(file_id) = download { self.command(Command::FileName(file_id)); }
+        if let Some((file_id, post_id)) = jump {
+            self.command(Command::JumpToFilePost { file_id, post_id });
+        }
+    }
+
     fn right(&mut self, ctx: &egui::Context) {
         if !self.search_open && self.thread_id.is_empty() { return; }
         egui::SidePanel::right("thread_panel").resizable(true)
@@ -5860,14 +6000,36 @@ impl LiteApp {
                 ui.visuals_mut().override_text_color = Some(self.theme_palette.role(WHITE));
                 if self.search_open {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(if self.saved_view { "Сохранённые сообщения" } else if self.pinned_view { "Закреплённые сообщения" } else { "Результаты поиска" })
+                        ui.label(RichText::new(if self.saved_view { "Сохранённые сообщения" } else if self.pinned_view { "Закреплённые сообщения" } else if self.search_result_files { "Найденные файлы" } else { "Результаты поиска" })
                             .color(self.theme_palette.role(WHITE)).strong().size(14.0));
-                        if ui.small_button("×").clicked() { self.search_open = false; }
+                        if ui.small_button("×").clicked() { self.close_search_results(); }
                     });
+                    if !self.search_open { return; }
                     if !self.saved_view && !self.pinned_view {
                         ui.label(RichText::new(format!("Запрос: {}", self.active_search_query)).color(self.theme_palette.role(MUTED)));
+                        let mut switch = None;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.selectable_label(!self.search_result_files, "Сообщения").clicked() && self.search_result_files {
+                                switch = Some(false);
+                            }
+                            if ui.selectable_label(self.search_result_files, "Файлы").clicked() && !self.search_result_files {
+                                switch = Some(true);
+                            }
+                        });
+                        if let Some(files) = switch {
+                            self.search_mode_files = files;
+                            self.search();
+                        }
+                        if self.search_result_files {
+                            self.file_search_panel(ui);
+                            return;
+                        }
                     }
                     ui.separator();
+                    if !self.search_result_error.is_empty() {
+                        ui.colored_label(Color32::from_rgb(223, 100, 88), &self.search_result_error);
+                        return;
+                    }
                     if self.search_loading {
                         ui.spinner();
                     } else if self.search_posts.is_empty() {
@@ -5887,7 +6049,7 @@ impl LiteApp {
                             ui.small(format!("#{} · {}", channel, format_time(p.create_at, self.clock_24h)));
                             let query = if self.saved_view || self.pinned_view {
                                 "" 
-                            } else { &self.search_text };
+                            } else { &self.active_search_text };
                             ui.label(highlighted_snippet(&p.message, query));
                             if p.delete_at == 0 {
                                 for id in crate::advanced_search::result_attachment_ids(&p.file_ids) {
@@ -8091,7 +8253,7 @@ impl eframe::App for LiteApp {
                     self.quick_switch_query.clear();
                 } else {
                     self.new_dm = false;
-                    self.search_open = false;
+                    self.close_search_results();
                     self.switch_thread(String::new());
                     self.thread_posts.clear();
                     self.command(Command::CloseThread);

@@ -14,8 +14,9 @@ pub struct SearchFacets<'a> {
     pub files: bool,
 }
 
-fn safe_name(raw: &str) -> Option<&str> {
-    let name = raw.strip_prefix('@').unwrap_or(raw).trim();
+fn safe_name(raw: &str, prefix: char) -> Option<&str> {
+    let raw = raw.trim();
+    let name = raw.strip_prefix(prefix).unwrap_or(raw).trim();
     (!name.is_empty()
         && name.len() <= 64
         && name.bytes().all(|b| b.is_ascii_alphanumeric()
@@ -56,10 +57,10 @@ pub fn build_search_query(text: &str, facets: SearchFacets<'_>)
         return Err("Запрос слишком длинный (максимум 4096 байт)".into());
     }
     let author = facets.author.filter(|a| !a.trim().is_empty())
-        .map(|s| safe_name(s).ok_or("Некорректное имя автора"))
+        .map(|s| safe_name(s, '@').ok_or("Некорректное имя автора"))
         .transpose()?;
     let channel = facets.channel.filter(|a| !a.trim().is_empty())
-        .map(|s| safe_name(s).ok_or("Некорректное имя канала"))
+        .map(|s| safe_name(s, '#').ok_or("Некорректное имя канала"))
         .transpose()?;
 
     let after = safe_date(facets.after)?;
@@ -88,9 +89,64 @@ pub fn build_search_query(text: &str, facets: SearchFacets<'_>)
     Ok(terms.join(" "))
 }
 
+/// File search has its own server endpoint; has:files belongs to post search.
+/// Accept one literal extension, not an arbitrary additional search operator.
+pub fn build_file_search_query(text: &str, facets: SearchFacets<'_>, extension: &str)
+    -> Result<String, String> {
+    if text.len() > 4096 {
+        return Err("Запрос слишком длинный (максимум 4096 байт)".into());
+    }
+    let ext = extension.trim();
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    if !extension.trim().is_empty()
+        && (ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return Err("Укажи одно расширение файла, например pdf или xlsx".into());
+    }
+    let raw = if ext.is_empty() { text.to_owned() }
+        else { format!("{} ext:{}", text.trim(), ext.to_ascii_lowercase()) };
+    build_search_query(&raw, SearchFacets { files: false, ..facets })
+}
+
+/// Only a response for the still-visible active search may replace its results.
+pub fn accept_response(active_id: u64, response_id: u64, visible: bool) -> bool {
+    visible && active_id == response_id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_or_closed_search_responses_are_discarded() {
+        assert!(accept_response(9, 9, true));
+        assert!(!accept_response(9, 8, true));
+        assert!(!accept_response(9, 9, false));
+        assert!(!accept_response(10, 9, true));
+    }
+
+    #[test]
+    fn search_facets_accept_matching_prefixes_not_other_operators() {
+        assert_eq!(build_search_query("report", SearchFacets {
+            author: Some(" @john "), channel: Some(" #finance "), ..Default::default()
+        }).unwrap(), "report from:john in:finance");
+        assert!(build_search_query("report", SearchFacets {
+            channel: Some("@john"), ..Default::default()
+        }).is_err());
+    }
+
+    #[test]
+    fn file_search_uses_literal_extension_and_not_has_files() {
+        let facets = SearchFacets { files: true, ..Default::default() };
+        assert_eq!(build_file_search_query("", facets, ".PDF").unwrap(), "ext:pdf");
+        assert_eq!(build_file_search_query("отчёт", SearchFacets {
+            channel: Some("finance"), ..facets
+        }, "xlsx").unwrap(), "отчёт ext:xlsx in:finance");
+        assert!(build_file_search_query("", facets, "").is_err());
+        for ext in [".", "pdf from:admin", "pdf/docx", "pdf,zip", "12345678901234567"] {
+            assert!(build_file_search_query("report", facets, ext).is_err(), "{ext}");
+        }
+        assert!(build_file_search_query(&"x".repeat(4097), facets, "pdf").is_err());
+    }
+
     #[test]
     fn search_result_attachments_are_unique_and_bounded() {
         let mut files = vec![String::new(), "first".into(), "first".into()];

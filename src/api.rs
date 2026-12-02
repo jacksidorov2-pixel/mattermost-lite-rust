@@ -1585,6 +1585,58 @@ impl Api {
         Ok(posts)
     }
 
+    /// Mattermost >=5.34 per team, >=10.2 across the user's teams.
+    /// The official server handler decodes JSON SearchParameter.
+    pub fn search_files(&self, team_id: Option<&str>, terms: &str)
+        -> Result<Vec<crate::model::FileSearchHit>> {
+        let terms = terms.trim();
+        if terms.is_empty() { bail!("Пустой запрос поиска файлов"); }
+        let path = if let Some(id) = team_id {
+            safe_file_id(id)?;
+            format!("/teams/{id}/files/search")
+        } else { "/files/search".to_owned() };
+        let response = self.client.post(self.url(&path)).bearer_auth(&self.token)
+            .json(&json!({"terms": terms, "is_or_search": false,
+                "page": 0, "per_page": crate::model::FILE_SEARCH_LIMIT,
+                "include_deleted_channels": false}))
+            .send().context("Нет соединения с Mattermost")?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            if team_id.is_none() {
+                bail!("Поиск файлов по всем командам недоступен. Требуется Mattermost 10.2+; попробуй выбрать команду.");
+            }
+            bail!("Поиск файлов в команде недоступен. Требуется Mattermost 5.34+ и поддержка поиска на сервере.");
+        }
+        const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+        let response = response_ok(response)?;
+        if response.content_length().is_some_and(|size| size > MAX_RESPONSE_BYTES) {
+            bail!("Ответ поиска файлов слишком большой; уточни запрос");
+        }
+        let mut bytes = Vec::new();
+        response.take(MAX_RESPONSE_BYTES + 1).read_to_end(&mut bytes)
+            .context("Не удалось прочитать результаты поиска файлов")?;
+        if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            bail!("Ответ поиска файлов слишком большой; уточни запрос");
+        }
+        let page: crate::model::FileSearchPage = serde_json::from_slice(&bytes)
+            .context("Некорректный ответ поиска файлов")?;
+        Ok(page.into_hits())
+    }
+
+    /// Re-read the actual post with the user's token, never trust channel or
+    /// thread identifiers inferred from cached file search metadata.
+    pub fn file_source_post(&self, file_id: &str, post_id: &str) -> Result<Post> {
+        safe_file_id(file_id)?;
+        safe_file_id(post_id)?;
+        let post: Post = self.get(&format!("/posts/{post_id}"))?;
+        if post.id != post_id || post.delete_at != 0
+            || !post.file_ids.iter().any(|id| id == file_id) {
+            bail!("Файл больше не связан с доступным сообщением");
+        }
+        safe_file_id(&post.channel_id)?;
+        if !post.root_id.is_empty() { safe_file_id(&post.root_id)?; }
+        Ok(post)
+    }
+
     pub fn mark_viewed(&self, channel_id: &str, previous: &str) -> Result<()> {
         let body = json!({"channel_id": channel_id, "prev_channel_id": previous});
         response_ok(self.client.post(self.url("/channels/members/me/view"))

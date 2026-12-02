@@ -402,6 +402,46 @@ pub struct FollowedThreadsPage {
     pub total_unread_threads: i64,
 }
 
+/// File search returns metadata only. Keep the existing FileInfo used by previews
+/// unchanged; source identifiers and date belong to the search result.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FileSearchHit {
+    #[serde(flatten)]
+    pub info: FileInfo,
+    #[serde(default)]
+    pub post_id: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub create_at: i64,
+    #[serde(default)]
+    pub delete_at: i64,
+}
+
+pub const FILE_SEARCH_LIMIT: usize = 60;
+
+#[derive(Debug, Deserialize)]
+pub struct FileSearchPage {
+    #[serde(default)]
+    order: Vec<String>,
+    #[serde(default)]
+    file_infos: HashMap<String, Option<FileSearchHit>>,
+}
+
+impl FileSearchPage {
+    /// Preserve the server's ranking; reject mismatched, deleted and repeated
+    /// IDs, and never retain more than one bounded result page.
+    pub fn into_hits(self) -> Vec<FileSearchHit> {
+        let mut files = self.file_infos;
+        self.order.into_iter().filter_map(|id| {
+            let hit = files.remove(&id).flatten()?;
+            (hit.info.id == id && hit.delete_at == 0 && !id.is_empty()
+                && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then_some(hit)
+        }).take(FILE_SEARCH_LIMIT).collect()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PostsPage {
     pub order: Vec<String>,
@@ -420,6 +460,37 @@ impl PostsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_search_page_preserves_order_and_filters_bad_entries() {
+        let page: FileSearchPage = serde_json::from_value(serde_json::json!({
+            "order": ["b", "missing", "a", "b", "gone", "wrong", "null", "../bad"],
+            "file_infos": {
+                "a": {"id": "a", "name": "отчёт.pdf", "post_id": "p1", "channel_id": "c1", "size": 20},
+                "b": {"id": "b", "name": "report.xlsx"},
+                "gone": {"id": "gone", "delete_at": 1},
+                "wrong": {"id": "other"},
+                "null": null,
+                "../bad": {"id": "../bad"}
+            }
+        })).unwrap();
+        let hits = page.into_hits();
+        assert_eq!(hits.iter().map(|h| h.info.id.as_str()).collect::<Vec<_>>(), vec!["b", "a"]);
+        assert_eq!(hits[1].post_id, "p1");
+        assert_eq!(hits[1].info.display_name(), "отчёт.pdf");
+    }
+
+    #[test]
+    fn file_search_page_is_bounded_even_if_server_returns_extra_items() {
+        let ids: Vec<String> = (0..100).map(|i| format!("id{i}")).collect();
+        let infos: HashMap<String, Option<FileSearchHit>> = ids.iter().map(|id| {
+            let hit = serde_json::from_value(serde_json::json!({"id": id})).unwrap();
+            (id.clone(), Some(hit))
+        }).collect();
+        let hits = FileSearchPage { order: ids, file_infos: infos }.into_hits();
+        assert_eq!(hits.len(), FILE_SEARCH_LIMIT);
+        assert_eq!(hits[59].info.id, "id59");
+    }
 
     #[test]
     fn custom_status_uses_mattermost_props_and_expiry() {

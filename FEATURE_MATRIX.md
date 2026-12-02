@@ -287,3 +287,11 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - Per-message display cap: eight unique file IDs; visible cards request metadata within the existing shared 24-request limit and 100-entry cache. No new dependencies, persistent file index, automatic full-file download or additional poller.
 - New search clears previous result cards; unavailable selected current-channel/author scopes fail closed rather than silently broadening the query.
 - Dedicated filename/content search is not implemented. Unit regression test added; manual Windows and live-server verification pending.
+
+## v0.74 — Dedicated server file search (Windows validation pending)
+
+- Native file mode and search-result tabs use Mattermost's authenticated JSON file search endpoint: current/explicit channel team (server 5.34+) or all user teams (10.2+). There is no implicit cross-team fallback after an error.
+- Literal extension filter `ext:` plus existing author/channel/date facets; server-side filename and indexed-content matching; capped at 60 ordered unique live file metadata results and an 8 MiB server-response limit. No persistent index, automatic attachment-content downloads, new dependencies or polling.
+- File result cards display name, size, extension, available channel label/date, download and source-post navigation. Navigation re-reads the source post and verifies its attachment relationship; replies use the thread view.
+- Correlated request IDs discard outdated message/file searches on panel close, mode replacement and logout. Search-specific failures do not unlock unrelated requests. Search result metadata is cleared on close/logout.
+- Added five regression tests for request correlation, facet prefixes, extension validation, and ordered, bounded file results. Not compiled or tested against a live server in this session. File-search availability/content extraction and paging are server-dependent; only the first page is implemented.
