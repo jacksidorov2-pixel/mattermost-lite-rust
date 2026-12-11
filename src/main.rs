@@ -10,6 +10,7 @@ mod native_icons;
 mod draft_store;
 mod session_store;
 mod windows_identity;
+mod notifications;
 mod system_tray;
 mod local_preview;
 mod ui_preferences;
@@ -45,9 +46,9 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
-    let _ = windows_identity::register();
+    let notification_identity_ready = windows_identity::register().is_ok();
     // Keep the named handles alive until eframe and its tray thread shut down.
-    let result = ui::launch(instance.activation_handle());
+    let result = ui::launch(instance.activation_handle(), notification_identity_ready);
     drop(instance);
     result
 }

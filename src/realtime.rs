@@ -36,6 +36,10 @@ fn signal_from_message(raw: &str) -> Option<Signal> {
                     .unwrap_or_default().to_string()
             } else { channel_id };
             if channel_id.is_empty() { return None; }
+            if post.as_ref().and_then(|p| p.get("type")).and_then(Value::as_str)
+                .is_some_and(|kind| kind.starts_with("system_")) {
+                return Some(Signal::ChangedChannel(channel_id));
+            }
             let user_id = post.as_ref().and_then(|p| p.get("user_id").and_then(Value::as_str))
                 .unwrap_or_default().to_owned();
             // The posted event carries an optional JSON-encoded array of user IDs.
@@ -154,6 +158,12 @@ mod tests {
             direct: true, post_id: "post123".into(), root_id: "thread456".into(),
             message: "Привет!".into()
         }));
+    }
+
+    #[test]
+    fn system_posts_refresh_without_toast() {
+        let sample = r#"{"event":"posted","broadcast":{"channel_id":"chan"},"data":{"post":"{\"id\":\"p\",\"user_id\":\"u\",\"type\":\"system_join_channel\"}"}}"#;
+        assert_eq!(signal_from_message(sample), Some(Signal::ChangedChannel("chan".into())));
     }
 
     #[test]

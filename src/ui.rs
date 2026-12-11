@@ -1,5 +1,5 @@
 use std::{collections::{HashMap, HashSet}, time::{Duration, Instant},
-    path::PathBuf, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}};
+    path::PathBuf, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 use chrono::{DateTime, Local, Utc, NaiveDate, NaiveTime, TimeZone};
 use eframe::egui::{self, Color32, RichText};
 use crate::post_priority::{ComposePriority, PriorityLevel};
@@ -252,12 +252,12 @@ pub struct LiteApp {
     color_emojis: ColoredEmojiCache,
     notifications_enabled: bool,
     notifications_show_previews: bool,
-    notification_click_tx: std::sync::mpsc::Sender<ToastTarget>,
-    notification_click_rx: std::sync::mpsc::Receiver<ToastTarget>,
-    notification_listeners: Arc<AtomicUsize>,
-    last_notification: Instant,
-    notification_feedback_tx: std::sync::mpsc::Sender<(bool, Result<(), String>)>,
-    notification_feedback_rx: std::sync::mpsc::Receiver<(bool, Result<(), String>)>,
+    notifications_sound: bool,
+    notifications_badge: bool,
+    notification_identity_ready: bool,
+    notification_service: crate::notifications::Service,
+    notification_recent: crate::notifications::Recent,
+    notification_policy: (bool, bool, bool),
     tray: Option<SystemTray>,
     tray_attempted: bool,
     tray_hidden: bool,
@@ -267,7 +267,7 @@ pub struct LiteApp {
     autostart_enabled: bool,
     tray_activation: usize,
     tray_quitting: bool,
-    last_alert_channel: Option<String>,
+    last_alert: Option<crate::notifications::Target>,
     user_statuses: HashMap<String, String>,
     custom_statuses: HashMap<String, crate::model::CustomStatus>,
     last_presence_refresh: Instant,
@@ -297,8 +297,6 @@ pub struct LiteApp {
 
 impl Default for LiteApp {
     fn default() -> Self {
-        let (notification_feedback_tx, notification_feedback_rx) = std::sync::mpsc::channel();
-        let (notification_click_tx, notification_click_rx) = std::sync::mpsc::channel();
         let preferences = ui_preferences::load();
         let mut app = Self {
             worker: Worker::start(),
@@ -445,16 +443,19 @@ impl Default for LiteApp {
             color_emojis: ColoredEmojiCache::default(),
             notifications_enabled: preferences.notifications_enabled,
             notifications_show_previews: preferences.notifications_show_previews,
-            notification_click_tx, notification_click_rx,
-            notification_listeners: Arc::new(AtomicUsize::new(0)),
-            last_notification: Instant::now() - Duration::from_secs(30),
-            notification_feedback_tx, notification_feedback_rx,
+            notifications_sound: preferences.notifications_sound,
+            notifications_badge: preferences.notifications_badge,
+            notification_identity_ready: false,
+            notification_service: crate::notifications::Service::start(),
+            notification_recent: Default::default(),
+            notification_policy: (preferences.notifications_enabled,
+                preferences.notifications_show_previews, false),
             tray: None, tray_attempted: false, tray_hidden: false,
             close_to_tray: preferences.close_to_tray, start_hidden: false,
             start_in_tray: preferences.start_in_tray,
             autostart_enabled: crate::windows_identity::autostart_enabled(),
             tray_activation: 0, tray_quitting: false,
-            last_alert_channel: None,
+            last_alert: None,
             user_statuses: HashMap::new(), custom_statuses: HashMap::new(),
             last_presence_refresh: Instant::now() - Duration::from_secs(120),
             typing_users: HashMap::new(),
@@ -487,13 +488,6 @@ impl Default for LiteApp {
         }
         app
     }
-}
-
-#[derive(Clone)]
-struct ToastTarget {
-    channel_id: String,
-    post_id: String,
-    root_id: String,
 }
 
 fn toast_excerpt(message: &str) -> String {
@@ -1442,55 +1436,67 @@ fn draw_avatar(ui: &mut egui::Ui, name: &str, id: &str) {
 }
 
 impl LiteApp {
-    fn send_windows_notification(&self, title: String, message: String,
-        target: Option<ToastTarget>, is_test: bool) {
-        let status = self.notification_feedback_tx.clone();
-        let clicks = self.notification_click_tx.clone();
-        let listeners = Arc::clone(&self.notification_listeners);
-        std::thread::spawn(move || {
-            let mut notification = notify_rust::Notification::new();
-            #[cfg(windows)]
-            notification.app_id(crate::windows_identity::APP_ID);
-            let outcome = notification.summary(&title).body(&message)
-                .show();
-            match outcome {
-                Ok(handle) => {
-                    let _ = status.send((is_test, Ok(())));
-                    // Each native toast owns a bounded callback waiter. On Windows
-                    // a default click is distinct from the toast closing.
-                    if let Some(target) = target {
-                        if listeners.fetch_update(Ordering::AcqRel, Ordering::Acquire,
-                            |n| (n < 6).then_some(n + 1)).is_ok() {
-                            let _ = handle.wait_for_response(
-                                move |response: &notify_rust::NotificationResponse| {
-                                    if matches!(response, notify_rust::NotificationResponse::Default
-                                        | notify_rust::NotificationResponse::Action(_)) {
-                                        let _ = clicks.send(target);
-                                    }
-                                });
-                            listeners.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
-                }
-                Err(error) => { let _ = status.send((is_test, Err(error.to_string()))); }
-            }
-        });
+    fn send_windows_notification(&mut self, ctx: &egui::Context, title: String, message: String,
+        target: Option<crate::notifications::Target>, is_test: bool) {
+        if !self.notification_identity_ready {
+            if is_test { self.notice = "Не удалось зарегистрировать Mattermost Lite в Windows. Проверь ярлык в меню Пуск и перезапусти приложение.".into(); }
+            return;
+        }
+        let wake = self.tray.as_ref().map(|tray| tray.notification_waker(ctx.clone()))
+            .unwrap_or_else(|| {
+                let ctx = ctx.clone();
+                Arc::new(move || ctx.request_repaint())
+            });
+        if !self.notification_service.send(title, message, target, is_test,
+            self.notifications_sound, wake) && is_test {
+            self.notice = "Очередь уведомлений занята или недоступна".into();
+        }
     }
 
-    fn open_notification_target(&mut self, ctx: &egui::Context, target: ToastTarget) {
-        if !self.connected { return; }
+    fn reset_notification_session(&mut self) {
+        self.notification_service.reset();
+        self.notification_recent = Default::default();
+        self.last_alert = None;
+    }
+
+    fn sync_notification_policy(&mut self) {
+        let policy = (self.notifications_enabled, self.notifications_show_previews,
+            self.my_status == "dnd");
+        if policy != self.notification_policy {
+            self.notification_policy = policy;
+            self.reset_notification_session();
+        }
+    }
+
+    fn update_notification_badge(&self) {
+        let Some(tray) = self.tray.as_ref() else { return; };
+        let mut badge = crate::system_tray::Badge::default();
+        if self.connected && self.notifications_badge {
+            for ch in &self.channels {
+                if let Some(member) = self.membership.get(&ch.id) {
+                    if ch.total_msg_count > member.msg_count || member.mention_count > 0 {
+                        badge.unread = badge.unread.saturating_add(1);
+                    }
+                    badge.mentions = badge.mentions.saturating_add(
+                        member.mention_count.clamp(0, 999) as u32);
+                }
+            }
+        }
+        tray.set_badge(badge);
+    }
+
+    fn open_notification_target(&mut self, ctx: &egui::Context, target: crate::notifications::Target) {
+        if !self.connected || !target.valid() { return; }
         self.restore_from_tray(ctx);
-        if !target.post_id.is_empty() && !target.root_id.is_empty() {
+        if !target.root_id.is_empty() {
             self.command(Command::JumpToReply {
                 channel_id: target.channel_id, root_id: target.root_id,
                 post_id: target.post_id
             });
-        } else if !target.post_id.is_empty() {
+        } else {
             self.command(Command::JumpToPost {
                 channel_id: target.channel_id, post_id: target.post_id
             });
-        } else {
-            self.open_channel(target.channel_id);
         }
     }
 
@@ -1501,6 +1507,8 @@ impl LiteApp {
             dm_limit: self.dm_sidebar_limit,
             notifications_enabled: self.notifications_enabled,
             notifications_show_previews: self.notifications_show_previews,
+            notifications_sound: self.notifications_sound,
+            notifications_badge: self.notifications_badge,
             close_to_tray: self.close_to_tray,
             start_in_tray: self.start_in_tray,
             send_typing_enabled: self.send_typing_enabled,
@@ -1590,6 +1598,7 @@ impl LiteApp {
                     self.server_theme_preferences = preferences;
                 }
                 Event::Connected { username, user_id, handle } => {
+                    self.reset_notification_session();
                     self.quick_reactions = Default::default();
                     self.server_theme_preferences.clear();
                     self.connected = true; self.connecting = false;
@@ -1623,35 +1632,30 @@ impl LiteApp {
                 Event::BackgroundPost {
                     channel_id, mentioned, direct, user_id, post_id, root_id, message
                 } => {
-                    let mode = self.membership.get(&channel_id)
-                        .and_then(|m| m.notify_props.get("desktop"))
-                        .map(String::as_str).unwrap_or("default");
+                    self.sync_notification_policy();
+                    let target = crate::notifications::Target { channel_id, post_id, root_id };
                     let direct = direct || self.channels.iter().any(|ch|
-                        ch.id == channel_id && (ch.kind == "D" || ch.kind == "G"));
-                    let mention_worthy = mentioned || direct;
-                    if self.notifications_enabled
-                        && may_notify(mode, self.account_user.as_ref()
-                            .and_then(|u| u.notify_props.get("desktop"))
-                            .map(String::as_str).unwrap_or("all"),
-                            mentioned, direct, self.my_status == "dnd")
-                        && self.last_notification.elapsed() >= Duration::from_secs(3) {
-                        self.last_notification = Instant::now();
-                        self.last_alert_channel = Some(channel_id.clone());
-                        let channel_name = self.channels.iter()
-                            .find(|ch| ch.id == channel_id)
+                        ch.id == target.channel_id && (ch.kind == "D" || ch.kind == "G"));
+                    // Do not infer server settings before the membership/profile has loaded.
+                    let mode = self.membership.get(&target.channel_id)
+                        .map(|m| m.notify_props.get("desktop").map(String::as_str).unwrap_or("default"));
+                    let account = self.account_user.as_ref().map(|u|
+                        u.notify_props.get("desktop").map(String::as_str).unwrap_or("all"));
+                    let allowed = mode.zip(account).is_some_and(|(mode, account)|
+                        may_notify(mode, account, mentioned, direct, self.my_status == "dnd"));
+                    if self.connected && self.notifications_enabled && allowed
+                        && !user_id.is_empty() && user_id != self.my_id
+                        && !crate::notifications::already_visible(ctx.input(|i| i.focused),
+                            self.tray_hidden, &self.channel_id, &self.thread_id, &target)
+                        && self.notification_recent.allow(&target, Instant::now()) {
+                        let channel = self.channels.iter().find(|ch| ch.id == target.channel_id)
                             .map(|ch| ch.label(&self.users, &self.my_id))
                             .unwrap_or_else(|| "Новая переписка".into());
-                        let author = self.users.get(&user_id)
-                            .cloned().unwrap_or_else(|| "Участник".into());
-                        let title = format!("Mattermost Lite · {}",
-                            channel_name.chars().take(65).collect::<String>());
-                        let detail = if self.notifications_show_previews {
-                            format!("{}: {}", author.chars().take(48).collect::<String>(),
-                                toast_excerpt(&message))
-                        } else if mention_worthy { "Новое личное сообщение или упоминание".into() }
-                        else { "Новое сообщение".into() };
-                        self.send_windows_notification(title, detail,
-                            Some(ToastTarget { channel_id, post_id, root_id }), false);
+                        let author = self.users.get(&user_id).map(String::as_str).unwrap_or("Участник");
+                        let (title, detail) = crate::notifications::content(
+                            self.notifications_show_previews, mentioned || direct, &channel, author,
+                            &toast_excerpt(&message));
+                        self.send_windows_notification(ctx, title, detail, Some(target), false);
                     }
                 }
                 Event::PickerPage { page, result } => {
@@ -2549,7 +2553,7 @@ impl LiteApp {
                     self.post_people_viewer = None;
                     self.broadcast_pending = None;
                     self.broadcast_approved = None;
-                    self.last_alert_channel = None;
+                    self.reset_notification_session();
                     self.connected = false; self.connecting = false;
                     self.sending = false; self.sending_thread = false;
                     if let Some(upload) = self.active_upload.take() {
@@ -2646,25 +2650,28 @@ impl LiteApp {
                 }
             }
         }
-        for _ in 0..8 {
-            match self.notification_click_rx.try_recv() {
-                Ok(target) => self.open_notification_target(ctx, target),
-                Err(_) => break,
+        for _ in 0..32 {
+            let Some(event) = self.notification_service.next_event() else { break; };
+            use crate::notifications::Event as ToastEvent;
+            match event {
+                ToastEvent::Shown { epoch, target, test } if epoch == self.notification_service.epoch() => {
+                    if let Some(target) = target { self.last_alert = Some(target); }
+                    if test { self.notice = "Windows принял тестовое уведомление. Нажми на него, чтобы проверить переход.".into(); }
+                }
+                ToastEvent::Activated { epoch, target } if epoch == self.notification_service.epoch() => {
+                    if let Some(target) = target { self.open_notification_target(ctx, target); }
+                    else {
+                        self.restore_from_tray(ctx);
+                        self.notice = "Переход из тестового уведомления работает".into();
+                    }
+                }
+                ToastEvent::Failed { epoch, test, message } if epoch == self.notification_service.epoch() => {
+                    if test { self.notice = format!("Не удалось показать уведомление Windows: {message}"); }
+                }
+                _ => {}
             }
         }
-        for _ in 0..6 {
-            match self.notification_feedback_rx.try_recv() {
-                Ok((true, Ok(()))) => {
-                    self.notice = "Windows принял тестовое уведомление. Если его не видно — проверь настройки уведомлений Windows.".into();
-                }
-                Ok((false, Ok(()))) => {}
-                Ok((_, Err(err))) => {
-                    self.notice = format!("Не удалось показать уведомление Windows: {}",
-                        err.chars().take(140).collect::<String>());
-                }
-                Err(_) => break,
-            }
-        }
+        self.update_notification_badge();
     }
 
     fn request_avatar(&mut self, id: &str) {
@@ -3017,12 +3024,13 @@ impl LiteApp {
                 }
                 TrayAction::OpenLastAlert => {
                     self.restore_from_tray(ctx);
-                    if let Some(id) = self.last_alert_channel.clone() {
-                        if self.connected { self.open_channel(id); }
+                    if let Some(target) = self.last_alert.clone() {
+                        self.open_notification_target(ctx, target);
                     }
                 }
                 TrayAction::ToggleNotifications => {
                     self.notifications_enabled = !self.notifications_enabled;
+                    self.sync_notification_policy();
                     self.persist_preferences(true);
                 }
                 TrayAction::Quit => {
@@ -3899,9 +3907,9 @@ impl LiteApp {
                                 "Показывать текст сообщений в уведомлениях")
                                 .on_hover_text("Текст может быть виден на экране блокировки и в Центре уведомлений");
                             if ui.button("Проверить уведомления").clicked() {
-                                self.send_windows_notification("Mattermost Lite".into(),
-                                    "Проверка системных уведомлений".into(), None, true);
                                 self.notice = "Проверяем системное уведомление Windows…".into();
+                                self.send_windows_notification(ctx, "Mattermost Lite".into(),
+                                    "Проверка системных уведомлений".into(), None, true);
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -6511,13 +6519,16 @@ impl LiteApp {
                             ui.checkbox(&mut self.notifications_enabled,
                                 "Показывать системные уведомления Windows");
                             ui.checkbox(&mut self.notifications_show_previews,
-                                "Показывать текст новых сообщений");
-                            ui.weak("Содержание может быть видно на экране блокировки Windows.");
+                                "Показывать автора, канал и текст новых сообщений");
+                            ui.weak("Содержание может быть видно на экране блокировки Windows. Без предпросмотра имя канала, автор и текст скрыты.");
+                            ui.checkbox(&mut self.notifications_sound, "Звук уведомлений Windows");
+                            ui.checkbox(&mut self.notifications_badge, "Индикатор непрочитанного и упоминаний в трее");
+                            ui.weak("Режим «Не беспокоить» Mattermost и системные политики Windows учитываются.");
                             ui.separator();
                             ui.checkbox(&mut self.send_typing_enabled,
                                 "Передавать участникам индикатор набора текста");
                             if ui.button("Отправить тестовое уведомление").clicked() {
-                                self.send_windows_notification("Mattermost Lite".into(),
+                                self.send_windows_notification(ctx, "Mattermost Lite".into(),
                                     "Тест уведомлений Windows".into(), None, true);
                             }
                             ui.separator();
@@ -8266,6 +8277,7 @@ impl eframe::App for LiteApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);
         }
+        self.sync_notification_policy();
         self.events(ctx);
         self.poll_clipboard_images(ctx);
         self.poll_local_previews(ctx);
@@ -8469,6 +8481,8 @@ impl eframe::App for LiteApp {
             self.quick_switch_open = false;
             self.login_screen(ctx);
         }
+        self.sync_notification_policy();
+        self.update_notification_badge();
         self.persist_preferences(false);
         if !self.tray_hidden {
             ctx.request_repaint_after(Duration::from_millis(750));
@@ -8476,7 +8490,7 @@ impl eframe::App for LiteApp {
     }
 }
 
-pub fn launch(tray_activation: usize) -> eframe::Result<()> {
+pub fn launch(tray_activation: usize, notification_identity_ready: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 790.0]).with_min_inner_size([850.0, 520.0]),
@@ -8490,6 +8504,7 @@ pub fn launch(tray_activation: usize) -> eframe::Result<()> {
             // Optional startup mode for a shortcut or Windows Task Scheduler.
             // Never hide when the system tray cannot be initialized.
             app.tray_activation = tray_activation;
+            app.notification_identity_ready = notification_identity_ready;
             app.start_hidden = app.start_in_tray || std::env::args().any(|arg| arg == "--tray");
             cc.egui_ctx.set_zoom_factor(app.zoom_factor);
             Ok(Box::new(app))

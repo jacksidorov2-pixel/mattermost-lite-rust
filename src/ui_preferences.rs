@@ -14,6 +14,8 @@ pub struct UiPreferences {
     pub dm_limit: usize,
     pub notifications_enabled: bool,
     pub notifications_show_previews: bool,
+    pub notifications_sound: bool,
+    pub notifications_badge: bool,
     pub close_to_tray: bool,
     pub start_in_tray: bool,
     pub send_typing_enabled: bool,
@@ -41,7 +43,9 @@ impl Default for UiPreferences {
             theme_mode: "server".into(),
             dm_limit: 20,
             notifications_enabled: true,
-            notifications_show_previews: true,
+            notifications_show_previews: false,
+            notifications_sound: true,
+            notifications_badge: true,
             close_to_tray: true,
             start_in_tray: false,
             send_typing_enabled: true,
@@ -145,7 +149,9 @@ mod tests {
         assert_eq!(prefs.dm_limit, 40);
         assert!(prefs.notifications_enabled);
         assert_eq!(prefs.theme_mode, "server");
-        assert!(prefs.notifications_show_previews);
+        assert!(!prefs.notifications_show_previews);
+        assert!(prefs.notifications_sound);
+        assert!(prefs.notifications_badge);
         assert_eq!(prefs.zoom_factor, 1.15);
         assert!(!prefs.compact_messages);
         assert!(prefs.compact_post_actions);
@@ -181,6 +187,15 @@ mod tests {
         assert!(old.compact_post_actions);
         let new = UiPreferences::from_bytes(br#"{"enter_behavior_v052":true,"enter_to_send":false}"#).unwrap();
         assert!(!new.enter_to_send);
+    }
+
+    #[test]
+    fn notification_privacy_and_sound_flags_roundtrip() {
+        let old = UiPreferences::from_bytes(br#"{"notifications_show_previews":true}"#).unwrap();
+        assert!(old.notifications_show_previews);
+        let prefs = UiPreferences { notifications_sound: false, notifications_badge: false,
+            ..UiPreferences::default() };
+        assert_eq!(UiPreferences::from_bytes(&serde_json::to_vec(&prefs).unwrap()), Some(prefs));
     }
 
     #[test]
