@@ -8261,7 +8261,7 @@ impl eframe::App for LiteApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_tray(ctx, frame);
         if self.tray_quitting { return; }
-        if self.close_to_tray && self.tray.is_some()
+        if self.close_to_tray && self.tray.as_ref().is_some_and(SystemTray::can_hide)
             && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);

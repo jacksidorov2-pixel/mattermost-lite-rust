@@ -262,6 +262,13 @@ mod platform {
         Ok(tray)
     }
 
+    /// A tray icon in Windows' overflow menu may have no usable rect.
+    /// A successful NIM_MODIFY (via set_tooltip) verifies its registration
+    /// without requiring it to be pinned to the visible notification area.
+    fn registration_ok(icon: &TrayIcon) -> bool {
+        icon.rect().is_some() || icon.set_tooltip(Some("Mattermost Lite")).is_ok()
+    }
+
     impl SystemTray {
         pub fn new(ctx: egui::Context, frame: &eframe::Frame, activation: usize)
             -> Result<Self, String> {
@@ -282,8 +289,8 @@ mod platform {
                     }
                 };
                 // tray-icon may return Ok before Explorer accepts the icon.
-                // Rect is a registration probe; fail visible if it is absent.
-                thread_healthy.store(icon.rect().is_some(), Ordering::Release);
+                // Account for icons in the overflow menu as well as pinned icons.
+                thread_healthy.store(registration_ok(&icon), Ordering::Release);
                 let timer = unsafe { SetTimer(null_mut(), 0, 1000, None) };
                 if timer == 0 {
                     let _ = started_tx.send(Err("Не удалось запустить Win32-таймер трея".into()));
@@ -306,7 +313,7 @@ mod platform {
                         if take_activation(activation) {
                             dispatch(&thread_mailbox, hwnd, &ctx, TrayAction::Show);
                         }
-                        if icon.rect().is_some() { missing = 0; }
+                        if registration_ok(&icon) { missing = 0; }
                         else { missing = missing.saturating_add(1); }
                         let available = missing < 2;
                         // Never hide while the registration probe is failing.
@@ -398,6 +405,54 @@ mod platform {
             assert_eq!(rgba.len(), 32 * 32 * 4);
             assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
             assert!(rgba.chunks_exact(4).any(|px| px[1] > 200));
+        }
+
+        // Exercises real Win32 HWND visibility and an independent message
+        // producer; it does not simulate clicks in Explorer or an eframe UI.
+        #[test]
+        fn native_show_restores_hidden_hwnd_from_another_thread_100_times() {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, PeekMessageW, PM_REMOVE, WS_OVERLAPPEDWINDOW,
+            };
+            struct TestWindow(HWND);
+            impl Drop for TestWindow {
+                fn drop(&mut self) {
+                    unsafe { DestroyWindow(self.0); }
+                }
+            }
+            let class = wide("STATIC");
+            let title = wide("Mattermost Lite tray smoke test");
+            let window = TestWindow(unsafe {
+                CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW,
+                    0, 0, 120, 80, null_mut(), null_mut(), null_mut(), null_mut())
+            });
+            assert!(!window.0.is_null(), "Unable to create Win32 smoke-test window");
+            let handle = window.0 as usize;
+            let (tx, rx) = mpsc::channel::<()>();
+            let sender = thread::spawn(move || {
+                while rx.recv().is_ok() {
+                    native_show_async(handle, false);
+                }
+            });
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            for _ in 0..100 {
+                unsafe { ShowWindow(window.0, SW_HIDE); }
+                assert!(window_hidden(handle));
+                tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while window_hidden(handle) && Instant::now() < deadline {
+                    unsafe {
+                        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert!(!window_hidden(handle), "Native asynchronous show did not restore HWND");
+            }
+            drop(tx);
+            sender.join().unwrap();
         }
 
         #[test]
