@@ -22,3 +22,10 @@ Never claim CI success without observing an actual green workflow run.
 4. Send image + text as one post and verify preview cache clears, no duplicate empty posts.
 5. During upload verify the indeterminate spinner; confirm failure keeps staged paths and text, then retry.
 6. Compare process working-set RAM with the official client, and verify offline previews never contact Mattermost before Send.
+
+## Full development and release cycle (restored)
+- Pull requests to main: run Windows unit tests and release compilation, package and upload an artifact without publishing releases or granting write permissions.
+- Push/merge to main: rerun tests and compilation, verify ZIP checksum, create versioned GitHub Release only after successful build. Manual workflow dispatch remains available. A published version is immutable; increment Cargo.toml before the next release.
+- ZIP includes EXE, SHA256SUMS.txt, BUILD_COMMIT.txt and generated Cargo.lock. ZIP-SHA256.txt is a separate release asset. Retain Actions artifacts 14 days; release assets are not subject to Actions expiration.
+- Never declare a release complete until the actual run is successful, the release points to the built commit, and both assets exist. If CI is blocked by billing/runner permissions, report that rather than marking it complete.
+- Manual live QA remains required for authenticated Mattermost actions, Windows UI and RAM; a green CI is not evidence of those checks.
