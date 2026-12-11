@@ -1,5 +1,7 @@
 # Mattermost Lite — native Rust client for Windows
 
+**Development roadmap:** [ROADMAP.md](ROADMAP.md) · [Feature matrix](FEATURE_MATRIX.md) · [Upstream parity](PARITY_UPSTREAM.md). Current baseline v0.75.0; next priority: Windows tray fix v0.76.0 (#72). Documentation and CI success do not establish live parity.
+
 An experimental, lightweight, Mattermost-inspired native desktop application. All application UI and API logic is implemented in Rust with egui/eframe; there is no Electron/Chromium web runtime. This is an unofficial, incomplete alternative to Mattermost Desktop.
 
 ## v2 UI and API

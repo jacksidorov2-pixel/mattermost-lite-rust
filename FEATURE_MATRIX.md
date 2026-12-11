@@ -1,5 +1,30 @@
 # Native Mattermost Lite — feature coverage (2026-11)
 
+## Current planning snapshot — 2026-12-11 (main v0.75.0)
+Canonical schedule: [ROADMAP.md](ROADMAP.md), issues #72–#77. Historical sections below describe prior implementations, not current live acceptance. Latest baseline CI run [48711110000](https://github.com/jacksidorov2-pixel/mattermost-lite-rust/actions/runs/48711110000) succeeded; Windows UI and live-server parity remain unverified.
+
+| Area | Code / known gap | Acceptance target |
+|---|---|---|
+| Login, MFA, profiles, DPAPI sessions | Implemented; live validation pending | 0.78 / 0.89 |
+| Tray | Implemented but user reports all controls inaccessible after window close | **0.76.0 #72 P0** |
+| Notifications | Implemented in part; verify own AUMID, exact click-through, sound and privacy | 0.76.1 |
+| Realtime and history | Implemented; reconnect, virtualized history and stable scroll pending | 0.77–0.78 |
+| Channels, DMs, presence, sidebar | Implemented; visual/settings parity pending | 0.81 / 0.86 |
+| Post actions and system posts | Implemented in part; hover/menu regression checks required | 0.82 |
+| Composer, links, mentions | Partial rich-text/Markdown fidelity | 0.83 |
+| Emoji, GIF, reactions | Partial fidelity; custom catalog exists | 0.84 |
+| Themes, DPI and layout | Partial visual parity | 0.80–0.85 |
+| Search | Native post and file search (0.74); pagination and UX remain | 0.86 |
+| Forwarding | 0.75 bounded attachment copies and explicit consent; live permission checks pending | 0.87 |
+| Threads, uploads, previews | Implemented in part; regression and richer media pending | 0.88 |
+| User/desktop settings, drafts | Partial; local encrypted drafts and preferences exist | 0.89 |
+| Calls / screen share | Not implemented natively | 0.90–0.92 |
+| Interactive plugin messages | Partial slash-command support | 0.93 |
+| Playbooks / Boards | Native support absent; server-dependent | 0.94–0.95 |
+| Multi-server | Native tab/session parity pending | 0.96 |
+| Security, updater, signing | Production readiness pending | 0.97–1.0 |
+| SSO | Explicitly excluded | Out of scope |
+
 This is a clean-room Rust implementation of the familiar Mattermost channel layout. It is not the official client and is not pixel-identical. No Electron/Chromium/embedded webview.
 
 | Area | Current v0.55 status |

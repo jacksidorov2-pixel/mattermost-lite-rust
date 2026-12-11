@@ -1,5 +1,7 @@
 # Mattermost upstream parity tracker
 
+**Current roadmap (2026-12-11):** [ROADMAP.md](ROADMAP.md). Baseline 0.75.0; next P0 is tray lifecycle repair 0.76.0 (#72). Historical notes below are retained; live acceptance is pending. See #73–#77 for milestones.
+
 Official reference: https://github.com/mattermost/mattermost — relevant UI source at `webapp/channels/src`, Apache-2.0 licensed. Mattermost Lite remains native Rust/egui, without Electron/Chromium. The UI is rebuilt natively, not embedded.
 
 | Official client area | Lite coverage | Remaining differences |
