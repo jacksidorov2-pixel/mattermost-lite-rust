@@ -37,6 +37,17 @@ mod new_messages;
 mod image_gallery;
 
 fn main() -> eframe::Result<()> {
+    let instance = match system_tray::Instance::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return Ok(()),
+        Err(message) => {
+            system_tray::startup_error(&message);
+            return Ok(());
+        }
+    };
     let _ = windows_identity::register();
-    ui::launch()
+    // Keep the named handles alive until eframe and its tray thread shut down.
+    let result = ui::launch(instance.activation_handle());
+    drop(instance);
+    result
 }

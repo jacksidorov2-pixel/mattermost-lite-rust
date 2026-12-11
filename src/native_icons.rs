@@ -75,7 +75,8 @@ pub fn paint(painter: &egui::Painter, icon: Icon, c: Pos2, color: egui::Color32)
         }
         Icon::Attach => {
             // Round hairpin bends in local coordinates, then rotate the clip.
-            let point = |x: f32, y: f32| p(c, (x-y)*0.7071, (x+y)*0.7071);
+            let rotation = std::f32::consts::FRAC_1_SQRT_2;
+            let point = |x: f32, y: f32| p(c, (x-y)*rotation, (x+y)*rotation);
             let mut path = vec![point(-4.5, -4.), point(-4.5, 3.)];
             for i in 0..=12 {
                 let t = std::f32::consts::PI * i as f32 / 12.;

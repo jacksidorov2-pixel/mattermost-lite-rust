@@ -15,6 +15,7 @@ pub struct UiPreferences {
     pub notifications_enabled: bool,
     pub notifications_show_previews: bool,
     pub close_to_tray: bool,
+    pub start_in_tray: bool,
     pub send_typing_enabled: bool,
     pub zoom_factor: f32,
     pub compact_messages: bool,
@@ -42,6 +43,7 @@ impl Default for UiPreferences {
             notifications_enabled: true,
             notifications_show_previews: true,
             close_to_tray: true,
+            start_in_tray: false,
             send_typing_enabled: true,
             zoom_factor: 1.15,
             compact_messages: false,
@@ -179,6 +181,15 @@ mod tests {
         assert!(old.compact_post_actions);
         let new = UiPreferences::from_bytes(br#"{"enter_behavior_v052":true,"enter_to_send":false}"#).unwrap();
         assert!(!new.enter_to_send);
+    }
+
+    #[test]
+    fn tray_start_preference_round_trips_and_defaults_to_visible() {
+        let old = UiPreferences::from_bytes(b"{}").unwrap();
+        assert!(!old.start_in_tray);
+        let prefs = UiPreferences { start_in_tray: true, close_to_tray: false,
+            ..UiPreferences::default() };
+        assert_eq!(UiPreferences::from_bytes(&serde_json::to_vec(&prefs).unwrap()), Some(prefs));
     }
 
     #[test]
