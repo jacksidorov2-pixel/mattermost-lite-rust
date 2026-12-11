@@ -1844,18 +1844,16 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 Ok(Signal::NewPost {
                     channel_id, user_id, mentions, direct, post_id, root_id, message
                 }) => {
-                    if channel_id == channel {
-                        refresh_posts = true;
-                    } else {
-                        refresh_sidebar = true;
-                        if let Some(current) = api.as_ref() {
-                            if current.me.id != user_id {
-                                let mentioned = mentions.iter().any(|id| id == &current.me.id);
-                                let _ = events.send(Event::BackgroundPost {
-                                    channel_id, mentioned, direct,
-                                    user_id, post_id, root_id, message
-                                });
-                            }
+                    if channel_id == channel { refresh_posts = true; }
+                    refresh_sidebar = true;
+                    if let Some(current) = api.as_ref() {
+                        if !user_id.is_empty() && current.me.id != user_id {
+                            let mentioned = mentions.iter().any(|id| id == &current.me.id);
+                            // The UI knows actual foreground/hidden state and open thread.
+                            let _ = events.send(Event::BackgroundPost {
+                                channel_id, mentioned, direct,
+                                user_id, post_id, root_id, message
+                            });
                         }
                     }
                 }

@@ -4,6 +4,10 @@ pub const APP_ID: &str = "MattermostLite.NativeChat";
 #[cfg(windows)]
 pub fn register() -> anyhow::Result<()> {
     use anyhow::Context;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let app_id: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id.as_ptr()))?; }
     let appdata = std::env::var_os("APPDATA").context("Windows APPDATA is missing")?;
     let shortcut = std::path::PathBuf::from(appdata)
         .join("Microsoft").join("Windows").join("Start Menu").join("Programs")

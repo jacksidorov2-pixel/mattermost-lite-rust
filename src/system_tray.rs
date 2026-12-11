@@ -5,6 +5,19 @@ use eframe::egui;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Badge { pub unread: u32, pub mentions: u32 }
+impl Badge {
+    fn packed(self) -> u32 { self.unread.min(999) | (self.mentions.min(999) << 16) }
+    fn unpack(value: u32) -> Self {
+        Self { unread: value & 0xffff, mentions: value >> 16 }
+    }
+    fn tooltip(self) -> String {
+        if self.unread == 0 && self.mentions == 0 { return "Mattermost Lite".into(); }
+        format!("Mattermost Lite · Каналы: {} · Упоминания: {}", self.unread, self.mentions)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
@@ -54,7 +67,7 @@ mod platform {
     use std::{
         ptr::null_mut,
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU32, Ordering},
             mpsc, Arc,
         },
         thread::{self, JoinHandle},
@@ -196,9 +209,10 @@ mod platform {
         mailbox: Arc<TrayMailbox>,
         healthy: Arc<AtomicBool>,
         stopping: Arc<AtomicBool>,
+        badge: Arc<AtomicU32>,
     }
 
-    fn icon_pixels() -> Vec<u8> {
+    fn icon_pixels(badge: Badge) -> Vec<u8> {
         const W: usize = 32;
         let mut rgba = vec![0u8; W * W * 4];
         for y in 0..W {
@@ -214,6 +228,16 @@ mod platform {
                     else { (31, 76, 99) };
                 rgba[idx..idx+4].copy_from_slice(&[r,g,b,255]);
             }
+        }
+        if badge.unread > 0 || badge.mentions > 0 {
+            let color = if badge.mentions > 0 { [224, 61, 64, 255] } else { [247, 185, 71, 255] };
+            for y in 0..W { for x in 0..W {
+                let dx = x as i32 - 24; let dy = y as i32 - 24;
+                if dx * dx + dy * dy <= 36 {
+                    let idx = 4 * (y * W + x);
+                    rgba[idx..idx+4].copy_from_slice(&color);
+                }
+            }}
         }
         rgba
     }
@@ -231,7 +255,7 @@ mod platform {
             .map_err(|e| e.to_string())?;
         let ids = [show.id().clone(), last.id().clone(), toggle.id().clone(),
             hide.id().clone(), quit.id().clone()];
-        let icon = Icon::from_rgba(icon_pixels(), 32, 32).map_err(|e| e.to_string())?;
+        let icon = Icon::from_rgba(icon_pixels(Badge::default()), 32, 32).map_err(|e| e.to_string())?;
         let tray = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Mattermost Lite")
@@ -265,8 +289,8 @@ mod platform {
     /// A tray icon in Windows' overflow menu may have no usable rect.
     /// A successful NIM_MODIFY (via set_tooltip) verifies its registration
     /// without requiring it to be pinned to the visible notification area.
-    fn registration_ok(icon: &TrayIcon) -> bool {
-        icon.rect().is_some() || icon.set_tooltip(Some("Mattermost Lite")).is_ok()
+    fn registration_ok(icon: &TrayIcon, badge: Badge) -> bool {
+        icon.rect().is_some() || icon.set_tooltip(Some(badge.tooltip())).is_ok()
     }
 
     impl SystemTray {
@@ -276,6 +300,8 @@ mod platform {
             let mailbox = Arc::new(TrayMailbox::default());
             let healthy = Arc::new(AtomicBool::new(false));
             let stopping = Arc::new(AtomicBool::new(false));
+            let badge = Arc::new(AtomicU32::new(0));
+            let thread_badge = Arc::clone(&badge);
             let (started_tx, started_rx) = mpsc::sync_channel(1);
             let thread_mailbox = Arc::clone(&mailbox);
             let thread_healthy = Arc::clone(&healthy);
@@ -290,7 +316,7 @@ mod platform {
                 };
                 // tray-icon may return Ok before Explorer accepts the icon.
                 // Account for icons in the overflow menu as well as pinned icons.
-                thread_healthy.store(registration_ok(&icon), Ordering::Release);
+                thread_healthy.store(registration_ok(&icon, Badge::default()), Ordering::Release);
                 let timer = unsafe { SetTimer(null_mut(), 0, 1000, None) };
                 if timer == 0 {
                     let _ = started_tx.send(Err("Не удалось запустить Win32-таймер трея".into()));
@@ -303,6 +329,7 @@ mod platform {
                     return;
                 }
                 let mut missing = 0u8;
+                let mut applied_badge = Badge::default();
                 let mut message: MSG = unsafe { std::mem::zeroed() };
                 while !thread_stopping.load(Ordering::Acquire) {
                     let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
@@ -313,7 +340,15 @@ mod platform {
                         if take_activation(activation) {
                             dispatch(&thread_mailbox, hwnd, &ctx, TrayAction::Show);
                         }
-                        if registration_ok(&icon) { missing = 0; }
+                        let desired = Badge::unpack(thread_badge.load(Ordering::Acquire));
+                        if desired != applied_badge {
+                            if let Ok(image) = Icon::from_rgba(icon_pixels(desired), 32, 32) {
+                                if icon.set_icon(Some(image)).is_ok() && icon.set_tooltip(Some(desired.tooltip())).is_ok() {
+                                    applied_badge = desired;
+                                }
+                            }
+                        }
+                        if registration_ok(&icon, applied_badge) { missing = 0; }
                         else { missing = missing.saturating_add(1); }
                         let available = missing < 2;
                         // Never hide while the registration probe is failing.
@@ -342,7 +377,7 @@ mod platform {
             }).map_err(|e| e.to_string())?;
             match started_rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(Ok(thread_id)) => Ok(Self { hwnd, thread_id, thread: Some(worker),
-                    mailbox, healthy, stopping }),
+                    mailbox, healthy, stopping, badge }),
                 Ok(Err(error)) => { let _ = worker.join(); Err(error) }
                 Err(_) => {
                     stopping.store(true, Ordering::Release);
@@ -376,6 +411,21 @@ mod platform {
 
         pub fn is_hidden(&self) -> bool { window_hidden(self.hwnd) }
 
+        pub fn set_badge(&self, badge: Badge) {
+            self.badge.store(badge.packed(), Ordering::Release);
+        }
+
+        pub fn notification_waker(&self, ctx: egui::Context) -> crate::notifications::Wake {
+            let hwnd = self.hwnd;
+            let stopping = Arc::clone(&self.stopping);
+            Arc::new(move || {
+                if !stopping.load(Ordering::Acquire) {
+                    native_show_async(hwnd, true);
+                    wake(hwnd, &ctx);
+                }
+            })
+        }
+
         pub fn next_action(&self) -> Option<TrayAction> { self.mailbox.pop() }
     }
 
@@ -401,7 +451,7 @@ mod platform {
 
         #[test]
         fn icon_is_an_opaque_bounded_rgba_bitmap() {
-            let rgba = icon_pixels();
+            let rgba = icon_pixels(Badge::default());
             assert_eq!(rgba.len(), 32 * 32 * 4);
             assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
             assert!(rgba.chunks_exact(4).any(|px| px[1] > 200));
@@ -496,12 +546,25 @@ impl SystemTray {
     pub fn hide(&self) -> bool { false }
     pub fn restore(&self) {}
     pub fn is_hidden(&self) -> bool { false }
+    pub fn set_badge(&self, _: Badge) {}
+    pub fn notification_waker(&self, ctx: egui::Context) -> crate::notifications::Wake {
+        std::sync::Arc::new(move || ctx.request_repaint())
+    }
     pub fn next_action(&self) -> Option<TrayAction> { None }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_counts_are_bounded_and_roundtrip() {
+        let badge = Badge::unpack(Badge { unread: u32::MAX, mentions: 2 }.packed());
+        assert_eq!(badge.unread, 999);
+        assert_eq!(badge.mentions, 2);
+        assert!(badge.tooltip().contains("999"));
+        assert_eq!(Badge::default().tooltip(), "Mattermost Lite");
+    }
 
     #[test]
     fn double_click_does_not_duplicate_show_and_preserves_order() {
