@@ -825,12 +825,13 @@ impl Api {
         Ok(())
     }
 
-    /// Explicit text forwarding to another conversation with authenticated
-    /// source/target checks. Permissions are enforced by the server.
+    /// Explicit forwarding with source snapshot and membership checks.
+    /// Optional attachments are downloaded via authenticated API and re-uploaded
+    /// as new file IDs, never re-parented by ID.
     pub fn forward_post_copy(&self, source_post_id: &str,
         source_channel_id: &str, target_channel_id: &str, comment: &str,
-        confirmed: bool) -> Result<()> {
-        if !confirmed { bail!("Не подтверждена передача текста получателям"); }
+        confirmed: bool, selection: &crate::message_forward::ForwardSelection) -> Result<()> {
+        if !confirmed { bail!("Не подтверждена передача сообщения получателям"); }
         safe_file_id(source_post_id)?;
         safe_file_id(source_channel_id)?;
         safe_file_id(target_channel_id)?;
@@ -843,14 +844,83 @@ impl Api {
         if !crate::message_forward::forwardable_target(&source, &target) {
             bail!("Недоступный или совпадающий с исходным канал назначения");
         }
+        if post.id != source_post_id || source.id != source_channel_id || target.id != target_channel_id {
+            bail!("Сервер вернул неожиданные идентификаторы");
+        }
+        self.channel_my_member(source_channel_id)?;
         self.channel_my_member(target_channel_id)?;
+        selection.validate(&post).map_err(anyhow::Error::msg)?;
         let author = if safe_file_id(&post.user_id).is_ok() {
             self.get::<User>(&format!("/users/{}", post.user_id))
                 .ok().map(|user| user.label())
         } else { None };
-        let message = crate::message_forward::forwarded_copy(
-            &post, comment, author.as_deref()).map_err(anyhow::Error::msg)?;
-        self.send_post(target_channel_id, &message, None)
+        let message = crate::message_forward::forwarded_copy_with_files(
+            &post, comment, author.as_deref(), selection.include_files)
+            .map_err(anyhow::Error::msg)?;
+        let priority = ComposePriority::default();
+        // Reject oversized quoted content before downloading or uploading bytes.
+        let _ = post_priority::create_post_payload(target_channel_id, &message, None, &[], priority)?;
+        if !selection.include_files {
+            return self.send_post(target_channel_id, &message, None);
+        }
+
+        // Preflight every attachment before transferring any. The total is
+        // bounded; only temporary anonymous files are used, not a local cache.
+        let mut total = 0u64;
+        let mut infos = Vec::new();
+        for id in &selection.file_ids {
+            let info = self.file_info(id)?;
+            if info.id != *id { bail!("Некорректный ответ о вложении"); }
+            crate::message_forward::safe_attachment_name(&info.name)
+                .map_err(anyhow::Error::msg)?;
+            total = crate::message_forward::checked_file_total(total, info.size)
+                .map_err(anyhow::Error::msg)?;
+            infos.push(info);
+        }
+        let mut form = reqwest::blocking::multipart::Form::new()
+            .text("channel_id", target_channel_id.to_owned());
+        for info in infos {
+            let size = info.size as u64;
+            let name = crate::message_forward::safe_attachment_name(&info.name)
+                .map_err(anyhow::Error::msg)?.to_owned();
+            let response = response_ok(self.client.get(self.url(&format!("/files/{}", info.id)))
+                .bearer_auth(&self.token).timeout(Duration::from_secs(240))
+                .send().context("Не удалось получить вложение для пересылки")?)?;
+            if response.content_length().is_some_and(|len| len != size) {
+                bail!("Размер вложения изменился. Открой пересылку заново.");
+            }
+            let mut tmp = tempfile::tempfile().context("Не удалось создать временный файл")?;
+            let copied = std::io::copy(&mut response.take(size + 1), &mut tmp)
+                .context("Не удалось прочитать вложение")?;
+            if copied != size { bail!("Размер вложения не совпадает с метаданными"); }
+            std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0))
+                .context("Не удалось подготовить временное вложение")?;
+            let part = reqwest::blocking::multipart::Part::reader_with_length(tmp, size)
+                .file_name(name);
+            form = form.part("files", part);
+        }
+        // Recheck the source after the potentially slow downloads.
+        let current: Post = self.get(&format!("/posts/{source_post_id}"))?;
+        if !crate::message_forward::forwardable_source(&current, &source) {
+            bail!("Исходное сообщение больше недоступно");
+        }
+        selection.validate(&current).map_err(anyhow::Error::msg)?;
+        self.channel_my_member(source_channel_id)?;
+        self.channel_my_member(target_channel_id)?;
+        let upload: UploadResponse = response_ok(self.client.post(self.url("/files"))
+            .bearer_auth(&self.token).multipart(form)
+            .timeout(Duration::from_secs(240))
+            .send().context("Не удалось загрузить копии вложений")?)?
+            .json().context("Некорректный ответ загрузки вложений")?;
+        let ids: Vec<String> = upload.file_infos.into_iter().map(|file| file.id).collect();
+        if !crate::message_forward::valid_uploaded_ids(&selection.file_ids, &ids) {
+            bail!("Сервер вернул некорректные идентификаторы копий файлов");
+        }
+        let body = post_priority::create_post_payload(target_channel_id, &message, None, &ids, priority)?;
+        // Do not retry automatically: a timed-out POST could already be committed.
+        let _: Post = self.post_json("/posts", &body)
+            .context("Не удалось подтвердить публикацию. Проверь канал назначения перед повтором.")?;
+        Ok(())
     }
 
     /// Acknowledge or un-acknowledge a post using the authenticated user's

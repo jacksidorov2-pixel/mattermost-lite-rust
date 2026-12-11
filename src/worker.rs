@@ -87,7 +87,8 @@ pub enum Command {
     SetPostReminder { post_id: String, at: i64 },
     SetPostAck { post_id: String, acknowledged: bool },
     ForwardPost { source_post_id: String, source_channel_id: String,
-        target_channel_id: String, comment: String, confirmed: bool },
+        target_channel_id: String, comment: String, confirmed: bool,
+        selection: crate::message_forward::ForwardSelection },
     DeletePost(String),
     React { post_id: String, emoji: String },
     LoadStatuses(Vec<String>),
@@ -1627,10 +1628,10 @@ fn run(input: Receiver<Command>, events: Sender<Event>, stop: Arc<AtomicBool>) {
                 }
             }
             Ok(Command::ForwardPost { source_post_id, source_channel_id,
-                target_channel_id, comment, confirmed }) => {
+                target_channel_id, comment, confirmed, selection }) => {
                 if let Some(api) = api.as_mut() {
                     match api.forward_post_copy(&source_post_id, &source_channel_id,
-                        &target_channel_id, &comment, confirmed) {
+                        &target_channel_id, &comment, confirmed, &selection) {
                         Ok(()) => {
                             let _ = events.send(Event::ForwardDone {
                                 source_post_id, target_channel_id: target_channel_id.clone()

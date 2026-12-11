@@ -295,3 +295,9 @@ This is a clean-room Rust implementation of the familiar Mattermost channel layo
 - File result cards display name, size, extension, available channel label/date, download and source-post navigation. Navigation re-reads the source post and verifies its attachment relationship; replies use the thread view.
 - Correlated request IDs discard outdated message/file searches on panel close, mode replacement and logout. Search-specific failures do not unlock unrelated requests. Search result metadata is cleared on close/logout.
 - Added five regression tests for request correlation, facet prefixes, extension validation, and ordered, bounded file results. Not compiled or tested against a live server in this session. File-search availability/content extraction and paging are server-dependent; only the first page is implemented.
+
+## v0.75 — Forward attachment copies (Windows validation pending)
+
+- Explicit recipient selection among known memberships, distinguish conversation type/team, reset consent on recipient, attachment option or comment change. Full source text and edit timestamp/file ID snapshot verified before transfer; optional file-only forwarding.
+- Authenticated source/target membership checks, metadata preflight, up to 5 files and 200 MiB aggregate, filename validation, bounded streaming into anonymous temporary files, multipart upload of new copies and a single post. Original file IDs never reused; local handles close on success or error. Server-side orphaned uploads may remain if publication fails; no automatic retry.
+- Four unit tests added for consent, source changes, file bounds/names and returned IDs. No new dependency. Live server and Windows compilation still pending. Forwarding blocks the existing worker while transferring; no progress/cancellation beyond busy indication in this slice.
